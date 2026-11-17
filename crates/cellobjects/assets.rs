@@ -93,6 +93,7 @@ struct AssetResolverInner {
     redirect_rules: Vec<RedirectRule>,
 }
 
+#[derive(Debug)]
 enum Route {
     Asset {
         path: String,
@@ -1417,13 +1418,22 @@ fn decode_path(path: &str) -> Option<String> {
         return None;
     }
     let decoded = percent_decode_str(path).decode_utf8().ok()?.into_owned();
-    if decoded.contains('\\')
-        || decoded.contains('\0')
-        || decoded.split('/').skip(1).any(|segment| {
-            segment.is_empty() && decoded != "/" || segment == "." || segment == ".."
-        })
-    {
+    if decoded.contains('\\') || decoded.contains('\0') {
         return None;
+    }
+    // A single trailing slash is the canonical directory form -- it is what
+    // `auto-trailing-slash` redirects to, so rejecting it made every
+    // `dir/index.html` unreachable at its `dir/` URL (upstream #318).
+    // Anything else empty (a doubled slash, here or inside) still rejects,
+    // as do `.` and `..`.
+    let mut segments = decoded.split('/').skip(1).peekable();
+    while let Some(segment) = segments.next() {
+        if segment == "." || segment == ".." {
+            return None;
+        }
+        if segment.is_empty() && segments.peek().is_some() {
+            return None;
+        }
     }
     Some(decoded)
 }
