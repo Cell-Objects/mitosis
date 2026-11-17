@@ -1437,6 +1437,23 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             .get("class_name")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("durable object binding {name} has no `class_name`"))?;
+        // A `script_name` names the script that owns the class. cellobjects
+        // deploys one script, so a binding naming another script is
+        // refused here rather than counted as a class of this one: the
+        // node would otherwise fail to start, reporting the class as
+        // exported by more than one co-hosted script. A binding naming
+        // its own script is local and falls through.
+        if let Some(script) = binding.get("script_name") {
+            let script = script.as_str().ok_or_else(|| {
+                anyhow!("durable object binding {name} has a non-string `script_name`")
+            })?;
+            if script != script_name {
+                bail!(
+                    "durable object binding {name} sets `script_name` {script:?}; cellobjects runs a \
+                     Durable Object class only in the script that declares it"
+                );
+            }
+        }
         do_classes.push(class_name.to_string());
         bindings.push(json!({
             "type": "durable_object_namespace",
