@@ -285,7 +285,11 @@ globalThis.Response = class Response {
     this.status = init.status === undefined ? 200 : Number(init.status);
     this.statusText = init.statusText === undefined ? "" : String(init.statusText);
     this.headers = new Headers(init.headers);
-    if (typed && typed.type && !this.headers.has("content-type"))
+    // A null-body status infers nothing from the body: workerd reports no body
+    // at all, so an empty typed Blob or URLSearchParams carries no
+    // `content-type` either. An explicit header is still kept.
+    const nullBodyStatus = [101, 204, 205, 304].includes(this.status);
+    if (typed && typed.type && !nullBodyStatus && !this.headers.has("content-type"))
       this.headers.set("content-type", typed.type);
     this.webSocket = init.webSocket ?? null;
     this._wsTarget = init.__wsTarget || init._wsTarget || null;
