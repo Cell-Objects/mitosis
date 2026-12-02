@@ -546,6 +546,9 @@ const __makeRequest = __cellobjects.__makeRequest = (
   // In particular, no client-controlled header becomes a country or a colo;
   // the forwarded-authority trust flag does not establish geolocation trust.
   method, body, __headersJson: headersJson, signal, cf: {},
+  // As on Cloudflare, a Worker that forwards an incoming request with
+  // `fetch(request)` gets a redirect back instead of following it.
+  redirect: "manual",
   __cellobjectsIncomingSignal: incomingSignal,
 });
 const __fmt = (a) => a.map((x) => {
