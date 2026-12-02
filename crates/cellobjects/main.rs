@@ -299,12 +299,29 @@ fn owner_unreachable(scope: &str, owner: &str, source: anyhow::Error) -> anyhow:
     source.context(format!("{DURABLE_OBJECT_ROUTING_ERROR_MARKER}{detail}"))
 }
 
+/// The media type of a reply body: JSON when the body parses as a JSON object
+/// or array, plain text otherwise. Most callers pass a short human-readable
+/// error ("invalid abort scope"); labelling that `application/json` made a
+/// JSON client fail to parse it (fork patch: plain-text error type).
+fn body_content_type(body: &[u8]) -> &'static str {
+    let looks_like_json = body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| matches!(byte, b'{' | b'['));
+    if looks_like_json && serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() {
+        "application/json"
+    } else {
+        "text/plain; charset=utf-8"
+    }
+}
+
 fn response(status: StatusCode, body: impl Into<Bytes>) -> HttpReply {
+    let body = body.into();
     Response::builder()
         .status(status)
-        .header("content-type", "application/json")
+        .header("content-type", body_content_type(&body))
         .body(
-            Full::new(body.into())
+            Full::new(body)
                 .map_err(|never| match never {})
                 .boxed_unsync(),
         )
