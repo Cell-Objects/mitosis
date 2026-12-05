@@ -1499,6 +1499,13 @@ function __readStoredValue(scope, key, read) {
     throw contextual;
   }
 }
+// Reads the options by property access, as workerd does, so getters count:
+// wasm-bindgen passes a Rust struct as a class whose fields are prototype
+// getters, which JSON.stringify alone would drop.
+function __storageListOptionsJson(options) {
+  const { start, startAfter, end, prefix, reverse, limit } = options;
+  return JSON.stringify({ start, startAfter, end, prefix, reverse, limit });
+}
 class SyncKvListIterator {
   constructor(root, generation, cursor) {
     this._root = root;
@@ -1552,7 +1559,7 @@ class SyncKvStorage {
     this._storage._assertTransactionActive("kv.list");
     const generation = ++this._root._syncKvListGeneration;
     const cursor = __storage_sync_list_start(
-      this._storage._scope, JSON.stringify(options),
+      this._storage._scope, __storageListOptionsJson(options),
     );
     return new SyncKvListIterator(
       this._root, generation, cursor,
@@ -1677,7 +1684,7 @@ class DurableObjectStorage {
     if (!this._transactionControl) await Promise.resolve();
     if (!this._flushPendingPuts()) return new Map();
     return __unwrapStoredMap(__storage_list(
-      this._scope, JSON.stringify(options), __storedSentinel));
+      this._scope, __storageListOptionsJson(options), __storedSentinel));
   }
   async deleteAll() {
     this._assertTransactionActive("deleteAll");
