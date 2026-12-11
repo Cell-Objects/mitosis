@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-const DEFAULT_CONTROL_URL: &str = "https://celld.dev";
 const DEFAULT_ENVIRONMENT: &str = "prod";
 const MAX_PRESENCE_CELLS: usize = 50;
 const MAX_PRESENCE_CELL_ID_BYTES: usize = 200;
@@ -2497,8 +2496,8 @@ async fn wait_for_approval(
 
 fn options_from_env() -> anyhow::Result<ConnectOptions> {
     Ok(ConnectOptions {
-        control_url: std::env::var("CELLOBJECTS_CONTROL_URL")
-            .unwrap_or_else(|_| DEFAULT_CONTROL_URL.to_string()),
+        // Mitosis has no default control plane: celld's pointed at a service of Deno's.
+        control_url: std::env::var("CELLOBJECTS_CONTROL_URL").unwrap_or_default(),
         environment: std::env::var("CELLOBJECTS_ENV")
             .unwrap_or_else(|_| DEFAULT_ENVIRONMENT.to_string()),
         force: false,
@@ -2762,6 +2761,11 @@ fn current_time_ms() -> u64 {
 }
 
 fn normalized_control_url(value: &str) -> anyhow::Result<String> {
+    if value.trim().is_empty() {
+        return Err(anyhow!(
+            "no control plane given: pass --control-url URL or set CELLOBJECTS_CONTROL_URL (cellobjects has no default control plane)"
+        ));
+    }
     let value = value.trim_end_matches('/');
     let url = url::Url::parse(value).context("invalid control plane URL")?;
     if url.scheme() != "https"
@@ -2828,7 +2832,7 @@ fn machine_hostname() -> String {
 
 fn print_connect_help() {
     let _ = crate::cli_output::Output::new(crate::cli_output::Format::Text)
-        .help("Connect this cellobjects installation to the Managed Control Plane.\n\nUSAGE:\n  cellobjects connect [--env prod] [--control-url https://celld.dev] [--force]");
+        .help("Connect this cellobjects installation to a Managed Control Plane.\n\nUSAGE:\n  cellobjects connect --control-url URL [--env prod] [--force]\n\nThere is no default control plane: give its address with --control-url or CELLOBJECTS_CONTROL_URL.");
 }
 
 fn print_credentials_help() {

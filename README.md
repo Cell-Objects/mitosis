@@ -35,8 +35,9 @@ The program is called `cellobjects`, and its settings are `CELLOBJECTS_*`.
   bridges that celld created, which carry `celld` names and labels. Remove
   them after the switch.
 - Traces and logs report the service name `cellobjects`.
-- `cellobjects connect` still defaults to `https://celld.dev`, celld's
-  managed control plane. Pass `--control-url` to use another.
+- `cellobjects connect` has no default control plane, where celld's pointed
+  at a service of Deno's. Give one with `--control-url` or
+  `CELLOBJECTS_CONTROL_URL`.
 
 ## What it is
 
