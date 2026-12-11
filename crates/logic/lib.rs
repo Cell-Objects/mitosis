@@ -1,6 +1,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-//! Clean-sheet celld decision core.
+//! Clean-sheet cellobjects decision core.
 //!
 //! [`on_event`] is the only way behavioral state advances. The production
 //! executor and deterministic simulator both feed it events and perform the
@@ -82,7 +82,7 @@ pub struct RestoreSpec {
     pub epoch: Epoch,
     /// This activation conditionally created epoch one, so no replica can
     /// precede it. The bucket shell reports a missing record only when no LTX
-    /// exists under `cells/<cell>/ltx/`. A record deleted outside celld
+    /// exists under `cells/<cell>/ltx/`. A record deleted outside cellobjects
     /// therefore produces a fresh activation only when that prefix holds no
     /// LTX of the cell: before the first drain of a node bundle, or after the
     /// LTX was deleted as well.
@@ -193,8 +193,8 @@ struct CachedNodeLease {
 /// - `Inactive` is out of memory and owned by nobody: removed from the host,
 ///   needing a cold start (state 5, and the initial state of every cell).
 ///
-/// Note that celld and Cloudflare use "evict" differently. Cloudflare evicts a
-/// cell *off its host*, which produces `Inactive`. celld evicts a cell *out of
+/// Note that cellobjects and Cloudflare use "evict" differently. Cloudflare evicts a
+/// cell *off its host*, which produces `Inactive`. cellobjects evicts a cell *out of
 /// memory*, which produces `Dormant`, and shedding is what then publishes it
 /// unowned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,7 +295,7 @@ pub enum Phase {
 }
 
 /// One authority observation from one state-machine boundary.
-#[cfg(celld_internal_tests)]
+#[cfg(cellobjects_internal_tests)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorityObserverSnapshot {
     pub node_authoritative: bool,
@@ -305,7 +305,7 @@ pub struct AuthorityObserverSnapshot {
 }
 
 /// The independent inputs for one StepSafety census.
-#[cfg(celld_internal_tests)]
+#[cfg(cellobjects_internal_tests)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepSafetyObserverSnapshot {
     pub occupied_counter: usize,
@@ -315,7 +315,7 @@ pub struct StepSafetyObserverSnapshot {
 }
 
 /// The reported name of a phase. Stable across internal renames, because
-/// `/state` and `celld diagnose` publish it.
+/// `/state` and `cellobjects diagnose` publish it.
 fn phase_name(phase: &Phase) -> &'static str {
     match phase {
         Phase::Inactive => "inactive",
@@ -651,7 +651,7 @@ pub struct State {
     /// Number of cell-table entries inspected by the shutdown release pump.
     /// Instrumentation uses this to enforce a structural work bound instead
     /// of timing a host whose speed is unrelated to the decision.
-    #[cfg(celld_internal_tests)]
+    #[cfg(cellobjects_internal_tests)]
     drain_table_visits: u64,
     /// Cells reserved at the shutdown or generation-swap quiesce boundary.
     /// The set is bounded by `max_releases`, so an actor event can promote an
@@ -823,7 +823,7 @@ pub struct State {
     /// adoption, so the pump reads it where it decides, and no cell can hold
     /// a swap flag it is not swapping under.
     swap_eager_classes: BTreeSet<String>,
-    /// The shedding latch. celld kept this in the executor, which meant the
+    /// The shedding latch. cellobjects kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
     /// simulation could not reach. It is carried here so a sample
     /// sequence is replayable.
@@ -848,7 +848,7 @@ impl State {
             config,
             fenced: false,
             draining: false,
-            #[cfg(celld_internal_tests)]
+            #[cfg(cellobjects_internal_tests)]
             drain_table_visits: 0,
             quiescing_cells: BTreeSet::new(),
             releasing_cells: BTreeSet::new(),
@@ -962,7 +962,7 @@ impl State {
     ///
     /// An observer joins these snapshots by cell before it discards each cell
     /// identifier. A node-wide census cannot preserve that association.
-    #[cfg(celld_internal_tests)]
+    #[cfg(cellobjects_internal_tests)]
     pub fn phase_snapshot_for_test(&self) -> BTreeMap<CellId, Phase> {
         self.cells
             .iter()
@@ -971,7 +971,7 @@ impl State {
     }
 
     /// Return the authority inputs from one observation boundary.
-    #[cfg(celld_internal_tests)]
+    #[cfg(cellobjects_internal_tests)]
     pub fn authority_observer_snapshot(&self, cell: &str) -> AuthorityObserverSnapshot {
         AuthorityObserverSnapshot {
             node_authoritative: self.node_authoritative(),
@@ -982,7 +982,7 @@ impl State {
     }
 
     /// Return both sides of each structural count from the decision core.
-    #[cfg(celld_internal_tests)]
+    #[cfg(cellobjects_internal_tests)]
     pub fn step_safety_observer_snapshot(&self) -> StepSafetyObserverSnapshot {
         StepSafetyObserverSnapshot {
             occupied_counter: self.occupied,
@@ -1084,12 +1084,12 @@ impl State {
     /// Return the release pump's exact cell-table work for a bounded
     /// work assertion. This is not elapsed time, so the result is stable on
     /// every host and under every scheduler.
-    #[cfg(celld_internal_tests)]
+    #[cfg(cellobjects_internal_tests)]
     pub fn drain_table_visits_for_test(&self) -> u64 {
         self.drain_table_visits
     }
 
-    #[cfg(celld_internal_tests)]
+    #[cfg(cellobjects_internal_tests)]
     fn record_drain_table_visits(&mut self, visits: usize) {
         self.drain_table_visits = self.drain_table_visits.saturating_add(visits as u64);
     }
@@ -1811,7 +1811,7 @@ impl State {
     /// resident and idle, but pinned by a `Regular` or `Outbound` socket that
     /// cannot outlive the isolate.
     ///
-    /// This is the cell's own criteria, not a decision to evict. celld also
+    /// This is the cell's own criteria, not a decision to evict. cellobjects also
     /// refuses eviction for an imminent or uncovered alarm and for state the
     /// bucket cannot restore; those are policy and are checked separately.
     pub fn is_hibernatable(&self, id: &str) -> bool {
@@ -3346,7 +3346,7 @@ impl State {
                 // Every activation takes a fresh epoch. The LTX metadata does
                 // not survive an eviction, so a same-epoch wake would restart
                 // at TXID 1 inside a populated prefix and mix two writer
-                // lineages (CelldWriterGeneration.tla, #158). The CAS also
+                // lineages (CellObjectsWriterGeneration.tla, #158). The CAS also
                 // settles the older resume-vs-release race deterministically.
                 self.admit_or_queue_activation(id, &mut cell, ColdStart::ReadOwner, effects);
                 effects.push(Effect::ScheduleTimer {
@@ -5637,7 +5637,7 @@ impl State {
         // before resident work can spend the complete bounded batch. The
         // general dormant walk below remains after residents because an idle
         // application cell carries no comparable background obligation.
-        #[cfg(celld_internal_tests)]
+        #[cfg(cellobjects_internal_tests)]
         self.record_drain_table_visits(self.cells.len());
         let dormant_queues: Vec<(CellId, Epoch)> = self
             .cells
@@ -5668,7 +5668,7 @@ impl State {
         // Reserve the complete batch even when its cells are active. Future
         // requests wait in `cell.requests`; the already-running requests keep
         // the runtime pinned until their activity guards finish.
-        #[cfg(celld_internal_tests)]
+        #[cfg(cellobjects_internal_tests)]
         self.record_drain_table_visits(self.cells.len());
         let mut residents: Vec<(CellId, bool, u64, RequestId, u64)> = self
             .cells
@@ -5737,7 +5737,7 @@ impl State {
         // that record only makes a successor wait out the node lease. The
         // runtime is already stopped, so the drain releases the record
         // directly.
-        #[cfg(celld_internal_tests)]
+        #[cfg(cellobjects_internal_tests)]
         self.record_drain_table_visits(self.cells.len());
         let dormant: Vec<(CellId, Epoch)> = self
             .cells
@@ -6308,7 +6308,7 @@ impl State {
         // includes a cell whose proof is in flight, so comparing it directly
         // nominates cells the evictions already under way will account for,
         // and the node settles below its floor by up to the whole bound --
-        // the mistake celld's eviction budget documents: spend the cut on
+        // the mistake cellobjects's eviction budget documents: spend the cut on
         // commit, never on nomination.
         while self.eviction_permits.len() < self.config.max_evictions
             && self.occupied().saturating_sub(self.eviction_permits.len()) > self.shed_floor

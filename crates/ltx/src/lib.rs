@@ -1,6 +1,6 @@
 #![warn(clippy::disallowed_methods, clippy::disallowed_types)]
 
-//! `celld-ltx` provides embeddable streaming replication for a SQLite database.
+//! `cellobjects-ltx` provides embeddable streaming replication for a SQLite database.
 //! It captures WAL data as LTX segments, reads and writes replica storage,
 //! restores databases, compacts levels, and reads bundle objects.
 //!
@@ -44,9 +44,9 @@ pub mod internal {
 
 // ── Crate-root re-exports — the ergonomic public surface ────────────────
 //
-// These `pub use` aliases let a host use `celld_ltx::Db`, `celld_ltx::Replica`,
-// and `celld_ltx::restore` without naming the owning module. The original module
-// paths, such as `celld_ltx::db::Db`, remain valid.
+// These `pub use` aliases let a host use `cellobjects_ltx::Db`, `cellobjects_ltx::Replica`,
+// and `cellobjects_ltx::restore` without naming the owning module. The original module
+// paths, such as `cellobjects_ltx::db::Db`, remain valid.
 
 // Re-export the error model at the crate root.
 pub use error::{new_ltx_error, Error, LTXError, Result};
@@ -83,7 +83,7 @@ pub use ltx::FileInfo;
 /// Re-exported from [`crate::client::file::FileReplicaClient`].
 pub use client::file::FileReplicaClient;
 
-/// The bundle overlay (celld-original, self-contained).
+/// The bundle overlay (cellobjects-original, self-contained).
 /// Re-exported from [`crate::client::bundle`].
 pub use client::bundle::BundleFetcher;
 pub use client::bundle::BundleOverlayClient;

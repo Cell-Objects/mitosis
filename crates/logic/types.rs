@@ -123,7 +123,7 @@ pub struct Config {
     ///
     /// Without this a swallowed effect is invisible: no event ever arrives, no
     /// timer is watching, and the request waits forever while every piece of
-    /// state remains perfectly consistent. celld shipped that and parked
+    /// state remains perfectly consistent. cellobjects shipped that and parked
     /// requests past ninety seconds. `None` restores the old behaviour, which
     /// callers use only when they need to observe an indefinite wait.
     pub operation_deadline_ms: Option<u64>,
@@ -402,7 +402,7 @@ pub enum Timer {
 /// somebody decides how a new channel is held and how it is released.
 ///
 /// The core stores a channel and hands it back. It never reads it. A `match`
-/// on `Channel` inside `celld-logic` would split one output invariant into a
+/// on `Channel` inside `cellobjects-logic` would split one output invariant into a
 /// separate rule for each channel.
 ///
 /// An alarm is missing here on purpose, and stays missing. Its consuming
@@ -1291,7 +1291,7 @@ pub enum StopCause {
     },
     Fence,
     /// A durability proof came back negative, so this runtime's memory and its
-    /// local database may hold writes the bucket does not. celld has just told
+    /// local database may hold writes the bucket does not. cellobjects has just told
     /// the caller those writes failed; continuing to serve them is the
     /// divergence, not the failure. Stop, keep no local snapshot, and let the
     /// next activation restore from the bucket.

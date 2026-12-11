@@ -8,7 +8,7 @@ without a note matches Cloudflare.
 - **Experimental**: can change without notice.
 - **No**: not implemented.
 
-celld rejects an unsupported configuration or API at deployment or first use.
+cellobjects rejects an unsupported configuration or API at deployment or first use.
 An unsupported feature that does not cause an error is a defect.
 
 ## Services
@@ -62,14 +62,14 @@ An unsupported feature that does not cause an error is a defect.
 ### [Fetch, Request, Response, and Headers](https://developers.cloudflare.com/workers/runtime-apis/fetch/)
 
 - The `cache` request option is unavailable.
-- An inbound `Request` has a `cf` object without Cloudflare edge fields. celld
+- An inbound `Request` has a `cf` object without Cloudflare edge fields. cellobjects
   cannot prove the geolocation, colo, or TLS metadata.
-- celld removes `Content-Length` from a Worker response, except for a `HEAD`
+- cellobjects removes `Content-Length` from a Worker response, except for a `HEAD`
   response.
 - A remote Durable Object call cannot retry after request-body transmission
-  starts because celld keeps no replay copy.
+  starts because cellobjects keeps no replay copy.
 - A remote Durable Object call waits for a rejected owner generation to change
-  for at most `CELLD_OPERATION_DEADLINE_MS`.
+  for at most `CELLOBJECTS_OPERATION_DEADLINE_MS`.
 
 ### [Bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/)
 
@@ -77,7 +77,7 @@ Only the binding types in the [services table](#services) are available.
 
 ### [Context](https://developers.cloudflare.com/workers/runtime-apis/context/)
 
-- `passThroughOnException()` has no effect because celld has no CDN fallback.
+- `passThroughOnException()` has no effect because cellobjects has no CDN fallback.
 - `ctx.facets` is available only inside a Durable Object.
 
 ### [Handlers](https://developers.cloudflare.com/workers/runtime-apis/handlers/)
@@ -93,7 +93,7 @@ The `tail` and `email` handlers are unavailable.
 
 ### [Streams](https://developers.cloudflare.com/workers/runtime-apis/streams/)
 
-- celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
+- cellobjects expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
 
@@ -103,7 +103,7 @@ The `tail` and `email` handlers are unavailable.
   socket returned in the response stays open.
 - Each isolate-polled input queue has a 1 MiB budget for non-terminal frames. A
   message larger than 1 MiB uses the complete budget.
-- If the isolate stops polling, celld discards unread frames during cleanup. A
+- If the isolate stops polling, cellobjects discards unread frames during cleanup. A
   later pull reports an abnormal close.
 - A WebSocket transport cannot move to a new cell owner. A client must reconnect
   with the same application operation ID.
@@ -143,7 +143,7 @@ execution.
 
 ### [Node.js compatibility](https://developers.cloudflare.com/workers/runtime-apis/nodejs/)
 
-- celld implements `node:assert`, `node:async_hooks`, `node:buffer`,
+- cellobjects implements `node:assert`, `node:async_hooks`, `node:buffer`,
   `node:diagnostics_channel`, `node:events`, `node:fs`, `node:os`, `node:path`,
   `node:stream`, `node:timers/promises`, and `node:util`.
 - `node:diagnostics_channel` does not export messages to a tail Worker.
@@ -158,7 +158,7 @@ execution.
 - The global `process` matches workerd for each field that it defines, such
   as `process.execPath`, `process.argv`, and `process.title`. Other fields,
   such as `process.kill` and `process.features`, are undefined.
-- The celld bundler supports a synchronous CommonJS `require()` of a Node.js
+- The cellobjects bundler supports a synchronous CommonJS `require()` of a Node.js
   built-in module. A raw ESM Worker has no global `require()`.
 - A Node.js built-in module object is writable, so a dependency such as
   `graceful-fs` can patch it at load. The patch stays in its isolate.
@@ -167,7 +167,7 @@ execution.
 
 ### [Cache](https://developers.cloudflare.com/workers/runtime-apis/cache/)
 
-celld provides an always-miss cache because it has no shared edge cache.
+cellobjects provides an always-miss cache because it has no shared edge cache.
 `put()` validates and consumes a response but stores nothing, `match()` returns
 `undefined`, and `delete()` returns `false`.
 
@@ -175,8 +175,8 @@ celld provides an always-miss cache because it has no shared edge cache.
 
 - A socket cannot outlive its event. A Durable Object must reconnect during a
   later event.
-- celld verifies a TLS server against its bundled Mozilla root store.
-- celld does not block the destination ports that Cloudflare blocks. The fleet
+- cellobjects verifies a TLS server against its bundled Mozilla root store.
+- cellobjects does not block the destination ports that Cloudflare blocks. The fleet
   network controls the egress policy.
 
 ### BroadcastChannel
@@ -185,7 +185,7 @@ The class exists so that a bundle can load, but its constructor throws.
 
 ## Compatibility flags
 
-celld honors these compatibility flags:
+cellobjects honors these compatibility flags:
 
 - `delete_all_deletes_alarm`
 - `js_rpc`
@@ -194,12 +194,12 @@ celld honors these compatibility flags:
 - `websocket_standard_binary_type`
 - The static-assets navigation flags
 
-celld accepts every other flag without effect.
+cellobjects accepts every other flag without effect.
 `Cloudflare.compatibilityFlags` reports only the honored flags.
 
 ## Wrangler configuration
 
-`celld deploy` accepts `wrangler.jsonc` or `wrangler.json`, not
+`cellobjects deploy` accepts `wrangler.jsonc` or `wrangler.json`, not
 `wrangler.toml`.
 
 The `name` value must contain 1 to 63 lowercase ASCII letters, digits, or
@@ -222,12 +222,12 @@ Any other top-level key, including `routes`, stops the deployment.
 JavaScript expression, as in Wrangler. A rule `type` must be `Text`, `Data`,
 or `CompiledWasm`, and each glob must have the form `**/*.ext` or `*.ext`,
 because esbuild selects a loader by extension. Two rules that give one
-extension different types stop the deployment. celld already applies
+extension different types stop the deployment. cellobjects already applies
 `CompiledWasm` to `**/*.wasm`, so only that type is valid for `.wasm`.
 `no_bundle` skips esbuild, so `no_bundle` with `define` or `rules` stops the
 deployment.
 
-An asset-only project can omit `main`. `celld deploy` refuses an unsafe asset
+An asset-only project can omit `main`. `cellobjects deploy` refuses an unsafe asset
 path, and `.assetsignore` requires Wrangler.
 
 See [Limitations](limitations.md) for the operational limits.

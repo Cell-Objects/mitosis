@@ -32,8 +32,8 @@ env:
   IMAGE: ghcr.io/denoland/celld
 
 jobs:
-  build-celld:
-    name: Build celld ${{ matrix.target }}
+  build-cellobjects:
+    name: Build cellobjects ${{ matrix.target }}
     if: github.event_name != 'release'
     strategy:
       fail-fast: false
@@ -56,8 +56,8 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
           cargo build --release --locked
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
-          target/release/celld --version | grep -F "$version"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellobjects/Cargo.toml | head -1)
+          target/release/cellobjects --version | grep -F "$version"
 
       - name: Package
         run: |
@@ -65,13 +65,13 @@ jobs:
           mkdir -p out
           # -n omits name and timestamp so the envelope is reproducible
           # whenever the binary is.
-          gzip -9 -n -c target/release/celld \
-            > "out/celld-${{ matrix.target }}.gz"
+          gzip -9 -n -c target/release/cellobjects \
+            > "out/cellobjects-${{ matrix.target }}.gz"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: celld-${{ matrix.target }}
-          path: out/celld-${{ matrix.target }}.gz
+          name: cellobjects-${{ matrix.target }}
+          path: out/cellobjects-${{ matrix.target }}.gz
           if-no-files-found: error
 
   # The Dockerfile must build and its test stage pass before anything can
@@ -99,11 +99,11 @@ jobs:
       - name: Build and test the image
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellobjects/Cargo.toml | head -1)
           docker buildx build \
             --platform linux/amd64 \
-            --build-arg "CELLD_COMMIT=$GITHUB_SHA" \
-            --build-arg "CELLD_VERSION=$version" \
+            --build-arg "CELLOBJECTS_COMMIT=$GITHUB_SHA" \
+            --build-arg "CELLOBJECTS_VERSION=$version" \
             --cache-from "type=registry,ref=$IMAGE:buildcache-amd64" \
             .
 
@@ -111,7 +111,7 @@ jobs:
     name: Attest and draft the release
     if: github.event_name != 'release'
     needs:
-      - build-celld
+      - build-cellobjects
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
@@ -139,7 +139,7 @@ jobs:
             x86_64-unknown-linux-gnu \
             aarch64-unknown-linux-gnu \
             aarch64-apple-darwin; do
-            test -f "celld-$target.gz"
+            test -f "cellobjects-$target.gz"
           done
 
       # Attestations require a public repository. Other repository visibilities
@@ -155,7 +155,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellobjects/Cargo.toml | head -1)
           tag="v$version"
           existing=$(gh release view "$tag" --json isDraft \
             --jq .isDraft 2>/dev/null || echo "absent")
@@ -215,10 +215,10 @@ jobs:
       - name: Resolve and validate the release tag
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellobjects/Cargo.toml | head -1)
           test "${{ github.event.release.tag_name }}" = "v$version"
           echo "TAG_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "CELLD_VERSION=$version" >> "$GITHUB_ENV"
+          echo "CELLOBJECTS_VERSION=$version" >> "$GITHUB_ENV"
 
       # Registry cache export (--cache-to type=registry) needs the
       # docker-container driver; the default docker driver cannot export.
@@ -238,8 +238,8 @@ jobs:
           cache="$IMAGE:buildcache-${{ matrix.suffix }}"
           docker buildx build \
             --platform "${{ matrix.platform }}" \
-            --build-arg "CELLD_COMMIT=$TAG_SHA" \
-            --build-arg "CELLD_VERSION=$CELLD_VERSION" \
+            --build-arg "CELLOBJECTS_COMMIT=$TAG_SHA" \
+            --build-arg "CELLOBJECTS_VERSION=$CELLOBJECTS_VERSION" \
             --cache-from "type=registry,ref=$cache" \
             --cache-to "type=registry,ref=$cache,mode=max" \
             --provenance=mode=max \
@@ -267,10 +267,10 @@ jobs:
       - name: Resolve and validate the release tag
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellobjects/Cargo.toml | head -1)
           test "${{ github.event.release.tag_name }}" = "v$version"
           echo "TAG_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "CELLD_VERSION=$version" >> "$GITHUB_ENV"
+          echo "CELLOBJECTS_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Log in to GHCR
         env:
@@ -285,7 +285,7 @@ jobs:
           docker buildx imagetools create \
             --tag "$IMAGE:sha-$TAG_SHA" \
             --tag "$IMAGE:${{ github.event.release.tag_name }}" \
-            --tag "$IMAGE:$CELLD_VERSION" \
+            --tag "$IMAGE:$CELLOBJECTS_VERSION" \
             --tag "$IMAGE:latest" \
             "$IMAGE:$TAG_SHA-amd64" \
             "$IMAGE:$TAG_SHA-arm64"

@@ -1,15 +1,15 @@
 # Limitations
 
-celld v0.6.3 is a beta release with these operational limits. See
+cellobjects v0.6.3 is a beta release with these operational limits. See
 [Cloudflare compatibility](cloudflare-compat.md) for the supported services,
 APIs, and Wrangler configuration.
 
 ## Fleets
 
-- A fleet runs one application. celld has no account service, multi-tenant
+- A fleet runs one application. cellobjects has no account service, multi-tenant
   scheduler, or managed ingress.
 - A fleet stores its durable state in an S3-compatible bucket, a Google Cloud
-  Storage bucket, or an Azure Blob Storage container. Only `celld dev` can use
+  Storage bucket, or an Azure Blob Storage container. Only `cellobjects dev` can use
   the local SQLite object store.
 - Ownership balancing counts cells by node weight, not by CPU or memory use.
   It moves only hibernated cells, so a fleet without idle eviction balances
@@ -17,7 +17,7 @@ APIs, and Wrangler configuration.
 
 ## Networking and security
 
-- celld does not terminate TLS. Terminate public TLS at an ingress proxy, and
+- cellobjects does not terminate TLS. Terminate public TLS at an ingress proxy, and
   put the internal listener on a private network or an encrypted overlay.
 - Peer traffic is plaintext HTTP. The fleet HMAC authenticates tunnel
   establishment and control requests but does not encrypt data, so the network

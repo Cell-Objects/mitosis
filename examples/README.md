@@ -1,6 +1,6 @@
 # Examples
 
-These small Wrangler projects demonstrate the Workers platform that `celld`
+These small Wrangler projects demonstrate the Workers platform that `cellobjects`
 supports, one service or API at a time:
 
 - `hello/` — a stateless Worker `fetch` handler
@@ -38,7 +38,7 @@ supports, one service or API at a time:
 Deploy an example from its directory to the same bucket the nodes use:
 
 ```sh
-celld deploy . --bucket s3://my-cells-bucket
+cellobjects deploy . --bucket s3://my-cells-bucket
 ```
 
 The counter example uses the `name` query parameter as the Durable Object

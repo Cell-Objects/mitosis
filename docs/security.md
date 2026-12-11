@@ -1,11 +1,11 @@
 # Security
 
-celld v0.6.3 is a beta release. It is not safe for hostile multi-tenant use.
+cellobjects v0.6.3 is a beta release. It is not safe for hostile multi-tenant use.
 Only the latest release receives security fixes.
 
 ## Security boundary
 
-One fleet runs one application. celld trusts the application code, the fleet
+One fleet runs one application. cellobjects trusts the application code, the fleet
 nodes, and the operators. Application code can use its configured bindings and
 can consume shared node resources. Do not run code from mutually distrusting
 tenants in one fleet.
@@ -15,24 +15,24 @@ receives them as function parameters, and `globalThis` carries no
 `__`-prefixed property. A Worker Loader worker with `globalOutbound: null`
 therefore reaches the host only through the capabilities in its `env`.
 
-celld depends on two external boundaries: a trusted private network protects
+cellobjects depends on two external boundaries: a trusted private network protects
 the internal listener, and object storage credentials control the fleet.
 
 ## Separate the listeners
 
-celld opens two HTTP listeners and terminates TLS on neither.
+cellobjects opens two HTTP listeners and terminates TLS on neither.
 
 | Listener | Serves | Required protection |
 | --- | --- | --- |
 | `--listen` (public) | The deployed Worker | Terminate TLS and authenticate users in a proxy or the application. |
 | `--internal-listen` (default `127.0.0.1:0`, a free loopback port) | The peer protocol and the operator API | Restrict access to trusted operators and fleet nodes. Never expose it to the public internet. Use an encrypted overlay such as WireGuard or Tailscale when the network does not provide confidentiality. |
 
-`--advertise` gives peers the internal address. celld rejects an explicit
+`--advertise` gives peers the internal address. cellobjects rejects an explicit
 `--advertise` or a non-loopback `--listen` without an explicit
-`--internal-listen`. celld cannot verify a hostname or a translated port, so
+`--internal-listen`. cellobjects cannot verify a hostname or a translated port, so
 you must route the advertised address to the internal listener.
 
-The public listener reserves only `/.well-known/celld/health`: 200 with
+The public listener reserves only `/.well-known/cellobjects/health`: 200 with
 `{"ok":true}` when healthy, 503 otherwise. The Worker owns every other public
 path, including `/health`. The internal listener returns 404 for an unknown
 path, so an operator request cannot become an application request.
@@ -119,16 +119,16 @@ returns keeps the request pending.
 
 ## Set the forwarded-header policy
 
-celld ignores `X-Forwarded-Host` and `X-Forwarded-Proto` by default. Set
-`--trust-forwarded-headers` or `CELLD_TRUST_FORWARDED_HEADERS=1` only when a
-trusted proxy replaces both headers. celld uses the last value in each header,
+cellobjects ignores `X-Forwarded-Host` and `X-Forwarded-Proto` by default. Set
+`--trust-forwarded-headers` or `CELLOBJECTS_TRUST_FORWARDED_HEADERS=1` only when a
+trusted proxy replaces both headers. cellobjects uses the last value in each header,
 so an earlier client value cannot override the proxy value.
 
-celld takes the path and query from the request target and ignores the scheme
+cellobjects takes the path and query from the request target and ignores the scheme
 and authority of an absolute-form target. Without a trusted proxy, the `Host`
-header sets the hostname in `request.url`. celld accepts a hostname, an IPv4
+header sets the hostname in `request.url`. cellobjects accepts a hostname, an IPv4
 address, or a bracketed IPv6 address, with an optional port. It rejects
-malformed and noncanonical values and falls back to `celld.local`.
+malformed and noncanonical values and falls back to `cellobjects.local`.
 
 The hostname is still client-controlled. Do not use an unchecked hostname for
 an authorization decision. Use a trusted proxy, or check the hostname against a
@@ -137,8 +137,8 @@ list in the Worker.
 ## Limit request bodies
 
 The public listener and `/do/<ID>` limit a request body to 1 GiB by default.
-Set `CELLD_MAX_REQUEST_BODY_BYTES` to a smaller positive value to lower it.
-celld returns 413 for a declared oversized body and when a Worker reads past
+Set `CELLOBJECTS_MAX_REQUEST_BODY_BYTES` to a smaller positive value to lower it.
+cellobjects returns 413 for a declared oversized body and when a Worker reads past
 the limit.
 
 For a method other than `GET` or `HEAD`, `/do/<ID>` streams a body of unknown
@@ -157,5 +157,5 @@ disclosure.
 Each cell is a SQLite database with one writer. An ownership epoch fences each
 cell, so a node that loses its lease cannot modify the current state. This
 fencing protects storage consistency. It does not isolate hostile
-applications. See [what celld guarantees](guarantees.md) and
+applications. See [what cellobjects guarantees](guarantees.md) and
 [limitations](limitations.md).

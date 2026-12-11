@@ -1,5 +1,5 @@
-# Clean-sheet celld workspace. `crates/logic` owns all behavioral state and
-# decisions; `crates/celld` is only an effect executor and adapter host.
+# Clean-sheet cellobjects workspace. `crates/logic` owns all behavioral state and
+# decisions; `crates/cellobjects` is only an effect executor and adapter host.
 [workspace]
 resolver = "2"
 members = ["crates/*"]
@@ -42,8 +42,8 @@ async-trait = "0.1"
 axum = { version = "0.7", features = ["multipart"] }
 base64 = "0.22"
 bytes = "1"
-celld-logic = { path = "crates/logic" }
-celld-ltx = { path = "crates/ltx" }
+cellobjects-logic = { path = "crates/logic" }
+cellobjects-ltx = { path = "crates/ltx" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 encoding_rs = "0.8"
@@ -54,7 +54,7 @@ encoding_rs = "0.8"
 #
 # The feature is unstable by name, so a 0.8.x release can rename or drop it
 # without upstream calling that a break, and a caret range would take it. Deno
-# Land maintains fastwebsockets, so celld carries that risk knowingly; the
+# Land maintains fastwebsockets, so cellobjects carries that risk knowingly; the
 # version is exact to keep the upgrade a decision rather than a surprise.
 fastwebsockets = { version = "=0.8.1", default-features = false, features = ["upgrade", "with_axum", "unstable-split"] }
 flate2 = "1"
@@ -122,7 +122,7 @@ rusqlite = "0.31"
 # 0.23.45 fixes GHSA-2mjx-qc3c-rqvc, where rustls accepts a TLS 1.3
 # handshake message across an encryption level boundary.
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
-# celld never imports rustls-webpki; this entry only sets a floor. 0.103.16
+# cellobjects never imports rustls-webpki; this entry only sets a floor. 0.103.16
 # rejects every chain through the eight eMudhra intermediate CA certificates
 # whose private keys are public, and rustls itself accepts 0.103.14. Without
 # the floor, a resolver can select a version that still trusts those chains

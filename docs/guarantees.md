@@ -1,7 +1,7 @@
-# What celld guarantees
+# What cellobjects guarantees
 
-celld makes two promises. Exactly one node serves a cell at a time, so two
-machines never write the same database. celld does not acknowledge a write
+cellobjects makes two promises. Exactly one node serves a cell at a time, so two
+machines never write the same database. cellobjects does not acknowledge a write
 until the write survives a failure, so an acknowledged write is never lost. Both
 promises require a bucket with working conditional writes and ranged reads, and
 a supervisor that restarts the process.
@@ -15,7 +15,7 @@ a supervisor that restarts the process.
   write.
 - Ranged reads: a read must return the requested byte range and the bytes from
   that range.
-- For epoch GC (`CELLD_LTX_RETENTION_SECS`) only, list-after-write consistency:
+- For epoch GC (`CELLOBJECTS_LTX_RETENTION_SECS`) only, list-after-write consistency:
   a listing after a successful write must include the written object. Amazon
   S3, Cloudflare R2, Google Cloud Storage, and Azure Blob Storage provide it. A
   Tigris Global or Dual-region bucket provides it only in the region of the
@@ -45,14 +45,14 @@ not apply `If-Match` to a PUT. For an `az://` bucket, the NAME is the container.
 
 ## The storage test
 
-`celld diagnose` sends four conditional writes to the bucket:
+`cellobjects diagnose` sends four conditional writes to the bucket:
 
 ```
 ok bucket conditional write (create, reject-create, update, reject-stale)
 ```
 
 Two of the four must fail; if the store accepts either, the command exits with
-an error that names the store. Use `celld diagnose --read-only` with a
+an error that names the store. Use `cellobjects diagnose --read-only` with a
 credential that cannot write.
 
 Each node runs the same writes before it serves, then reads a range of a second
@@ -63,23 +63,23 @@ can end. The node stops immediately when a required conditional write or ranged
 read is unsupported, when the store ignores a condition or the `Range` header,
 or when it returns a wrong range or wrong bytes.
 
-A process that stops mid-test can leave a small object under `probe/`; celld
+A process that stops mid-test can leave a small object under `probe/`; cellobjects
 never reads it.
 
-celld reserves `probe/`, `cells/`, `nodes/`, `node-cells/`, `fleet/`, `deploy/`,
+cellobjects reserves `probe/`, `cells/`, `nodes/`, `node-cells/`, `fleet/`, `deploy/`,
 `deploy-blobs/`, `log/`, `wake/`, and `telemetry/`, and deletes objects under
 some of them. An application must not write under any of them.
 
 An operator must not delete, expire, or overwrite an object under these
-prefixes, except under `probe/` and `telemetry/`. celld reads these objects to
-fence and restore cells, and celld deletes the objects that it no longer needs.
+prefixes, except under `probe/` and `telemetry/`. cellobjects reads these objects to
+fence and restore cells, and cellobjects deletes the objects that it no longer needs.
 A bucket lifecycle rule therefore must not select an object under another
 reserved prefix. With a key prefix, each reserved prefix follows the key prefix,
 for example `PREFIX/telemetry/`.
 
 ## The supervisor
 
-Run celld under a supervisor that restarts the process, such as systemd, Docker
+Run cellobjects under a supervisor that restarts the process, such as systemd, Docker
 with a restart policy, or Kubernetes. A node that loses its lease fences itself
 and exits, and without a restart the fleet loses that capacity. The supervisor
 must restart without an attempt limit and wait at least one lease lifetime
@@ -95,19 +95,19 @@ create when no record exists, or a compare-and-swap on an existing record, so
 two nodes cannot acquire the same cell. Every activation, a takeover or a local
 wake, advances the epoch, so an epoch never has two writers.
 
-The record is `cells/<cell>/own.json`. celld never deletes it, and it must stay
+The record is `cells/<cell>/own.json`. cellobjects never deletes it, and it must stay
 in the bucket for the life of the cell. A missing record next to LTX under
 `cells/<cell>/ltx/` means that the record was lost, for example to a lifecycle
-rule. celld then refuses to acquire the cell, because a new record at epoch 1
+rule. cellobjects then refuses to acquire the cell, because a new record at epoch 1
 would start it with an empty database. Each request that must read the record,
 to acquire the cell or to find its owner, fails, and the node writes
-`celld ownership record lost` to stderr. The node then refuses the cell for 10
+`cellobjects ownership record lost` to stderr. The node then refuses the cell for 10
 seconds without a bucket request, so it writes the line at most once in that
 interval. A node that still serves the cell keeps serving it and keeps writing
 LTX until it stops. That node cannot acknowledge a write that a bucket proof
 covers, because the record no longer names it, so the write fails and the node
-writes `celld output gate` to stderr. With `CELLD_DURABILITY=bucket`, every
-write takes a bucket proof. celld detects the loss only from LTX under
+writes `cellobjects output gate` to stderr. With `CELLOBJECTS_DURABILITY=bucket`, every
+write takes a bucket proof. cellobjects detects the loss only from LTX under
 `cells/<cell>/ltx/`. A new cell can keep its first writes in a node bundle under
 `log/` until the tiering path drains them, so a loss before that drain starts
 the cell empty.
@@ -116,13 +116,13 @@ To restore the cell, first stop each node that served the cell with SIGTERM, not
 with `POST /shutdown?handoff=preserve`. A preserved restart resumes its cells
 without a read of the record, so the node keeps serving the cell. No peer can
 acquire the cell, so its handoff cannot complete: the stop can take the whole
-`CELLD_SHUTDOWN_TOTAL_MS` and log `shutdown_handoff_stalled`.
+`CELLOBJECTS_SHUTDOWN_TOTAL_MS` and log `shutdown_handoff_stalled`.
 
 A stopped process can still hold acknowledged writes in its node log, outside
 the per-cell prefixes, so wait until that log is recovered. A new process with
-the same `CELLD_NODE` recovers it during startup, so the log is recovered when
-that process reports healthy. Without the same `CELLD_NODE`, a running node
-with `CELLD_DURABILITY=fleet`, the default, recovers it after the lease of the
+the same `CELLOBJECTS_NODE` recovers it during startup, so the log is recovered when
+that process reports healthy. Without the same `CELLOBJECTS_NODE`, a running node
+with `CELLOBJECTS_DURABILITY=fleet`, the default, recovers it after the lease of the
 stopped process expires. In that case, wait until `nodes/<node>.json` of the
 stopped process is absent, has no `log` object, or shows `"state": "sealed"` in
 it. A stop that logs `node-log close: sealed epoch` has already sealed its log.
@@ -157,7 +157,7 @@ before the source write is durable; a raw TCP connect, write, TLS upgrade, or
 shutdown; and each chunk of a streamed body. A client therefore cannot act on a
 value that a crash can still lose.
 
-After a bucket proof, celld reads the ownership record once and acknowledges
+After a bucket proof, cellobjects reads the ownership record once and acknowledges
 only if it still names this node at this epoch. A partitioned node can commit
 locally and replicate into its superseded prefix, but it does not acknowledge.
 The check reads the record instead of a clock, so a paused process or a skewed
@@ -170,13 +170,13 @@ cannot complete another fleet proof.
 
 An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or
-`storage.sync()`; celld rejects output while a write cursor is unfinished.
+`storage.sync()`; cellobjects rejects output while a write cursor is unfinished.
 
 ### The ensemble needs two nodes
 
 A node never counts itself as a follower, and one follower is enough, therefore
-a fleet needs two running celld nodes before any node can complete a fleet
-proof. `CELLD_DURABILITY=fleet` is the default, so a one-node fleet requests the
+a fleet needs two running cellobjects nodes before any node can complete a fleet
+proof. `CELLOBJECTS_DURABILITY=fleet` is the default, so a one-node fleet requests the
 fleet posture and does not get it.
 
 A node recruits up to two followers, so a fleet of three or more nodes holds
@@ -191,7 +191,7 @@ than a follower fsync.
 
 ### The takeover recovery gate
 
-In fleet mode, celld can acknowledge a write before its bucket upload completes.
+In fleet mode, cellobjects can acknowledge a write before its bucket upload completes.
 Each process session therefore creates a conditional node-log record before its
 first fleet-durable acknowledgement.
 
@@ -231,9 +231,9 @@ Recovery of a large dead node can take minutes. It reads retained bundles in
 windows of at most 512 MiB and uploads and releases each window before the next,
 so memory does not grow with the session; a cell with rows in several windows
 receives one object per window. A failed or timed-out attempt does not fail
-waiting requests: the cell retries with a backoff (`CELLD_RECOVERY_RETRY_MS`,
+waiting requests: the cell retries with a backoff (`CELLOBJECTS_RECOVERY_RETRY_MS`,
 default 1000), and the requests fail with a resolve error only after
-`CELLD_RECOVERY_RETRIES` (default 240) attempts.
+`CELLOBJECTS_RECOVERY_RETRIES` (default 240) attempts.
 
 ### Epoch-chain restore
 
@@ -246,12 +246,12 @@ does not end exactly at that cut is not part of the chain. A legacy
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a
 filled cell reads only its local file. A chain smaller than
-`CELLD_LTX_PAGED_MIN_MB` is downloaded whole.
+`CELLOBJECTS_LTX_PAGED_MIN_MB` is downloaded whole.
 
 ### Epoch GC
 
-When `CELLD_LTX_RETENTION_SECS` is positive, the owner of a cell deletes the
-epoch prefixes that no restore reads, in both `CELLD_DURABILITY` modes:
+When `CELLOBJECTS_LTX_RETENTION_SECS` is positive, the owner of a cell deletes the
+epoch prefixes that no restore reads, in both `CELLOBJECTS_DURABILITY` modes:
 
 1. It builds the chain over every epoch prefix and continues only when the
    newest epoch is its own. Its first object is then in the listing, so a later
@@ -276,14 +276,14 @@ restores, so no write past the cut can be acknowledged.
 ### Self-fencing
 
 Each node holds a lease in the bucket with an expiry, renewed after one third of
-the lifetime (`CELLD_TTL_MS`, default 10000 ms). A failed renewal is retried
+the lifetime (`CELLOBJECTS_TTL_MS`, default 10000 ms). A failed renewal is retried
 while the published expiry has not passed.
 
 When the expiry passes, the node fences itself: it stops each active cell and
 fails every incomplete request. It also fences at once when its lease record is
 gone or no longer matches what it published. The fence writes nothing; peers
 already read the lease as dead or replaced and acquire the cells through the
-ownership records. celld checks the published expiry on every routed request,
+ownership records. cellobjects checks the published expiry on every routed request,
 so a request is safe even before the fence runs.
 
 An ingress checks a cached remote route against the observed lease deadline on
@@ -302,7 +302,7 @@ cannot prove who wrote the record). The fenced state is terminal: only a restart
 returns the node, through the normal cold-activation path. The
 [testing page](testing.md) shows the kill tests for this path.
 
-`RUST_LOG=celld=info,store=debug` logs a `node_lease_read` or `node_lease_write`
+`RUST_LOG=cellobjects=info,store=debug` logs a `node_lease_read` or `node_lease_write`
 event for each store request against the node's own lease record, with an
 `outcome` of `found`, `missing`, `applied`, `rejected`, or `error`. An `error`
 carries the store failure in an `error` field; a `found` carries the record's
@@ -311,7 +311,7 @@ carries the store failure in an `error` field; a `found` carries the record's
 ## Alarm discovery and the wake format
 
 SQLite stores the alarm deadline, consumption, retry state, and installation
-identity. An alarm hint only makes celld read SQLite; it never authorizes a
+identity. An alarm hint only makes cellobjects read SQLite; it never authorizes a
 handler to run.
 
 Each committed installation has an object under `wake/entries/`, identified by
@@ -329,7 +329,7 @@ publications do not block an alarm response.
 Each cleanup pass lists at most 128 objects and processes at most eight cells
 concurrently, continuing the listing on the next pass and restarting after the
 last page. A failed DELETE or a late PUT can need another full scan. The
-interval defaults to 60 seconds; `CELLD_WAKER_TICK_MS` sets it and the due-scan
+interval defaults to 60 seconds; `CELLOBJECTS_WAKER_TICK_MS` sets it and the due-scan
 interval. A large inventory can take many intervals, and each extra node can
 repeat the same reads and deletes.
 

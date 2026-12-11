@@ -1,40 +1,40 @@
 # Telemetry
 
-celld can record traces and logs for the requests it serves. Telemetry is off
-by default and costs nothing when off. `CELLD_OTEL=1` writes Parquet files
+cellobjects can record traces and logs for the requests it serves. Telemetry is off
+by default and costs nothing when off. `CELLOBJECTS_OTEL=1` writes Parquet files
 under the `telemetry/` prefix of the fleet bucket, which DuckDB can query
-directly. `CELLD_OTEL=http://collector:4318` sends the same data to an
+directly. `CELLOBJECTS_OTEL=http://collector:4318` sends the same data to an
 OpenTelemetry collector.
 
 The schema is version `v0-unstable`, so column names can change before a
 stable release. Each file carries the version in the object metadata name
-`celld-schema`, or `celld_schema` on an `az://` bucket.
+`cellobjects-schema`, or `cellobjects_schema` on an `az://` bucket.
 
 ## Configuration
 
 | variable | default | effect |
 | --- | --- | --- |
-| `CELLD_OTEL` | `0` | `0` disables telemetry. `1` writes Parquet to the fleet bucket. An HTTP(S) collector base URL selects OTLP/HTTP protobuf. |
-| `CELLD_OTEL_BUCKET` | the fleet bucket | A different bucket for the Parquet files, on the same endpoint and credentials. |
-| `CELLD_OTEL_RETENTION` | `30d` | celld deletes telemetry files older than this. `none` disables the deletion, so your own lifecycle rules can control the data. In the fleet bucket, such a rule must select only the `telemetry/` prefix, after the key prefix if the bucket value has one. [Guarantees](guarantees.md) lists the reserved prefixes that a rule must not select. |
-| `CELLD_OTEL_FLUSH_MS` | `300000` | celld writes a Parquet file after this many milliseconds of buffered events. |
-| `CELLD_OTEL_FLUSH_BYTES` | `5242880` | The estimated buffered bytes that trigger a flush before the interval ends. |
+| `CELLOBJECTS_OTEL` | `0` | `0` disables telemetry. `1` writes Parquet to the fleet bucket. An HTTP(S) collector base URL selects OTLP/HTTP protobuf. |
+| `CELLOBJECTS_OTEL_BUCKET` | the fleet bucket | A different bucket for the Parquet files, on the same endpoint and credentials. |
+| `CELLOBJECTS_OTEL_RETENTION` | `30d` | cellobjects deletes telemetry files older than this. `none` disables the deletion, so your own lifecycle rules can control the data. In the fleet bucket, such a rule must select only the `telemetry/` prefix, after the key prefix if the bucket value has one. [Guarantees](guarantees.md) lists the reserved prefixes that a rule must not select. |
+| `CELLOBJECTS_OTEL_FLUSH_MS` | `300000` | cellobjects writes a Parquet file after this many milliseconds of buffered events. |
+| `CELLOBJECTS_OTEL_FLUSH_BYTES` | `5242880` | The estimated buffered bytes that trigger a flush before the interval ends. |
 | `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | A standard sampler name. `traceidratio` with `OTEL_TRACES_SAMPLER_ARG` records a fraction of the traces. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | unset | A comma-separated list of `name=value` headers for the collector. |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | The collector request timeout in milliseconds. |
-| `OTEL_SERVICE_NAME` | `celld` | The service name in the exported resource. |
+| `OTEL_SERVICE_NAME` | `cellobjects` | The service name in the exported resource. |
 
-The bucket sink requires `CELLD_BUCKET`. The OTLP sink does not.
+The bucket sink requires `CELLOBJECTS_BUCKET`. The OTLP sink does not.
 
-A collector URL must have no query or fragment. celld appends `/v1/traces` and
+A collector URL must have no query or fragment. cellobjects appends `/v1/traces` and
 `/v1/logs` to its path and ignores `OTEL_EXPORTER_OTLP_ENDPOINT`.
 
-`CELLD_OTEL_SINK` is removed, and a node with it set does not start. Put the
-collector base URL in `CELLD_OTEL`, or keep `CELLD_OTEL=1` for the bucket.
+`CELLOBJECTS_OTEL_SINK` is removed, and a node with it set does not start. Put the
+collector base URL in `CELLOBJECTS_OTEL`, or keep `CELLOBJECTS_OTEL=1` for the bucket.
 
-## What celld records
+## What cellobjects records
 
-celld records a span for each stateless Worker request, each cell event (a
+cellobjects records a span for each stateless Worker request, each cell event (a
 fetch, an alarm, an RPC, a WebSocket message), each outbound `fetch()`, and
 each cell start. A span carries the request id, the cell, the isolate, the
 queue wait, the outbound URL and status, and the known durability facts.
@@ -51,28 +51,28 @@ body holds only the message.
 | `console.warn` | `13` | `WARN` |
 | `console.error` | `17` | `ERROR` |
 
-Log files from earlier celld versions have no severity columns. Read a mix of
+Log files from earlier cellobjects versions have no severity columns. Read a mix of
 versions with `union_by_name = true`.
 
-celld reads the W3C `traceparent` header on incoming requests and sends it on
+cellobjects reads the W3C `traceparent` header on incoming requests and sends it on
 outbound `fetch()`. A malformed header starts a new trace. A Worker call to a
 Durable Object stays in one trace.
 
 The sampler decides at the start of a request, and an unsampled request
 records nothing. A ratio of `0` records no traces and `1` records all. An
-intermediate ratio makes the same trace-id decision on each node. celld keeps
+intermediate ratio makes the same trace-id decision on each node. cellobjects keeps
 a valid incoming context that the sampler rejects: an outbound `fetch()` or
 Durable Object call keeps the trace id, uses a new span id, and keeps the
 sampled flag clear.
 
-Under load, telemetry sheds before requests do, and celld counts what it
-sheds. celld records no metrics yet.
+Under load, telemetry sheds before requests do, and cellobjects counts what it
+sheds. cellobjects records no metrics yet.
 
 ## Query the bucket with DuckDB
 
 ```sql
 INSTALL httpfs; LOAD httpfs;
-CREATE SECRET celld_telemetry (
+CREATE SECRET cellobjects_telemetry (
   TYPE s3, KEY_ID '...', SECRET '...',
   ENDPOINT 's3.example.com', URL_STYLE 'path'
 );
@@ -101,13 +101,13 @@ Files are partitioned by node and hour:
 
 ## Flushing and delivery
 
-celld writes one Parquet file per flush, at 5 minutes
-(`CELLD_OTEL_FLUSH_MS=300000`) or 5 MiB of estimated buffered events
-(`CELLD_OTEL_FLUSH_BYTES=5242880`), whichever comes first. The event that
+cellobjects writes one Parquet file per flush, at 5 minutes
+(`CELLOBJECTS_OTEL_FLUSH_MS=300000`) or 5 MiB of estimated buffered events
+(`CELLOBJECTS_OTEL_FLUSH_BYTES=5242880`), whichever comes first. The event that
 reaches the target can take the batch past it.
 
 Keep the defaults if you run no compaction job. They produce large files, but
-data can arrive up to 5 minutes late. `CELLD_OTEL_FLUSH_MS=5000` gives a
+data can arrive up to 5 minutes late. `CELLOBJECTS_OTEL_FLUSH_MS=5000` gives a
 five-second interval, plus upload or collector delay. A short interval makes
 many small files and slows queries within hours, so start the compaction job
 first. For a near-live view, use the OTLP sink with the same short interval.
@@ -118,14 +118,14 @@ honors `Retry-After`, with each delay capped at 30 seconds. A permanent
 refusal drops the batch.
 
 The exporter holds one retrying batch, and the input channel holds 8192 new
-events. When the channel is full, celld drops and counts new telemetry, so
+events. When the channel is full, cellobjects drops and counts new telemetry, so
 request handling continues.
 
 The retention sweep runs at startup and six hours after each completed sweep.
 
 ## Compaction
 
-celld does not compact its own files. Run a compaction job on a maintenance
+cellobjects does not compact its own files. Run a compaction job on a maintenance
 node once an hour, for the hour that just ended. Do not compact the current
 hour, because a node still writes to it.
 
