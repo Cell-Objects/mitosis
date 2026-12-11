@@ -415,19 +415,29 @@ is not necessary.
 
 ## Contributions
 
-Pull requests are disabled. Coding agents make it too easy to send a large,
-low-context change that costs maintainers more time than it saves. Thoughtful
-contributions are welcome; please understand the code, keep the patch focused,
-and respect the review time you are asking for.
+Mitosis is human driven. Pull requests are open, and a person reads every one
+before it lands. Coding agents make it too easy to send a large, low-context
+change that costs a reviewer more time than it saves, so:
 
-Send a `git format-patch` attachment to [ry@deno.com](mailto:ry@deno.com).
+- One fix per pull request, with a test or a written reproduction.
+- Understand the change you send, whoever or whatever wrote it, and say how
+  you tested it.
+- Keep it focused: a rename, a reformat or a refactor goes in a pull request
+  of its own.
+- Check the [issue tracker](https://cellobjects.com/issues-tracker/) first: the
+  bug may already be fixed in a fork.
 
-Contributor License Agreement: By emailing a patch, you certify that you have
-the right to submit it and assign to Deno Land Inc. all rights in the patch
-that you can assign. Where a right cannot be assigned, you grant Deno Land
-Inc. a perpetual, irrevocable, worldwide, royalty-free, transferable,
-sublicensable license to use, modify, combine, relicense, redistribute, or
-publish the patch, in whole or in part, with or without attribution.
+Report bugs as [issues](https://github.com/Cell-Objects/mitosis/issues). Report security problems privately
+with [Report a vulnerability](https://github.com/Cell-Objects/mitosis/security/advisories/new), never as a
+public issue; see [SECURITY.md](SECURITY.md).
+
+Contributions are licensed under the Apache License 2.0, as its section 5
+describes; there is no contributor license agreement. Sign off each commit
+(`git commit -s`) to certify the
+[Developer Certificate of Origin](https://developercertificate.org).
+
+Changes made to celld before Mitosis were contributed under Deno Land Inc.'s
+own terms; this section covers Mitosis only.
 
 ## License
 
