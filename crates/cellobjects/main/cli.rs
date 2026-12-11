@@ -388,7 +388,7 @@ TUNING:
   CELLOBJECTS_LTX_RETENTION_SECS        Grace in seconds before an owner deletes superseded epochs (default: unset, no deletion)
   RUST_LOG                              Runtime log filter (default: info)
 
-Documentation: https://celld.dev/docs"#,
+Documentation: https://github.com/Cell-Objects/mitosis/tree/main/docs"#,
         shutdown_total_ms = cellobjects::env_vars::DEFAULT_SHUTDOWN_TOTAL_MS,
     );
     cellobjects::cli_output::Output::new(cellobjects::cli_output::Format::Text).help(&help)

@@ -1,4 +1,44 @@
-# cellobjects
+# Mitosis
+
+Mitosis is a community-maintained continuation of
+[celld](https://github.com/denoland/celld), the self-hosted, distributed
+Durable Objects runtime that Deno Land Inc. released under the Apache
+License 2.0. Deno removed the celld source on 2026-12-10. Mitosis is
+maintained by [CellObjects](https://github.com/Cell-Objects) and is not
+affiliated with Deno Land Inc. or Cloudflare, Inc. Durable Objects is a
+trademark of Cloudflare, Inc.
+
+The program is called `cellobjects`, and its settings are `CELLOBJECTS_*`.
+
+- The tag `upstream-v0.6.3` is celld v0.6.3 exactly as Deno released it,
+  with every earlier release in the history before it.
+- `main` is the same code with celld renamed to cellobjects. Nothing else
+  has changed yet.
+
+## Moving from celld
+
+- Rename every `CELLD_*` variable to `CELLOBJECTS_*`.
+- Stop every celld node, then start cellobjects on the same bucket. The
+  bucket format has not changed, so cellobjects reads what celld wrote.
+  Do not mix celld and cellobjects nodes in one fleet: nodes connect to each
+  other under the new names.
+- Point health checks at `/.well-known/cellobjects/health` instead of
+  `/.well-known/celld/health`. A request to the old path now reaches your
+  Worker like any other request, so a check left on it can pass while the
+  node is not ready. The overload header is now
+  `x-cellobjects-overload`.
+- cellobjects reads its configuration from `~/.config/cellobjects`, not
+  `~/.config/celld`. `cellobjects dev` keeps its local state in
+  `PROJECT/.cellobjects` and starts empty; celld's state stays in
+  `PROJECT/.celld`.
+- cellobjects does not recognise the containers, Docker networks and network
+  bridges that celld created, which carry `celld` names and labels. Remove
+  them after the switch.
+- Traces and logs report the service name `cellobjects`.
+- `cellobjects connect` still defaults to `https://celld.dev`, celld's
+  managed control plane. Pass `--control-url` to use another.
+
+## What it is
 
 Self-hosted, distributed **Durable Objects**.
 
@@ -9,9 +49,8 @@ Workflows, Cron Triggers, and static assets, deployed from the
 server with its own SQLite database. cellobjects stores the long-term state in
 your S3-compatible, Google Cloud Storage, or Azure Blob Storage bucket.
 It needs no serving control plane or consensus service.
-An inactive cell costs almost nothing. Learn more at
-[celld.dev](https://celld.dev) or read the
-[documentation](https://celld.dev/docs).
+An inactive cell costs almost nothing. Read the
+[documentation](docs/README.md).
 
 ## How it works
 
@@ -64,33 +103,28 @@ lists each gap in the services above.
 
 ## Install
 
-The installer downloads the `cellobjects` binary (provenance is verifiable with
-`gh attestation verify`):
+Mitosis does not publish binaries yet. Build `cellobjects` from source with
+stable Rust:
 
 ```sh
-curl -fsSL https://celld.dev/install.sh | sh
+git clone https://github.com/Cell-Objects/mitosis
+cd mitosis
+cargo build --release --locked -p cellobjects
+install -m 755 target/release/cellobjects ~/.local/bin/
 ```
 
-Put `~/.local/bin` on your `PATH` if the installer asks you to.
+Put `~/.local/bin` on your `PATH` if it is not there already.
 
 Worker projects deployed with `cellobjects deploy` need
 [esbuild](https://esbuild.github.io) on `PATH`; asset-only projects do not.
 
-The installer keeps each release under `~/.local/lib/cellobjects/releases` and points
-one symlink at the current one. To remove cellobjects, delete the symlink and the
-releases:
-
-```sh
-rm `which cellobjects` && rm -rf ~/.local/lib/cellobjects
-```
-
 ## Container
 
-The release image contains the `cellobjects` binary and is published for Linux
-x86-64 and ARM64:
+Build the image from this repository. The build runs the test suite first:
 
 ```sh
-docker run --rm ghcr.io/denoland/celld --version
+docker build -t cellobjects .
+docker run --rm cellobjects --version
 ```
 
 Persist the runtime's local state and pass the standard AWS credential
@@ -104,7 +138,7 @@ docker run --rm --network host \
   -e AWS_SESSION_TOKEN \
   -e CELLOBJECTS_WATCH=/var/lib/cellobjects/state \
   -v cellobjects-state:/var/lib/cellobjects \
-  ghcr.io/denoland/celld \
+  cellobjects \
   --bucket s3://my-cells-bucket \
   --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
   --region auto \

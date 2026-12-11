@@ -142,18 +142,9 @@ the Cloudflare service.
 
 ## Install
 
-```sh
-curl -fsSL https://celld.dev/install.sh | sh
-```
-
-The installer downloads the `cellobjects` binary. Replication runs inside the
-process, so a node needs no external replicator. If the installer tells
-you, add `~/.local/bin` to `PATH`. To install one exact release, set
-`CELLOBJECTS_VERSION` to its tag, for example `v0.0.1`; to go back, run the
-installer again with the previous tag. Each
-[release](https://github.com/denoland/celld/releases) has a build
-attestation: verify a file with
-`gh attestation verify <asset> --repo denoland/celld`.
+Mitosis does not publish binaries yet. Build `cellobjects` from source as the
+[README](../README.md#install) shows. Replication runs inside the process, so
+a node needs no external replicator.
 
 ## Configure object storage
 
@@ -227,8 +218,8 @@ Install `esbuild` on `PATH` if the project contains Worker code. Then run
 `cellobjects deploy` in a Wrangler project:
 
 ```sh
-git clone https://github.com/denoland/celld
-cd cellobjects/examples/counter
+git clone https://github.com/Cell-Objects/mitosis
+cd mitosis/examples/counter
 cellobjects deploy . \
   --bucket "$CELLOBJECTS_BUCKET" \
   --endpoint "$S3_ENDPOINT" \
