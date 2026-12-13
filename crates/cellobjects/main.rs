@@ -2913,8 +2913,11 @@ async fn handle_public(
     connection: ConnectionWorkerRequests,
 ) -> Result<HttpReply, Infallible> {
     let path = request.uri().path().to_string();
+    // celld's path answers too, so a health check written for celld keeps
+    // working after the switch instead of reaching the Worker.
+    let health = path == "/.well-known/cellobjects/health" || path == "/.well-known/celld/health";
     let draining = app.is_draining();
-    let _public_admission = if path == "/.well-known/cellobjects/health" {
+    let _public_admission = if health {
         None
     } else {
         let Some(admission) = app.admit_public() else {
@@ -2934,21 +2937,14 @@ async fn handle_public(
         };
         Some(admission)
     };
-    if path != "/.well-known/cellobjects/health"
-        && app.runtime.is_some()
-        && fastwebsockets::upgrade::is_upgrade_request(&request)
-    {
+    if !health && app.runtime.is_some() && fastwebsockets::upgrade::is_upgrade_request(&request) {
         return Ok(handle_websocket(request, app).await);
     }
     let mut result = match path.as_str() {
-        "/.well-known/cellobjects/health"
-            if !app.is_draining() && app.fleet_ready() && app.healthy().await =>
-        {
+        _ if health && !app.is_draining() && app.fleet_ready() && app.healthy().await => {
             response(StatusCode::OK, "{\"ok\":true}")
         }
-        "/.well-known/cellobjects/health" => {
-            response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}")
-        }
+        _ if health => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
         _ if app.runtime.is_some() => handle_ingress(request, app, connection).await,
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };

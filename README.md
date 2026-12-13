@@ -32,11 +32,9 @@ The program is called `cellobjects`, and its settings are `CELLOBJECTS_*`.
   bucket format has not changed, so cellobjects reads what celld wrote.
   Do not mix celld and cellobjects nodes in one fleet: nodes connect to each
   other under the new names.
-- Point health checks at `/.well-known/cellobjects/health` instead of
-  `/.well-known/celld/health`. A request to the old path now reaches your
-  Worker like any other request, so a check left on it can pass while the
-  node is not ready. The overload header is now
-  `x-cellobjects-overload`.
+- Health checks: cellobjects answers at `/.well-known/cellobjects/health`,
+  and at celld's `/.well-known/celld/health` too, so a check written for
+  celld keeps working. The overload header is now `x-cellobjects-overload`.
 - cellobjects reads its configuration from `~/.config/cellobjects`, not
   `~/.config/celld`. `cellobjects dev` keeps its local state in
   `PROJECT/.cellobjects` and starts empty; celld's state stays in
