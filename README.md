@@ -8,12 +8,19 @@ maintained by [CellObjects](https://github.com/Cell-Objects) and is not
 affiliated with Deno Land Inc. or Cloudflare, Inc. Durable Objects is a
 trademark of Cloudflare, Inc.
 
+Mitosis is human reviewed and runs in production. A person reads and tests
+every change before it lands. Its code, celld v0.6.3 with our patches, has
+served the Matrix homeservers of refill.chat and cellobjects.com on a
+two-node fleet since November 2026. See
+[Proven in production](#proven-in-production).
+
 The program is called `cellobjects`, and its settings are `CELLOBJECTS_*`.
 
 - The tag `upstream-v0.6.3` is celld v0.6.3 exactly as Deno released it,
   with every earlier release in the history before it.
-- `main` is the same code with celld renamed to cellobjects. Nothing else
-  has changed yet.
+- `main` is the same code with celld renamed to cellobjects: the code of
+  celld's 14 releases, unchanged apart from the name. The patches we run in
+  production come next, one reviewed commit each.
 
 ## Moving from celld
 
@@ -73,6 +80,32 @@ Before a takeover restores a cell, cellobjects recovers an open log from the
 prior owner, so the bucket holds the long-term state and nodes stay
 replaceable. See [what cellobjects guarantees](docs/guarantees.md) for the
 complete protocol.
+
+## Proven in production
+
+celld's developers checked its design before release, and we have run its
+code in production since.
+
+- **Model-checked.** The coordination protocol is specified in TLA+. Model
+  checking found four bugs and a split-brain that lost an acknowledged
+  write, and all of them were fixed. See [testing](docs/testing.md).
+- **Tested against Cloudflare's runtime.** The same Workers and Durable
+  Objects programs ran on workerd and on celld, and the outputs had to
+  match. Deterministic simulation and fault injection on live fleets
+  covered the rest. celld's own test suite was never published, so Mitosis
+  is building a [shared one](https://cellobjects.com/test-suite/).
+- **14 releases.** celld shipped v0.0.1 to v0.6.3 between August and
+  October 2026, and Mitosis keeps every one of them in its history.
+- **In production since November 2026.** celld v0.6.3 with our patches runs
+  a two-node fleet behind the Matrix homeservers of refill.chat and
+  cellobjects.com, including the
+  [community chat](https://cellobjects.com/community/) on cellobjects.com.
+- **Fixed where production found problems.** A media download that a client
+  read slowly was cut off after 30 to 47 seconds; it now resumes from the
+  next byte. A cached route to a cell's owner expired every 20 to 30
+  seconds, and renewing it cut slow cross-node D1 reads by about 80%.
+  These fixes come to Mitosis one commit each, through the review in
+  [Contributions](#contributions).
 
 ## What runs on cellobjects
 
@@ -427,6 +460,8 @@ change that costs a reviewer more time than it saves, so:
   of its own.
 - Check the [issue tracker](https://cellobjects.com/issues-tracker/) first: the
   bug may already be fixed in a fork.
+
+The maintainers' own changes go through the same review.
 
 Report bugs as [issues](https://github.com/Cell-Objects/mitosis/issues). Report security problems privately
 with [Report a vulnerability](https://github.com/Cell-Objects/mitosis/security/advisories/new), never as a
