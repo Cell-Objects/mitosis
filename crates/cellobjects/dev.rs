@@ -829,7 +829,10 @@ fn internal_origin(line: &str) -> Option<String> {
 
 #[allow(clippy::disallowed_methods)] // Readiness waits on a real child and wall-clock deadline.
 async fn wait_for_node(child: &mut Child, listener: SocketAddr) -> anyhow::Result<()> {
+    // The child's own loopback
+    // listener, never through an environment proxy.
     let client = reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_millis(200))
         .timeout(Duration::from_secs(1))
         .build()?;
@@ -890,15 +893,29 @@ async fn stop_running_node(mut running: RunningNode) {
 #[allow(clippy::disallowed_methods)] // Shutdown deadlines govern a real child process.
 async fn stop_child(child: &mut Child, internal: Option<&str>) {
     let requested = if let Some(internal) = internal {
+        // The shutdown below carries
+        // the operator token, so never through an environment proxy.
         match reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()
         {
-            Ok(client) => client
-                .post(format!("{internal}/shutdown?handoff=preserve"))
-                .send()
-                .await
-                .is_ok_and(|response| response.status().is_success()),
+            Ok(client) => {
+                // 0013:
+                // the child inherits this supervisor's environment, so when
+                // the operator token is set the child guards /shutdown with
+                // it and this request must present it. An unreadable token
+                // falls through to the SIGTERM path below, as a refused
+                // shutdown does.
+                let post = client.post(format!("{internal}/shutdown?handoff=preserve"));
+                match crate::operator_token::authenticate(post) {
+                    Ok(signed) => signed
+                        .send()
+                        .await
+                        .is_ok_and(|response| response.status().is_success()),
+                    Err(_) => false,
+                }
+            }
             Err(_) => false,
         }
     } else {

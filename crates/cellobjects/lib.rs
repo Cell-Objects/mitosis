@@ -79,6 +79,9 @@ pub mod machine;
 pub mod memory;
 pub mod node_log;
 pub(crate) mod operator_cell;
+// The internal listener's bearer
+// credential, CELLOBJECTS_OPERATOR_TOKEN (adapted from Cello 0013).
+pub mod operator_token;
 #[doc(hidden)]
 pub mod otlp;
 pub mod ownership_store;

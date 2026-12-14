@@ -134,12 +134,21 @@ pub(crate) async fn probe(
         &[],
         &node.node,
     )?;
+    let token = crate::operator_token::from_env()?;
+    let request = crate::operator_token::authenticate_with(token.as_ref(), request);
     let mut response = request
         .header("x-cells-probe-challenge", &challenge)
         .send()
         .await
         .with_context(|| format!("connect directly to node {} at {}", node.node, node.addr))?;
     let status = response.status();
+    // The operator gate's 401 is
+    // about CELLOBJECTS_OPERATOR_TOKEN, not the probe's signature; say so.
+    if let Some(reason) =
+        crate::operator_token::refusal_reason(status.as_u16(), response.headers(), token.is_some())
+    {
+        return Err(anyhow!("node {}: {reason} (HTTP {status})", node.node));
+    }
     if !status.is_success() {
         return Err(if status.as_u16() == 401 || status.as_u16() == 403 {
             anyhow!(

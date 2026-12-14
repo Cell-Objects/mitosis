@@ -77,7 +77,10 @@ impl Reachable {
             crate::peer_auth::load_existing(&bucket).await?,
             subject.source,
         )?;
+        // The CLI's calls carry the
+        // operator token, so never through an environment proxy.
         let http = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             // A migration on a large table is not a diagnostic ping, so this
             // budget is the handler budget's order rather than the probe's.
@@ -136,6 +139,7 @@ impl Reachable {
                     &entrance.node,
                 )
                 .with_context(|| format!("sign the request to {}", entrance.node))?;
+            let request = crate::operator_token::authenticate(request)?;
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) if error.is_connect() && !last => {

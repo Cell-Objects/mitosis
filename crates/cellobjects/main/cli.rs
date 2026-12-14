@@ -269,6 +269,8 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
     })
 }
 
+// --internal-listen and --unsafe-public-advertise
+// name CELLOBJECTS_OPERATOR_TOKEN and ENVIRONMENT lists it.
 pub(crate) fn print_help() -> anyhow::Result<()> {
     let help = format!(
         r#"cellobjects — self-hosted, distributed Durable Objects
@@ -304,8 +306,8 @@ OPTIONS:
   --listen IP:PORT       Public Worker listener (default: 127.0.0.1:8080;
                          a non-loopback address requires --internal-listen)
   --internal-listen IP:PORT
-                         Peer and unauthenticated operator listener
-                         (default: 127.0.0.1:0)
+                         Peer and operator listener, unauthenticated unless
+                         CELLOBJECTS_OPERATOR_TOKEN is set (default: 127.0.0.1:0)
   --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT
                          (requires --internal-listen or CELLOBJECTS_INTERNAL_ADDR)
   --peer NODE_ID         Diagnose one node with a signed direct probe; repeatable
@@ -316,9 +318,10 @@ OPTIONS:
   --unsafe-public-advertise
                          Permit a literal public IP in --advertise. The flag does
                          not resolve hostnames or restrict --internal-listen.
-                         Peer traffic has no built-in TLS, and operator routes
-                         permit unauthenticated work, eviction, state inspection,
-                         and shutdown
+                         Peer traffic has no built-in TLS, and unless
+                         CELLOBJECTS_OPERATOR_TOKEN is set the operator routes permit
+                         unauthenticated work, eviction, state inspection, and
+                         shutdown (set, the token crosses the network in clear)
   --trust-forwarded-headers
                          Let X-Forwarded-Host and X-Forwarded-Proto set the
                          scheme and host in request.url. Set this option only
@@ -339,6 +342,10 @@ ENVIRONMENT:
   CELLOBJECTS_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in
                                         CELLOBJECTS_ADVERTISE; it does not resolve hostnames
                                         or restrict CELLOBJECTS_INTERNAL_ADDR
+  CELLOBJECTS_OPERATOR_TOKEN            Bearer token for every internal-listener
+                                        route (same value on every node and every
+                                        operator command); unset leaves the listener
+                                        open, empty refuses to start
   CELLOBJECTS_TRUST_FORWARDED_HEADERS   `1` trusts X-Forwarded-Host and
                                         X-Forwarded-Proto
   CELLOBJECTS_NODE                      Node-session ID (default: generated)

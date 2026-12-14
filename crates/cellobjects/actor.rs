@@ -1358,6 +1358,11 @@ pub struct AppHandle {
     /// generation. This is the same operation deadline that bounds the
     /// decision core, so a shell retry cannot outlive its core operation.
     pub operation_deadline_ms: u64,
+    /// Adapted from Cello 0013.
+    /// The fleet's operator token, when `CELLOBJECTS_OPERATOR_TOKEN` is set. The
+    /// internal listener refuses every request that does not present it;
+    /// `None` keeps the listener open.
+    pub operator_token: Option<crate::operator_token::OperatorToken>,
 }
 
 impl AppHandle {
@@ -2242,6 +2247,7 @@ async fn request_peer_handoff(
         &body,
         &peer.node,
     )?;
+    let outbound = crate::operator_token::authenticate(outbound)?;
     let request = outbound.body(body).build()?;
     // Keep response decoding after transport selection so a test transport
     // cannot bypass the donor contract with an invented typed acceptance.
@@ -2363,7 +2369,9 @@ impl Actor {
                 host: runtime.map(CellHost::Engine),
                 drain_pins: DrainPinRegistry::default(),
                 ownership,
-                peer_http: reqwest::Client::new(),
+                // Peer calls carry
+                // the operator token, never through an environment proxy.
+                peer_http: reqwest::Client::builder().no_proxy().build()?,
                 peer_auth,
             },
             identity,

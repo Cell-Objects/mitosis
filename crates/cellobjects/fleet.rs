@@ -367,7 +367,10 @@ async fn diagnose_checks(
     if peers.is_empty() {
         return Ok(());
     }
+    // The signed probe carries the
+    // operator token, so never through an environment proxy.
     let http = reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())

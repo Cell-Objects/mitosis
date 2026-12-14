@@ -2478,7 +2478,10 @@ struct SignedPeerTransport {
 impl SignedPeerTransport {
     fn new(auth: Arc<PeerAuth>) -> Self {
         Self {
+            // Never through an
+            // environment proxy; log calls carry the operator token.
             http: reqwest::Client::builder()
+                .no_proxy()
                 .timeout(std::time::Duration::from_secs(10))
                 .tcp_nodelay(true)
                 .build()
@@ -2505,6 +2508,7 @@ impl LogTransport for SignedPeerTransport {
                 builder = builder.timeout(deadline);
             }
             let request = self.auth.sign(builder, "POST", path, &body, node)?;
+            let request = crate::operator_token::authenticate(request)?;
             let response = request.body(body).send().await?;
             // Status before response-auth: an older peer can answer an
             // unsigned route error, and callers need that status to classify
@@ -2533,7 +2537,9 @@ impl LogTransport for SignedPeerTransport {
             // peer HMAC, the 101 by the response validation — and the
             // upgraded byte channel inherits that establishment, which is
             // the same trust shape as every other authenticated connection.
+            // No environment proxy.
             let client = reqwest::Client::builder()
+                .no_proxy()
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .tcp_nodelay(true)
                 .build()?;
@@ -2542,6 +2548,7 @@ impl LogTransport for SignedPeerTransport {
                 .header(hyper::header::CONNECTION, "upgrade")
                 .header(hyper::header::UPGRADE, "cellobjects-log-stream");
             let request = self.auth.sign(builder, "POST", path, &[], node)?;
+            let request = crate::operator_token::authenticate(request)?;
             let response = request.send().await?;
             if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
                 let status = response.status();

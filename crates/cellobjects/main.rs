@@ -323,6 +323,79 @@ fn peer_response(mut response: HttpReply) -> HttpReply {
     response
 }
 
+/// Adapted from Cello 0013.
+/// The operator-token gate for the internal listener. `None` is an open
+/// listener (the variable is unset) or a presented token; `Some` is the 401
+/// for a missing or wrong one. One gate in front of every internal route —
+/// including unknown paths and the recovery surface — so nothing answers
+/// without the token when one is configured. There are no exempt routes:
+/// liveness and readiness probes use the public listener's
+/// `/.well-known/cellobjects/health`, which this token does not guard.
+/// An accepted request leaves without its `Authorization` header:
+/// `/do/` copies every request header into the Durable Object's
+/// request, and a DO must never see the token.
+fn operator_gate(app: &AppHandle, headers: &mut hyper::HeaderMap) -> Option<HttpReply> {
+    let token = app.operator_token.as_ref()?;
+    if token.admit(headers) {
+        return None;
+    }
+    let mut denied = response(
+        StatusCode::UNAUTHORIZED,
+        "{\"error\":\"operator authentication required\"}",
+    );
+    denied.headers_mut().insert(
+        hyper::header::WWW_AUTHENTICATE,
+        hyper::header::HeaderValue::from_static("Bearer"),
+    );
+    // The peer clients validate the response version before they read the
+    // status; without it a token mismatch would surface as "no protocol
+    // version" instead of the 401 it is.
+    Some(peer_response(denied))
+}
+
+/// A refused
+/// internal request is a peer or a tool without the fleet's token (a fleet
+/// with the token on some nodes only, an old token after a rotation) or
+/// something on the box probing the listener; the clients that get the 401
+/// mostly log it at debug level or not at all. So the node says it: the gate
+/// records each refusal here, and a ticker started with the node reports the
+/// window every OPERATOR_REFUSAL_REPORT_PERIOD -- how many, the total since
+/// the start, up to five distinct requests (method and path, never the query
+/// or a header value) with their counts, and how many it does not name. Every refusal is reported within one period,
+/// the tail of a burst included.
+static OPERATOR_REFUSALS: std::sync::Mutex<cellobjects::operator_token::RefusalWindow> =
+    std::sync::Mutex::new(cellobjects::operator_token::RefusalWindow::new());
+const OPERATOR_REFUSAL_REPORT_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn note_operator_refusal(request: &Request<Incoming>) {
+    let presented = request.headers().contains_key(hyper::header::AUTHORIZATION);
+    OPERATOR_REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record(request.method().as_str(), request.uri().path(), presented);
+}
+
+fn report_operator_refusals() {
+    let Some(report) = OPERATOR_REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    else {
+        return;
+    };
+    let samples = report.describe();
+    tracing::warn!(
+        event = "operator_token_refused",
+        refused = report.refused,
+        total = report.total,
+        "internal listener refused {} request(s) without the operator token \
+         (CELLOBJECTS_OPERATOR_TOKEN) in the last {} s ({} since the start): {samples}",
+        report.refused,
+        OPERATOR_REFUSAL_REPORT_PERIOD.as_secs(),
+        report.total
+    );
+}
+
 /// Decides whether a Worker-set response header reaches the caller. The
 /// `connection` and `transfer-encoding` headers describe the Worker-side hop,
 /// and the host frames every body it sends, so a Worker `content-length` is
@@ -739,6 +812,7 @@ async fn send_peer_abort(
         &[],
         &node,
     )?;
+    let request = cellobjects::operator_token::authenticate(request)?;
     let response = request.body(Vec::new()).send().await?;
     peer_auth::validate_response(response.headers())?;
     anyhow::ensure!(
@@ -2888,10 +2962,24 @@ async fn handle_public(
 }
 
 async fn handle_internal(
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     app: AppHandle,
     shutdown: mpsc::UnboundedSender<ShutdownMode>,
 ) -> Result<HttpReply, Infallible> {
+    // The gate answers before
+    // any route reads the request, and strips the header it accepted. A
+    // refusal sent while draining closes its connection like every other
+    // answer below (Cello returns it as is).
+    if let Some(mut denied) = operator_gate(&app, request.headers_mut()) {
+        note_operator_refusal(&request);
+        if app.is_draining() {
+            denied.headers_mut().insert(
+                hyper::header::CONNECTION,
+                hyper::header::HeaderValue::from_static("close"),
+            );
+        }
+        return Ok(denied);
+    }
     let path = request.uri().path().to_string();
     let draining = app.is_draining();
     let do_scope = path.strip_prefix("/do/");
@@ -3296,6 +3384,13 @@ fn serve_http_connection(
                         HttpSurface::Public => handle_public(request, app, service_requests).await,
                         HttpSurface::Internal => handle_internal(request, app, shutdown).await,
                         HttpSurface::Recovery => {
+                            // The
+                            // recovery surface is the internal listener too.
+                            let mut request = request;
+                            if let Some(denied) = operator_gate(&app, request.headers_mut()) {
+                                note_operator_refusal(&request);
+                                return Ok(denied);
+                            }
                             let path = request.uri().path().to_string();
                             Ok(match path.as_str() {
                                 "/peer/log/seal" | "/peer/log/tail" => {
@@ -3658,6 +3753,24 @@ async fn async_main(
         }
         Action::Run(settings) => settings,
     };
+    // Adapted from Cello 0013.
+    // Before any listener binds: an empty or unshippable token refuses the
+    // boot instead of serving a node the operator believes is guarded.
+    // Absent is today's open internal listener.
+    let operator_token = cellobjects::operator_token::from_env()?;
+    // Whether the gate is on, never the token: the journal shows which nodes
+    // of a fleet enforce it during a rollout.
+    tracing::info!(
+        event = "operator_token",
+        required = operator_token.is_some(),
+        "internal listener {} Authorization: Bearer ({})",
+        if operator_token.is_some() {
+            "requires"
+        } else {
+            "does not require"
+        },
+        cellobjects::operator_token::ENV_VAR
+    );
     // Operators need the applied worker count to verify CELLOBJECTS_TOKIO_THREADS;
     // a count of process threads also includes unrelated, lazily started
     // thread pools, so it cannot stand in for this value.
@@ -4172,7 +4285,10 @@ async fn async_main(
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
     // Connect-only timeout: a peer request may legitimately run through a
     // restore, but a handshake that never completes provably ran nothing.
+    // Peer calls carry the operator
+    // token, so they never go through an environment-configured proxy.
     let peer_http = reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(PEER_CONNECT_TIMEOUT)
         // Nagle against delayed ACKs costs tens of milliseconds on every
         // multi-segment peer body. Peer requests are latency-bound, so the
@@ -4263,7 +4379,21 @@ async fn async_main(
         max_request_body_bytes,
         operation_deadline_ms: cellobjects::actor::operation_deadline_ms()?,
         follower: follower.clone(),
+        operator_token,
     };
+    // Report the gate's
+    // refusals once per period, the tail of a burst included.
+    if app.operator_token.is_some() {
+        cellobjects::asyncrt::spawn(async {
+            let mut tick = cellobjects::asyncrt::interval(OPERATOR_REFUSAL_REPORT_PERIOD);
+            tick.set_missed_tick_behavior(cellobjects::asyncrt::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                report_operator_refusals();
+            }
+        })
+        .detach();
+    }
 
     // The in-fleet log tier, v0. The takeover interlock is installed in
     // every posture — a bucket-posture node can take over from a

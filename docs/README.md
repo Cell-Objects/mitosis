@@ -399,7 +399,8 @@ Start each node with the same bucket settings and its own reachable
 bucket; there is no join command.
 
 Peer traffic has no TLS and cell fetch and RPC traffic is not signed, and
-the internal listener has an unauthenticated operator API. Put the
+the internal listener has an unauthenticated operator API unless
+`CELLOBJECTS_OPERATOR_TOKEN` is set. Put the
 advertised addresses on a trusted private network or an encrypted overlay
 such as WireGuard or Tailscale, and never expose the internal listener to
 the internet. See [security](security.md).
@@ -661,6 +662,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLOBJECTS_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
 | `CELLOBJECTS_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
 | `CELLOBJECTS_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLOBJECTS_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |
+| `CELLOBJECTS_OPERATOR_TOKEN` | A bearer token every internal-listener route requires, the same on every node and every operator command (unset: the listener is open; empty: the node refuses to start). See [security](security.md#require-an-operator-token) |
 | `CELLOBJECTS_NODE` | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..` |
 | `CELLOBJECTS_WATCH` | The local work directory for SQLite and replication |
 | `CELLOBJECTS_ESBUILD` | The path of the esbuild executable |

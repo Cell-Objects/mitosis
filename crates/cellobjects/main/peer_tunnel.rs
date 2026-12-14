@@ -368,12 +368,27 @@ async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<Tunnel
             peer_auth::RESPONSE_VERSION_HEADER,
             peer_auth::PROTOCOL_VERSION_TEXT,
         );
-    let response = peer
+    let signed = peer
         .auth
-        .sign(request, "GET", "/peer/tunnel", b"", peer.node)?
+        .sign(request, "GET", "/peer/tunnel", b"", peer.node)?;
+    let token = cellobjects::operator_token::from_env()?;
+    let response = cellobjects::operator_token::authenticate_with(token.as_ref(), signed)
         .send()
         .await?;
     peer_auth::validate_response(response.headers())?;
+    // A 401 from the peer's
+    // operator gate names the token, so a fleet whose nodes hold different
+    // values (or one none) says why in the "peer owner unreachable" warning.
+    if let Some(reason) = cellobjects::operator_token::refusal_reason(
+        response.status().as_u16(),
+        response.headers(),
+        token.is_some(),
+    ) {
+        anyhow::bail!(
+            "tunnel establishment answered {}: {reason}",
+            response.status()
+        );
+    }
     if response
         .headers()
         .get(STALE_ROUTE_HEADER)

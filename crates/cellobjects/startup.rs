@@ -238,11 +238,15 @@ pub async fn bind_internal_listener(
     } else {
         Advertise::Addr(listen)
     };
+    // The operator
+    // API is unauthenticated only while CELLOBJECTS_OPERATOR_TOKEN is unset, and
+    // with it set the token itself would cross the network in clear.
     if advertise.is_public_ip() && !settings.unsafe_public_advertise {
         return Err(anyhow!(
             "--advertise {advertise} is a public IP address; the internal listener \
-             has an unauthenticated operator API, and peer HTTP carries application \
-             data without built-in TLS. Use a private overlay, or pass \
+             has an operator API that is unauthenticated unless CELLOBJECTS_OPERATOR_TOKEN \
+             is set, and peer HTTP carries application data (and that token) \
+             without built-in TLS. Use a private overlay, or pass \
              --unsafe-public-advertise to accept this exposure explicitly"
         ));
     }

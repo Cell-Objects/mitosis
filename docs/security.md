@@ -40,7 +40,8 @@ path, so an operator request cannot become an application request.
 The internal listener has three request groups, and all three require the
 trusted private network:
 
-- Most operator routes have no request authentication.
+- Most operator routes have no request authentication unless
+  `CELLOBJECTS_OPERATOR_TOKEN` is set (see below).
 - `/peer/tunnel` opens a tunnel for cell fetch, RPC, and WebSocket calls. The
   establishment request carries the fleet HMAC, a clock limit, and replay
   protection. The calls inside the tunnel are plain, unsigned HTTP.
@@ -54,7 +55,8 @@ traffic, so it does not replace the private network.
 ## Use the internal operator API
 
 The operator API is an alpha interface. A release can change its paths or
-response formats. These routes do not authenticate the caller:
+response formats. Unless `CELLOBJECTS_OPERATOR_TOKEN` is set, these routes do
+not authenticate the caller:
 
 - `/state` reports node state.
 - `/cell/<SCOPE>` resolves or activates a cell.
@@ -69,6 +71,36 @@ HMAC-authenticated `/runtime/<SCOPE>` route for these classes.
 
 `/peer/probe` returns a signed diagnostic response. Do not call the other
 reserved peer paths directly.
+
+### Require an operator token
+
+A private network does not stop a process on the same host or network from
+reaching the internal listener: a Worker's `fetch()`, a redirect to a name
+that resolves to it, or a sidecar. Set `CELLOBJECTS_OPERATOR_TOKEN` to the
+same value on every node and in the environment of every operator command,
+and every internal route, unknown paths and the recovery routes included,
+answers 401 unless the request's first `Authorization` header is exactly
+`Bearer <token>`. No route is exempt: probes use the public listener's
+`/.well-known/cellobjects/health`. The node drops the header once it accepts
+it, so a Durable Object reached through `/do/<ID>` never sees the token. Every
+client in cellobjects (peer forwarding, handoff, the log tier, `cellobjects
+diagnose`, `cellobjects d1|kv|queue`, `cellobjects dev`) sends the token from
+its environment and never through an environment proxy. The token is
+compared in constant time and never logged.
+
+A node refuses to start on an empty value, surrounding space or tab, a
+control byte, or non-UTF-8. A guarded node logs `operator_token_refused` at
+most every 10 seconds with the refusals it saw. Use a value without quotes,
+`#` or spaces (for example `openssl rand -hex 32`), because a systemd
+`EnvironmentFile=` and a shell read such values differently.
+
+Nodes with different tokens, or a token on some nodes only, fail the peer
+calls into the guarded nodes. To switch it on, roll out the binary with the
+variable unset, then set it and restart the nodes one after another without
+a pause. To rotate, remove the token the same way and then set the new one;
+if the token leaked, set the new one directly instead, and cross-node calls
+fail in both directions until every node has it. To go back, remove the
+variable before you roll back the binary.
 
 ### Read an eviction result
 
