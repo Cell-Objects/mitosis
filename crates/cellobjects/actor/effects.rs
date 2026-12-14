@@ -28,6 +28,9 @@ pub(crate) enum LeaseRequest {
     ReadSelf {
         op: OpId,
         node: String,
+        /// The prior record's expiry for a
+        /// renewal's read-back (bounds it); `None` for the initial acquisition.
+        authority_expires_ms: Option<u64>,
     },
     Cas {
         op: OpId,
@@ -81,8 +84,92 @@ impl StepOutput {
     pub(crate) fn lease(&mut self, request: LeaseRequest, ownership: &Ownership) {
         let ownership = ownership.clone();
         let future: EffectFuture = match request {
-            LeaseRequest::ReadSelf { op, node } => Box::pin(async move {
-                let result = ownership.read_self_node_lease(&node).await;
+            LeaseRequest::ReadSelf {
+                op,
+                node,
+                authority_expires_ms,
+            } => Box::pin(async move {
+                // Bounded lease read-back (from Cello, upstream #264). A
+                // renewal's read-back that hangs on a stalled store
+                // keeps every renewal waiting behind it until the fence timer,
+                // with proven authority left: three self-fences seen in production
+                // (2026-11-10, 11-17, 12-01) all held this read for 12-15 s. Bound it
+                // like the renewal write (half the remaining authority, 250 ms
+                // .. 2.5 s) and report a timeout as definite: a read commits
+                // nothing, and the core retries from the authority it still
+                // holds (`read_self_node_lease`'s Err arm). The fence timer and
+                // every expiry check are untouched, so this can only make the
+                // node retry sooner, never extend its authority.
+                let read_started_mono_ms = crate::asyncrt::mono_ms();
+                let bound = authority_expires_ms.map(|expires_ms| {
+                    let remaining = expires_ms.saturating_sub(now_ms());
+                    std::time::Duration::from_millis((remaining / 2).clamp(250, 2_500))
+                });
+                let (result, timed_out) = match bound {
+                    Some(bound) => {
+                        match crate::asyncrt::timeout(bound, ownership.read_self_node_lease(&node))
+                            .await
+                        {
+                            Ok(result) => (result, false),
+                            Err(_) => (Err(Failure::Definite), true),
+                        }
+                    }
+                    None => (ownership.read_self_node_lease(&node).await, false),
+                };
+                // Every read-back is
+                // logged with its outcome and duration, like node_lease_attempt;
+                // diagnosing a fence hinges on how long this read took.
+                let elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(read_started_mono_ms);
+                let bound_ms = bound.map(|bound| bound.as_millis() as u64).unwrap_or(0);
+                let prior_authority_headroom_ms = authority_expires_ms
+                    .map(|expires_ms| expires_ms.saturating_sub(now_ms()))
+                    .unwrap_or(0);
+                let attempt = if authority_expires_ms.is_some() {
+                    "renew"
+                } else {
+                    "acquire"
+                };
+                if timed_out {
+                    tracing::warn!(
+                        event = "node_lease_readback_timeout",
+                        %node,
+                        attempt,
+                        bound_ms,
+                        elapsed_ms,
+                        prior_authority_headroom_ms,
+                        "node lease read-back timed out; retrying from held authority"
+                    );
+                } else {
+                    let outcome = match &result {
+                        Ok(Some(_)) => "found",
+                        Ok(None) => "absent",
+                        Err(Failure::Definite) => "definite_failure",
+                        Err(Failure::Ambiguous) => "ambiguous",
+                    };
+                    if matches!(&result, Ok(Some(_))) {
+                        tracing::info!(
+                            event = "node_lease_readback",
+                            %node,
+                            attempt,
+                            outcome,
+                            elapsed_ms,
+                            bound_ms,
+                            prior_authority_headroom_ms,
+                            "node lease read-back completed"
+                        );
+                    } else {
+                        tracing::warn!(
+                            event = "node_lease_readback",
+                            %node,
+                            attempt,
+                            outcome,
+                            elapsed_ms,
+                            bound_ms,
+                            prior_authority_headroom_ms,
+                            "node lease read-back found no record of ours"
+                        );
+                    }
+                }
                 CompletedEffect::plain(Event::SelfNodeLeaseRead {
                     op,
                     now_ms: now_ms(),

@@ -1052,6 +1052,11 @@ pub enum Effect {
     },
     ReadSelfNodeLease {
         op: OpId,
+        /// Bounded lease read-back (from Cello, upstream #264): the prior record's peer-visible expiry
+        /// for a renewal's read-back. The shell bounds the read to half the remaining authority, so a read-back
+        /// held by a stalled store cannot keep every renewal waiting until the fence. `None` (the initial
+        /// acquisition, no prior authority) reads unbounded, as before.
+        authority_expires_ms: Option<u64>,
     },
     CasNodeLease {
         op: OpId,

@@ -552,7 +552,22 @@ struct HeldNodeLease {
     last_ok_mono_ms: u64,
     last_attempt_mono_ms: u64,
     timer_generation: u64,
+    /// The exact bodies of this
+    /// lease's renewals that came back AMBIGUOUS and whose read-back ended in
+    /// an error (the bounded read-back's timeout), newest last, at most
+    /// MAX_UNRESOLVED_NODE_LEASES. Any of them may have landed. A later
+    /// read-back that finds one of them byte for byte (same_node_lease: every
+    /// field but the ETag, the folded log stamp included) adopts it through the
+    /// #482 zombie arm even when the CURRENT attempt carries a newer log stamp
+    /// (boot opens the log, a drain seals it). Before the bound such a body was
+    /// compared while the read was still pending; the timeout dropped it.
+    /// Cleared by every landed write.
+    unresolved: Vec<NodeLeaseRecord>,
 }
+
+/// How many unresolved renewal bodies a held
+/// lease remembers (one per failed renewal inside one TTL is plenty).
+const MAX_UNRESOLVED_NODE_LEASES: usize = 4;
 
 #[derive(Clone, Debug)]
 struct PendingNodeLease {
@@ -2385,7 +2400,11 @@ impl State {
         };
         let op = self.op();
         self.node_authority = NodeAuthority::Reading { op, pending };
-        effects.push(Effect::ReadSelfNodeLease { op });
+        // The initial acquisition holds no authority, so its read is not bounded.
+        effects.push(Effect::ReadSelfNodeLease {
+            op,
+            authority_expires_ms: None,
+        });
     }
 
     fn fail_initial_node_lease(&mut self, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
@@ -2508,6 +2527,7 @@ impl State {
             last_ok_mono_ms: anchor_mono_ms,
             last_attempt_mono_ms: anchor_mono_ms,
             timer_generation: generation,
+            unresolved: Vec::new(),
         });
         if resume_local {
             self.resuming = true;
@@ -2604,7 +2624,15 @@ impl State {
         }
         match result {
             Err(_) => {
-                if let Some(prior) = pending.prior {
+                if let Some(mut prior) = pending.prior {
+                    // An ambiguous
+                    // attempt's body may have landed; remember it exactly.
+                    if pending.readback_only {
+                        prior.unresolved.push(pending.desired);
+                        if prior.unresolved.len() > MAX_UNRESOLVED_NODE_LEASES {
+                            prior.unresolved.remove(0);
+                        }
+                    }
                     self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
                 } else {
                     self.fail_initial_node_lease(pending.spec, effects);
@@ -2619,8 +2647,20 @@ impl State {
                     .as_ref()
                     .is_some_and(|prior| same_node_lease(&record, &prior.record)) =>
             {
+                let readback_only = pending.readback_only;
                 let mut prior = pending.prior.expect("checked above");
                 prior.record.etag = record.etag;
+                // The store still shows the prior
+                // record, but an ambiguous attempt can land LATER (R2 held writes
+                // 3-10 s on 2026-12-01). Remember its exact body too, or a stamp
+                // change before the next attempt (boot opens the log, a drain
+                // seals it) turns our own late landing into NodeLeaseMismatch.
+                if readback_only {
+                    prior.unresolved.push(pending.desired);
+                    if prior.unresolved.len() > MAX_UNRESOLVED_NODE_LEASES {
+                        prior.unresolved.remove(0);
+                    }
+                }
                 self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
             }
             Ok(Some(record))
@@ -2632,6 +2672,17 @@ impl State {
                         && record.log_state == pending.desired.log_state
                         && record.expires_ms > prior.record.expires_ms
                         && record.expires_ms <= pending.desired.expires_ms
+                        // Or exactly
+                        // a body of ours that may have landed unseen (it carries
+                        // the log stamp it was serialized with). `>=`: a renewal
+                        // nudged in the same millisecond as the write it renews has
+                        // the same expiry; adopting it cannot move the deadline
+                        // (the anchor below is bounded by the expiry delta, 0).
+                        || record.expires_ms >= prior.record.expires_ms
+                            && prior
+                                .unresolved
+                                .iter()
+                                .any(|body| same_node_lease(&record, body))
                 }) =>
             {
                 // Our own zombie: every identity field ours, including the
@@ -2668,6 +2719,8 @@ impl State {
                 };
                 prior.last_ok_mono_ms = delta_anchor.min(observed_anchor);
                 prior.record = record;
+                // Adopted; nothing older is pending.
+                prior.unresolved.clear();
                 // An adoption happens only after an ambiguous attempt, its
                 // readback, a cadence wait, a rejection, and a second
                 // readback have eaten most of the TTL, so the adopted
@@ -2786,13 +2839,22 @@ impl State {
                 // compares against what the shell actually serialized, for
                 // the same reason the ambiguous arm does.
                 let read = self.op();
+                // Bound the read-back by the authority still held.
+                let authority_expires_ms =
+                    pending.prior.as_ref().map(|prior| prior.record.expires_ms);
                 let mut pending = pending;
                 pending.desired.log_state = stamped_log_state;
                 self.node_authority = NodeAuthority::Reading { op: read, pending };
-                effects.push(Effect::ReadSelfNodeLease { op: read });
+                effects.push(Effect::ReadSelfNodeLease {
+                    op: read,
+                    authority_expires_ms,
+                });
             }
             Err(Failure::Ambiguous) => {
                 let read = self.op();
+                // Bound the read-back by the authority still held.
+                let authority_expires_ms =
+                    pending.prior.as_ref().map(|prior| prior.record.expires_ms);
                 let mut pending = pending;
                 pending.readback_only = true;
                 // The readback compares against what the shell actually
@@ -2800,7 +2862,10 @@ impl State {
                 // pre-attempt belief.
                 pending.desired.log_state = stamped_log_state;
                 self.node_authority = NodeAuthority::Reading { op: read, pending };
-                effects.push(Effect::ReadSelfNodeLease { op: read });
+                effects.push(Effect::ReadSelfNodeLease {
+                    op: read,
+                    authority_expires_ms,
+                });
             }
             Err(Failure::Definite) => {
                 if let Some(prior) = pending.prior {
