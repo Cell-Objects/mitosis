@@ -1362,6 +1362,17 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     // unread suffix as a new request, so fail this attempt
                     // instead of manufacturing a truncated body.
                     if streamed_attempt {
+                        // Route renew: this body cannot be sent
+                        // again, but a "not mine" answer still proves the
+                        // route stale. Forget it (and its sampled lease) so
+                        // the next request resolves the owner again instead
+                        // of renewing a route to a peer that let the cell go.
+                        if matches!(
+                            classify_remote_attempt(&error),
+                            cellobjects_logic::routing::Attempt::NotOwner
+                        ) {
+                            app.invalidate_remote(scope.clone(), node, epoch).await;
+                        }
                         break Err(error);
                     }
                     // Epoch zero is a candidate, not an owner. A peer refusal
@@ -4584,6 +4595,7 @@ async fn async_main(
             loop {
                 tick.tick().await;
                 let now_ms = cellobjects::ownership_store::now_ms();
+                let issued_mono_ms = cellobjects::asyncrt::mono_ms();
                 // The view is judged at the instant the sample was taken.
                 // Its leases are copies that age while the real nodes renew,
                 // and nodes started together renew in lock-step, so judged
@@ -4591,7 +4603,20 @@ async fn async_main(
                 // lease dead at once: on the 2026-09-05 fleet that closed the
                 // gate and skipped balancing on a third of the ticks.
                 let (view_ms, peers) = match ownership.read_shared_capacity_peers(sample_ms).await {
-                    Ok(view) => view,
+                    Ok(view) => {
+                        // Route renew: hand each sample this
+                        // node reads anyway to the core, so a cached owner route
+                        // stays usable while its node keeps renewing its lease.
+                        // Only a sample that was read renews; a failed tick sends
+                        // nothing, and every renewal then lapses at the expiry
+                        // already seen.
+                        let _ = app.tx.send(Message::FleetLeasesSampled {
+                            issued_mono_ms,
+                            received_ms: cellobjects::ownership_store::now_ms(),
+                            peers: view.1.clone(),
+                        });
+                        view
+                    }
                     Err(error) => {
                         // At info with the chain: a failed tick closes the
                         // format gate, and a fleet run has to say why.

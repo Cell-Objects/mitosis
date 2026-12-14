@@ -183,6 +183,21 @@ struct CachedNodeLease {
     deadline: RemoteLeaseDeadline,
 }
 
+/// Route renew: one peer node's lease as the newest fleet
+/// sample showed it. Liveness only: it never names a cell's owner and never
+/// decides a takeover.
+#[derive(Clone, Debug)]
+struct SampledLease {
+    addr: String,
+    peer_protocol: u16,
+    deadline: RemoteLeaseDeadline,
+}
+
+/// Route renew: a renewed owner route is used at most this
+/// long past its own deadline; then the next request re-reads the ownership
+/// record, as every request past the deadline does without the renewal.
+const ROUTE_RENEW_MAX_MS: u64 = 600_000;
+
 /// Phases map onto the Durable Objects lifecycle states where Cloudflare has
 /// a name for them:
 ///
@@ -752,6 +767,10 @@ pub struct State {
     /// Keeping that cache here makes expiry and invalidation deterministic,
     /// rather than an invisible executor optimization.
     node_lease_cache: BTreeMap<NodeId, CachedNodeLease>,
+    /// Route renew: each peer's lease as the newest fleet
+    /// sample showed it. Replaced whole by every sample; an entry is dropped
+    /// when a request to that node fails (`invalidate_remote`).
+    sampled_leases: BTreeMap<NodeId, SampledLease>,
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
     retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch)>,
@@ -884,6 +903,7 @@ impl State {
             capacity_samples: BTreeMap::new(),
             capacity_rejections: BTreeMap::new(),
             node_lease_cache: BTreeMap::new(),
+            sampled_leases: BTreeMap::new(),
             retired_runtime_ops: BTreeMap::new(),
             timed_out_runtime_starts: BTreeSet::new(),
             cell_ops: BTreeMap::new(),
@@ -3648,15 +3668,25 @@ impl State {
                 epoch,
                 peer_protocol,
                 cache,
-            } if cache.reusable(self.now_ms, self.now_mono_ms) => effects.push(Effect::Complete {
-                request,
-                result: Ok(Route::Remote {
-                    node: node.clone(),
-                    addr: addr.clone(),
-                    epoch: *epoch,
-                    peer_protocol: *peer_protocol,
-                }),
-            }),
+            } if cache.reusable(self.now_ms, self.now_mono_ms)
+                // Or (route renew) the newest fleet sample
+                // shows the owner node still renewing (`route_renewed`).
+                || self.route_renewed(node, addr, *peer_protocol, cache) =>
+            {
+                if !cache.reusable(self.now_ms, self.now_mono_ms) {
+                    self.activity.remote_route_renewals =
+                        self.activity.remote_route_renewals.saturating_add(1);
+                }
+                effects.push(Effect::Complete {
+                    request,
+                    result: Ok(Route::Remote {
+                        node: node.clone(),
+                        addr: addr.clone(),
+                        epoch: *epoch,
+                        peer_protocol: *peer_protocol,
+                    }),
+                })
+            }
             Phase::Fenced => effects.push(Effect::Complete {
                 request,
                 result: Err(RequestError::NodeFenced),
@@ -6567,6 +6597,9 @@ impl State {
 
     fn invalidate_remote(&mut self, id: &str, node: &str, epoch: Epoch) {
         self.node_lease_cache.remove(node);
+        // Route renew: a node that just failed a request is
+        // not renewed again until a newer sample shows it.
+        self.sampled_leases.remove(node);
         let rejected_sample = self.cells.get(id).and_then(|cell| match &cell.phase {
             Phase::Remote {
                 node: current,
@@ -6593,6 +6626,62 @@ impl State {
         ) {
             set_phase(&mut self.occupied, cell, Phase::Inactive);
         }
+    }
+
+    /// Route renew. Remember the peer leases of one fleet
+    /// sample the shell read successfully, replacing the previous sample whole.
+    /// Each deadline is judged as a direct lease read is
+    /// (`RemoteLeaseDeadline::observed`: wall and monotonic bounds), and a
+    /// sample's lease copies are never newer than the lease records, so no
+    /// renewal reaches past the expiry its node last published.
+    fn fleet_leases_sampled(
+        &mut self,
+        issued_mono_ms: u64,
+        received_ms: u64,
+        peers: Vec<CapacityPeer>,
+    ) {
+        let received_ms = received_ms.max(self.now_ms);
+        self.sampled_leases = peers
+            .into_iter()
+            .map(|peer| {
+                let deadline =
+                    RemoteLeaseDeadline::observed(peer.expires_ms, issued_mono_ms, received_ms);
+                let lease = SampledLease {
+                    addr: peer.addr,
+                    peer_protocol: peer.peer_protocol,
+                    deadline,
+                };
+                (peer.node, lease)
+            })
+            .collect();
+    }
+
+    /// Route renew. May an owner route whose own deadline
+    /// passed still be used? Only if ALL of these hold:
+    ///   1. it came from an ownership read (`OwnerLease`), not a placement
+    ///      hint (`CapacitySample`) or an adoption reply (`Uncached`);
+    ///   2. it is less than `ROUTE_RENEW_MAX_MS` past its own deadline;
+    ///   3. the newest sample shows its node's lease live, at the same address
+    ///      and peer protocol as the route.
+    ///
+    /// The owner still checks its own lease and residency on every request,
+    /// and a refusal or a failed send removes the route (`invalidate_remote`).
+    fn route_renewed(
+        &self,
+        node: &str,
+        addr: &str,
+        peer_protocol: u16,
+        cache: &RemoteCache,
+    ) -> bool {
+        let RemoteCache::OwnerLease(own) = cache else {
+            return false;
+        };
+        self.now_mono_ms < own.expires_mono_ms.saturating_add(ROUTE_RENEW_MAX_MS)
+            && self.sampled_leases.get(node).is_some_and(|lease| {
+                lease.addr == addr
+                    && lease.peer_protocol == peer_protocol
+                    && lease.deadline.live(self.now_ms, self.now_mono_ms)
+            })
     }
 
     fn fence(&mut self, effects: &mut Vec<Effect>) {
@@ -6956,6 +7045,11 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::InvalidateRemote { cell, node, epoch } => {
             state.invalidate_remote(&cell, &node, epoch)
         }
+        Event::FleetLeasesSampled {
+            issued_mono_ms,
+            received_ms,
+            peers,
+        } => state.fleet_leases_sampled(issued_mono_ms, received_ms, peers),
         Event::NodeFenced => state.fence_node(HaltReason::NodeLeaseExpired, &mut effects),
         Event::ReleaseAll => state.release_all(&mut effects),
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),

@@ -52,6 +52,10 @@ pub struct ActivitySnapshot {
     /// deadline. Counts one per retirement, including healthy renewals;
     /// lease-less adoption replies and explicit invalidations do not count.
     pub remote_route_refreshes: u64,
+    /// Route renew: requests sent on a cached owner route
+    /// past its own deadline because the newest fleet sample showed the owner
+    /// node still renewing (`route_renewed`).
+    pub remote_route_renewals: u64,
 }
 
 /// Management-facing lifecycle state derived atomically from [`State`].
@@ -876,6 +880,15 @@ pub enum Event {
         cell: CellId,
         node: NodeId,
         epoch: Epoch,
+    },
+    /// Route renew: the peer leases of one fleet sample
+    /// the shell read successfully. `issued_mono_ms` is when its read began
+    /// and `received_ms` the wall clock when it returned. The shell sends one
+    /// after every successful sample read.
+    FleetLeasesSampled {
+        issued_mono_ms: u64,
+        received_ms: u64,
+        peers: Vec<CapacityPeer>,
     },
     NodeFenced,
     /// The node is shutting down: release every resident cell and wait for a

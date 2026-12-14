@@ -498,6 +498,14 @@ pub enum Message {
     Rebalance {
         cells: usize,
     },
+    /// Route renew: the peer leases of one fleet sample
+    /// the balancing loop read successfully. Sent after every
+    /// successful sample read.
+    FleetLeasesSampled {
+        issued_mono_ms: u64,
+        received_ms: u64,
+        peers: Vec<cellobjects_logic::CapacityPeer>,
+    },
     /// Has the shutdown handoff finished? True once no cell occupies
     /// capacity: nothing resident, restoring, or mid-eviction. The drain
     /// loop polls this to exit as soon as the handoff completes instead of
@@ -2858,6 +2866,18 @@ impl Actor {
             Message::ReleaseAll => self.drive(Event::ReleaseAll, out),
             Message::Rebalance { .. } if self.preserving => {}
             Message::Rebalance { cells } => self.drive(Event::Rebalance { cells }, out),
+            Message::FleetLeasesSampled {
+                issued_mono_ms,
+                received_ms,
+                peers,
+            } => self.drive(
+                Event::FleetLeasesSampled {
+                    issued_mono_ms,
+                    received_ms,
+                    peers,
+                },
+                out,
+            ),
             Message::GenerationChanged {
                 generation,
                 max_age_ms,
@@ -4401,7 +4421,7 @@ impl Actor {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
+            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"remote_route_renewals\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
             self.ownership.name(),
             self.state.owned_cells(),
             self.state.occupied(),
@@ -4419,6 +4439,7 @@ impl Actor {
             activity.rebalanced,
             activity.rebalance_failed,
             activity.remote_route_refreshes,
+            activity.remote_route_renewals,
             self.state
                 .shed_reason()
                 .map_or_else(|| "null".to_string(), |reason| format!("{reason:?}")),
