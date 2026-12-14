@@ -205,12 +205,49 @@ const REMOVED_PREFIX: (&str, &str) = (
     "set `vars` in the Wrangler config, or `.dev.vars` for `cellobjects dev`",
 );
 
+/// celld's own spelling. Mitosis renamed every `CELLD_*` variable to
+/// `CELLOBJECTS_*`; celld and nearly every other fork still read `CELLD_*`, so
+/// a celld setup keeps working unchanged: each `CELLD_<NAME>` is read as
+/// `CELLOBJECTS_<NAME>`. Without this a kept `CELLD_OPERATOR_TOKEN` was ignored
+/// without a word and left the internal listener with no token.
+const RENAMED_PREFIX: (&str, &str) = ("CELLD_", "CELLOBJECTS_");
+
+/// Copy each `CELLD_<NAME>` to `CELLOBJECTS_<NAME>` when that is not set; the
+/// same name set to two different values refuses to start. It writes the
+/// process environment, so it runs first in `main`, before any thread exists.
+fn adopt_celld_names() -> anyhow::Result<()> {
+    let (old, new) = RENAMED_PREFIX;
+    let mut adopted = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix(old)) else {
+            continue;
+        };
+        let renamed = format!("{new}{rest}");
+        match std::env::var_os(&renamed) {
+            None => {
+                std::env::set_var(&renamed, &value);
+                adopted.push(format!("{old}{rest}"));
+            }
+            Some(current) if current != value => {
+                bail!("{old}{rest} and {renamed} are both set, to different values; remove one")
+            }
+            Some(_) => {}
+        }
+    }
+    if !adopted.is_empty() {
+        eprintln!("cellobjects: reading {} as {new}*", adopted.join(", "));
+    }
+    Ok(())
+}
+
 /// Validate every typed production variable before the runtime starts.
 ///
 /// Some consumers cache a value or read it from a synchronous callback, so
 /// they cannot return a configuration error at the point of use. This pass
 /// makes those reads infallible without giving malformed values a default.
 pub fn validate() -> anyhow::Result<()> {
+    // celld's names first, so every check below sees them under the new ones.
+    adopt_celld_names()?;
     // Each entry carries its own empty-value rule, because whether `NAME=` was
     // inert is a property of the reader that went away and not of removal.
     for removed in REMOVED {

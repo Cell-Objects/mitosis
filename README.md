@@ -24,7 +24,10 @@ The program is called `cellobjects`, and its settings are `CELLOBJECTS_*`.
 
 ## Moving from celld
 
-- Rename every `CELLD_*` variable to `CELLOBJECTS_*`.
+- Settings are `CELLOBJECTS_*`, but celld's `CELLD_*` names keep working:
+  cellobjects reads each `CELLD_<NAME>` as `CELLOBJECTS_<NAME>` and says so
+  once at start. The same setting under both names with two different
+  values stops it at start.
 - Stop every celld node, then start cellobjects on the same bucket. The
   bucket format has not changed, so cellobjects reads what celld wrote.
   Do not mix celld and cellobjects nodes in one fleet: nodes connect to each
