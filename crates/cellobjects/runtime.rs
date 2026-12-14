@@ -41,6 +41,16 @@ const MAX_ALARM_COMPLETIONS: usize = 65_536;
 /// How often the isolate pool gives back what it no longer needs.
 const REAP_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long a stateless pool's floor isolate
+/// serves before the reap loop replaces it with a freshly built one
+/// (`cellobjects_logic::isolate::refresh`): `CELLOBJECTS_STATELESS_REFRESH_S`, default
+/// 900, unset or empty = the default, 0 = off (`env_vars::stateless_refresh_s`).
+fn stateless_refresh_ms() -> u64 {
+    crate::env_vars::stateless_refresh_s()
+        .expect("validated stateless refresh period")
+        .saturating_mul(1000)
+}
+
 /// How long a reclaim waits before it retries when admission holds the pool.
 const RECLAIM_RETRY: Duration = Duration::from_millis(10);
 
@@ -462,6 +472,7 @@ pub fn pool_limits() -> cellobjects_logic::isolate::PoolLimits {
         // rather than two independently configurable values.
         grow_at: GROW_AT,
         shrink_under: SHRINK_UNDER,
+        min_live: 0,
         max_stateless: env_usize("CELLOBJECTS_MAX_STATELESS_ISOLATES").unwrap_or(cores),
         max_requests: env_usize("CELLOBJECTS_MAX_REQUESTS"),
         // This is an engine blast-radius policy. The resident-cell and RSS
@@ -2734,8 +2745,15 @@ impl StatelessRuntime {
             let config = config.clone();
             move || Worker::load_config(config.clone())
         };
+        // Keep one warm stateless isolate
+        // through the paced reap (upstream retired the last one every 30 s, so
+        // the next request paid a cold start). The reap loop below replaces it
+        // every `CELLOBJECTS_STATELESS_REFRESH_S`, building the successor first.
+        let mut limits = pool_limits();
+        limits.min_live = 1;
+        let refresh_ms = stateless_refresh_ms();
         let isolates = Arc::new(crate::pool::Pool::new(
-            pool_limits(),
+            limits,
             admission_wait(),
             Box::new(build),
         ));
@@ -2773,6 +2791,9 @@ impl StatelessRuntime {
                     };
                     if reap {
                         pool.reap();
+                        // Refresh the floor
+                        // isolate when due, then settle idle heaps.
+                        pool.maintain_floor(refresh_ms).await;
                         continue;
                     }
                     // A condemned isolate is freed as soon as it drains, not

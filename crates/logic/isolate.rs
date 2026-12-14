@@ -71,6 +71,10 @@ pub struct IsolateLoad {
     /// The shell has stopped affiliating new work and is draining this
     /// isolate.
     pub retiring: bool,
+    /// The shell's monotonic
+    /// milliseconds when this isolate started serving, or when a failed
+    /// [`refresh`] last tried to replace it. Read only by [`refresh`].
+    pub started_ms: u64,
 }
 
 /// Pool-wide limits, built once from configuration by the caller. The core
@@ -85,6 +89,11 @@ pub struct PoolLimits {
     /// worth starting. Below `grow_at`, and the gap is the hysteresis that
     /// stops growth and retirement chasing each other.
     pub shrink_under: usize,
+    /// Live isolates the paced reap never
+    /// goes below. 1 for a stateless pool, 0 for a cell pool. Condemnation
+    /// and generation retirement do not go through `retire`; [`refresh`]
+    /// replaces a floor isolate only after its successor is built.
+    pub min_live: usize,
     /// Ceiling on live isolates. Past it the pool queues rather than grows.
     pub max_stateless: usize,
     /// Affiliated stateless requests the node may hold at once, across every
@@ -333,7 +342,10 @@ pub fn may_free(load: &IsolateLoad) -> bool {
 
 pub fn retire(load: &PoolLoad) -> Option<IsolateId> {
     let live = load.live().count();
-    if live == 0 {
+    // Never below the floor. Upstream retired
+    // the only isolate whenever no turn ran at the tick, so on an I/O-bound
+    // node the next request rebuilt the Worker every 30 s.
+    if live == 0 || live <= load.limits.min_live {
         return None;
     }
 
@@ -348,3 +360,69 @@ pub fn retire(load: &PoolLoad) -> Option<IsolateId> {
         .min_by_key(|(id, l)| (l.requests, std::cmp::Reverse(*id)))
         .map(|(id, _)| id)
 }
+
+/// Which floor isolate to replace
+/// with a freshly built one, if any.
+///
+/// The floor (`min_live`) keeps a stateless pool's last isolate warm, so
+/// nothing else ever recycles it: upstream's paced reap used to throw it away
+/// every 30 s, which also repaired anything that had gone wrong inside it
+/// (module state a bug left broken, a slow leak, a heap that stayed at its
+/// burst high-water mark). This brings that repair back without the cold
+/// start: the shell builds the replacement first, off the request path, and
+/// only then retires this one, so no request waits for a build and a broken
+/// isolate lives at most one `period_ms` plus one reap interval.
+///
+/// Only at the floor: above it `retire` already gives isolates back. Only
+/// when no turn is queued or running, the same instant test `retire` uses.
+/// That does not keep the rebuild off a busy node: the reap task runs on a
+/// tokio worker, so with one host thread it can never observe a running turn
+/// (only queued ones), and a busy node refreshes on schedule. That is the
+/// better outcome -- healing does not wait for a lull -- and costs one build
+/// per period on a blocking thread, never on the request path. Suspended
+/// requests do not
+/// block it, as they never blocked `retire`: they finish in the old isolate,
+/// which frees once they have. Never while the node is shedding, because
+/// a second heap is the last thing it needs. An isolate hosting a cell is
+/// never chosen, for the reason given at `retire`. The oldest goes first.
+///
+/// `period_ms == 0` disables it.
+pub fn refresh(load: &PoolLoad, now_ms: u64, period_ms: u64, shedding: bool) -> Option<IsolateId> {
+    if period_ms == 0 || shedding || load.limits.min_live == 0 {
+        return None;
+    }
+    let live = load.live_count();
+    if live == 0 || live > load.limits.min_live {
+        return None;
+    }
+    if load.live().any(|(_, l)| l.turns > 0) {
+        return None;
+    }
+    load.live()
+        .filter(|(_, l)| l.cells == 0 && now_ms.saturating_sub(l.started_ms) >= period_ms)
+        .min_by_key(|(id, l)| (l.started_ms, *id))
+        .map(|(id, _)| id)
+}
+
+/// Whether an idle floor isolate's
+/// heap grew enough since its last collection (or since it was built) to be
+/// worth one forced full GC.
+///
+/// A forced collection blocks the isolate for a time that grows with the
+/// live heap (35-97 ms at 17-20 MiB, 114-277 ms at 160 MB, measured) and
+/// requests that arrive meanwhile queue behind it -- on a one-thread node
+/// two of them make the pool build a second isolate on the spot. Heap growth
+/// is the only cheap bound on what a collection can return, so collect only
+/// when the heap grew by more than `SETTLE_MIN_GROWTH_BYTES` AND by more
+/// than a quarter of the baseline: the absolute floor keeps a small heap's
+/// ordinary churn from triggering one, the relative part keeps a big heap's
+/// cost proportional to what it may free. A heap that grew because it
+/// retains more (a leak) pays one futile collection per 25% of growth, then
+/// the baseline moves up with it.
+pub fn settle_due(baseline_bytes: u64, heap_bytes: u64) -> bool {
+    let needed = SETTLE_MIN_GROWTH_BYTES.max(baseline_bytes / 4);
+    heap_bytes > baseline_bytes.saturating_add(needed)
+}
+
+/// See [`settle_due`].
+pub const SETTLE_MIN_GROWTH_BYTES: u64 = 8 << 20;

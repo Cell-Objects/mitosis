@@ -5805,6 +5805,78 @@ enum Started<'s> {
     Threw,
 }
 
+/// A way for the pool to stop a refresh build
+/// whose module top level does not finish (`Pool::refresh`). Armed only while
+/// `module.evaluate` runs on the building thread -- the one part of a build
+/// that runs guest code and can loop -- so a stop lands as the termination
+/// cellobjects already handles there (`take_execution_termination`), never inside
+/// the setup that follows. A stop that comes after evaluation only marks the
+/// build; the pool then drops what it built.
+#[derive(Default)]
+pub(crate) struct BuildWatch {
+    state: Mutex<(Option<v8::IsolateHandle>, bool)>,
+}
+
+impl BuildWatch {
+    /// The top level is about to run; false when the build was stopped already.
+    fn arm(&self, handle: v8::IsolateHandle) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.1 {
+            return false;
+        }
+        state.0 = Some(handle);
+        true
+    }
+
+    /// The top level returned; true when it was stopped while it ran.
+    fn disarm(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.0 = None;
+        state.1
+    }
+
+    /// Stop the build: terminate its top level if it is running now, and
+    /// refuse to start it otherwise. Returns whether a running top level was
+    /// terminated.
+    pub(crate) fn stop(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.1 = true;
+        state
+            .0
+            .as_ref()
+            .is_some_and(|handle| handle.terminate_execution())
+    }
+}
+
+thread_local! {
+    /// The watch of the refresh build running on
+    /// this (blocking) thread, if any. See [`with_build_watch`].
+    static BUILD_WATCH: RefCell<Option<Arc<BuildWatch>>> = const { RefCell::new(None) };
+}
+
+/// Run `build` with `watch` armed for the module evaluation it performs on
+/// this thread.
+pub(crate) fn with_build_watch<T>(watch: Arc<BuildWatch>, build: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BUILD_WATCH.set(None);
+        }
+    }
+    BUILD_WATCH.set(Some(watch));
+    let _reset = Reset;
+    build()
+}
+
 fn settle_isolate_heap(isolate: &mut v8::Isolate) {
     #[cfg(all(test, cellobjects_internal_tests))]
     let _observation = HeapSettlementObservationForTest::begin();
@@ -5891,7 +5963,21 @@ impl Worker {
             module
                 .instantiate_module(scope, resolve_external)
                 .ok_or_else(|| anyhow!("instantiate: {}", exc!(scope)))?;
-            let ev = match module.evaluate(scope) {
+            // A refresh build's top level may be
+            // stopped from the pool (see `BuildWatch`); nothing else is armed.
+            let watch = BUILD_WATCH.with_borrow(Clone::clone);
+            if watch
+                .as_ref()
+                .is_some_and(|watch| !watch.arm(scope.thread_safe_handle()))
+            {
+                return Err(anyhow!("refresh build stopped before its top level ran"));
+            }
+            let evaluated = module.evaluate(scope);
+            if watch.as_ref().is_some_and(|watch| watch.disarm()) {
+                scope.cancel_terminate_execution();
+                return Err(anyhow!("refresh build stopped while its top level ran"));
+            }
+            let ev = match evaluated {
                 Some(value) => value,
                 None => {
                     if let Some(error) = take_execution_termination(scope) {

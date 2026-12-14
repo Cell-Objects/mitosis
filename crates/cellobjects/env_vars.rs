@@ -287,6 +287,9 @@ pub fn validate() -> anyhow::Result<()> {
         optional::<u64>(name)?;
     }
 
+    // See `stateless_refresh_s`.
+    stateless_refresh_s()?;
+
     shutdown_timing()?;
 
     positive::<usize>("CELLOBJECTS_MAX_DYNAMIC_WORKER_CODE_BYTES")?;
@@ -319,6 +322,27 @@ pub fn validate() -> anyhow::Result<()> {
             .map_err(|error| anyhow!("CELLOBJECTS_NODE {error}"))?;
     }
     Ok(())
+}
+
+/// The stateless floor refresh period in
+/// seconds, `CELLOBJECTS_STATELESS_REFRESH_S` (0 turns the refresh off).
+pub const DEFAULT_STATELESS_REFRESH_S: u64 = 900;
+
+/// The refresh period. Unset or EMPTY selects the default: an
+/// EnvironmentFile line `CELLOBJECTS_STATELESS_REFRESH_S=` shared by every node
+/// must not stop them all at their next restart. Anything else must be a
+/// whole number of seconds, so a typo still refuses the boot.
+pub fn stateless_refresh_s() -> anyhow::Result<u64> {
+    parse_stateless_refresh_s(value("CELLOBJECTS_STATELESS_REFRESH_S")?.as_deref())
+}
+
+pub fn parse_stateless_refresh_s(value: Option<&str>) -> anyhow::Result<u64> {
+    match value {
+        None | Some("") => Ok(DEFAULT_STATELESS_REFRESH_S),
+        Some(value) => value.parse::<u64>().map_err(|error| {
+            anyhow!("CELLOBJECTS_STATELESS_REFRESH_S has invalid value {value:?}: {error}")
+        }),
+    }
 }
 
 /// Resolve all shutdown timing from the operator's complete process bound.
@@ -410,4 +434,41 @@ where
     T::Err: std::fmt::Display,
 {
     Ok(positive(name)?.unwrap_or(default))
+}
+
+#[cfg(test)]
+mod stateless_refresh_tests {
+    use super::parse_stateless_refresh_s as parse;
+    use super::DEFAULT_STATELESS_REFRESH_S as DEFAULT;
+
+    #[test]
+    fn unset_and_numbers() {
+        assert_eq!(parse(None).unwrap(), DEFAULT);
+        assert_eq!(parse(Some("60")).unwrap(), 60);
+        assert_eq!(parse(Some("0")).unwrap(), 0);
+        assert_eq!(parse(Some("18446744073709551615")).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn empty_means_the_default() {
+        assert_eq!(parse(Some("")).unwrap(), DEFAULT);
+    }
+
+    #[test]
+    fn garbage_still_refuses() {
+        for bad in [
+            " ",
+            " 900",
+            "900 ",
+            "abc",
+            "-1",
+            "1e3",
+            "9.5",
+            "18446744073709551616",
+            "0x10",
+        ] {
+            let error = parse(Some(bad)).expect_err(bad).to_string();
+            assert!(error.contains("CELLOBJECTS_STATELESS_REFRESH_S"), "{error}");
+        }
+    }
 }
