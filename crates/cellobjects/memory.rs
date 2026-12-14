@@ -317,6 +317,353 @@ fn trim_c_heap() {
 #[cfg(not(target_os = "linux"))]
 fn trim_c_heap() {}
 
+/// Trim the C heap once
+/// the process has gone quiet, whatever the free lists say.
+///
+/// `trim_c_heap_if_retained` trims only after 32 MiB of new free-list growth.
+/// At about 300 KB per evicted cell that is a hundred evictions, so a small
+/// node that unloads a few dozen cells and then goes quiet keeps their freed
+/// pages resident for as long as it stays quiet. This trims after
+/// `IDLE_TICKS` quiet samples that follow any busy one, and again every
+/// `IDLE_RETRIM_TICKS` samples while the process stays quiet.
+///
+/// Backoff (2026-11-03): every trim walks all of glibc's free chunks with
+/// the arena lock held, also when there is nothing left to give back (about
+/// 25-30 ms at 1.5 GiB of fragmented free memory, during which a thread
+/// allocating from that arena waits). So while trims return less than
+/// `FRUITFUL_TRIM_BYTES`, the retrim period doubles, up to
+/// `IDLE_RETRIM_MAX_TICKS`; a trim that returns more, or a busy sample,
+/// puts it back to `IDLE_RETRIM_TICKS`. The trim after a busy spell is not
+/// delayed.
+///
+/// Measured in an allocator study (variant E2; a two-cycle pilot, not a soak):
+/// idle anonymous memory after every cell was evicted, three measurements,
+/// 122/167/194 MiB stock against 96/116/120 MiB with this trim. It was the
+/// lowest of the eight variants tried, and needs no allocator change.
+#[cfg(feature = "trim-on-idle")]
+#[derive(Debug, Default)]
+pub struct IdleTrim {
+    idle_ticks: u32,
+    ticks_since_trim: u32,
+    busy_since_trim: bool,
+    /// The trim's own CPU time lands in the next sample. Counting it as
+    /// busy would schedule another trim `IDLE_TICKS` later, every time.
+    skip_next: bool,
+    /// Trims in a row that returned less than `FRUITFUL_TRIM_BYTES`, at most
+    /// `MAX_BACKOFF`: the retrim period is `IDLE_RETRIM_TICKS` doubled this
+    /// many times, capped at `IDLE_RETRIM_MAX_TICKS`.
+    backoff: u32,
+}
+
+#[cfg(feature = "trim-on-idle")]
+impl IdleTrim {
+    /// Under 5% of one core counts as quiet (`cpu_percent_x100` is 10,000 for
+    /// one core, `host_services::ProcessLoadSampler`).
+    const IDLE_CPU_X100: u64 = 500;
+    /// Quiet samples (one per `LOAD_SAMPLE_PERIOD`, 1 s) before a trim.
+    const IDLE_TICKS: u32 = 10;
+    /// While quiet, trim again after this many samples.
+    const IDLE_RETRIM_TICKS: u32 = 60;
+    /// The longest retrim period the backoff reaches: 30 min.
+    const IDLE_RETRIM_MAX_TICKS: u32 = 1_800;
+    /// 60 doubled five times passes the cap, so more doublings change nothing.
+    const MAX_BACKOFF: u32 = 5;
+    /// A trim that gave back less RSS than this is fruitless: the next
+    /// retrim waits twice as long.
+    pub const FRUITFUL_TRIM_BYTES: u64 = 1 << 20;
+
+    /// Samples between retrims while quiet, after the backoff.
+    fn retrim_ticks(&self) -> u32 {
+        (Self::IDLE_RETRIM_TICKS << self.backoff.min(Self::MAX_BACKOFF))
+            .min(Self::IDLE_RETRIM_MAX_TICKS)
+    }
+
+    /// Feeds one load sample; true when a trim is due now.
+    pub fn observe(&mut self, cpu_percent_x100: u64) -> bool {
+        self.ticks_since_trim = self.ticks_since_trim.saturating_add(1);
+        if std::mem::take(&mut self.skip_next) {
+            return false;
+        }
+        if cpu_percent_x100 >= Self::IDLE_CPU_X100 {
+            self.idle_ticks = 0;
+            self.busy_since_trim = true;
+            // Work may have freed memory: retrim at the normal pace again.
+            self.backoff = 0;
+            return false;
+        }
+        self.idle_ticks = self.idle_ticks.saturating_add(1);
+        if self.idle_ticks < Self::IDLE_TICKS {
+            return false;
+        }
+        if self.busy_since_trim || self.ticks_since_trim >= self.retrim_ticks() {
+            self.busy_since_trim = false;
+            self.ticks_since_trim = 0;
+            self.skip_next = true;
+            return true;
+        }
+        false
+    }
+
+    /// Feeds back the RSS the trim `observe` asked for gave back. Less than
+    /// `FRUITFUL_TRIM_BYTES` doubles the retrim period (up to 30 min); more
+    /// resets it. A trim whose result never arrives changes nothing.
+    pub fn trimmed(&mut self, returned_bytes: u64) {
+        let before = self.retrim_ticks();
+        self.backoff = if returned_bytes >= Self::FRUITFUL_TRIM_BYTES {
+            0
+        } else {
+            self.backoff.saturating_add(1).min(Self::MAX_BACKOFF)
+        };
+        let next_retrim_s = self.retrim_ticks();
+        if next_retrim_s != before {
+            tracing::debug!(
+                event = "c_heap_idle_retrim_period",
+                returned_bytes,
+                next_retrim_s,
+                "idle trim: retrim period changed"
+            );
+        }
+    }
+}
+
+/// The idle trim itself: `malloc_trim(0)` on every arena. Runs on a blocking
+/// thread. Logged at INFO when it gave back at least 1 MiB of RSS, otherwise
+/// at DEBUG, so a node that stays quiet does not log every minute. Returns
+/// the RSS it gave back, for [`IdleTrim::trimmed`].
+#[cfg(feature = "trim-on-idle")]
+pub fn trim_c_heap_on_idle() -> u64 {
+    let before = libc_malloc_stats();
+    let rss_before = resident_bytes();
+    let started_ms = crate::asyncrt::mono_ms();
+    trim_c_heap();
+    let elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(started_ms);
+    let rss_after = resident_bytes();
+    if let Some(stats) = before {
+        // As in `trim_c_heap_if_retained`: the threshold trim measures growth
+        // from what this trim saw.
+        C_HEAP_FREE_AT_TRIM.store(stats.free_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    let free_bytes = before.map(|stats| stats.free_bytes).unwrap_or_default();
+    let returned = rss_before.saturating_sub(rss_after);
+    if returned >= IdleTrim::FRUITFUL_TRIM_BYTES {
+        tracing::info!(
+            event = "c_heap_trimmed_idle",
+            free_bytes,
+            rss_before,
+            rss_after,
+            elapsed_ms,
+            "idle: returned the C allocator's free pages to the kernel"
+        );
+    } else {
+        tracing::debug!(
+            event = "c_heap_trimmed_idle",
+            free_bytes,
+            rss_before,
+            rss_after,
+            elapsed_ms,
+            "idle: returned the C allocator's free pages to the kernel"
+        );
+    }
+    returned
+}
+
+#[cfg(all(test, feature = "trim-on-idle"))]
+mod idle_trim_tests {
+    use super::IdleTrim;
+
+    const BUSY: u64 = IdleTrim::IDLE_CPU_X100;
+    const QUIET: u64 = 0;
+
+    /// The sample numbers (1-based) at which `observe` asked for a trim.
+    fn trims(samples: impl IntoIterator<Item = u64>) -> Vec<usize> {
+        let mut idle = IdleTrim::default();
+        samples
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, cpu)| idle.observe(cpu).then_some(i + 1))
+            .collect()
+    }
+
+    #[test]
+    fn trims_ten_quiet_samples_after_busy() {
+        let samples = std::iter::repeat_n(BUSY, 5).chain(std::iter::repeat_n(QUIET, 30));
+        assert_eq!(trims(samples), vec![15]);
+    }
+
+    #[test]
+    fn retrims_every_sixty_samples_while_quiet() {
+        let samples = std::iter::once(BUSY).chain(std::iter::repeat_n(QUIET, 200));
+        assert_eq!(trims(samples), vec![11, 71, 131, 191]);
+    }
+
+    #[test]
+    fn never_trims_while_busy() {
+        assert_eq!(trims(std::iter::repeat_n(BUSY, 500)), Vec::<usize>::new());
+        assert_eq!(
+            trims(std::iter::repeat_n(u64::MAX, 500)),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn exactly_the_threshold_counts_as_busy() {
+        let samples = std::iter::repeat_n(BUSY, 3).chain(std::iter::repeat_n(BUSY - 1, 10));
+        assert_eq!(trims(samples), vec![13]);
+    }
+
+    #[test]
+    fn a_busy_blip_restarts_the_quiet_count() {
+        // Quiet 9, busy 1, again and again: never ten quiet samples in a row.
+        let pattern = std::iter::repeat_n(QUIET, 9).chain(std::iter::once(BUSY));
+        let samples: Vec<u64> = std::iter::repeat_n(pattern, 30).flatten().collect();
+        assert_eq!(trims(samples), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn quiet_from_start_waits_for_the_retrim_period() {
+        // No busy sample yet, so nothing to give back from work: only the
+        // periodic trim applies.
+        assert_eq!(trims(std::iter::repeat_n(QUIET, 130)), vec![60, 120]);
+    }
+
+    #[test]
+    fn the_sample_after_a_trim_is_ignored() {
+        // The trim's own CPU shows up in the next sample; it must not count
+        // as busy and schedule another trim ten samples later.
+        let samples = std::iter::once(BUSY)
+            .chain(std::iter::repeat_n(QUIET, 10))
+            .chain(std::iter::once(BUSY))
+            .chain(std::iter::repeat_n(QUIET, 20));
+        assert_eq!(trims(samples), vec![11]);
+        // Busy two samples after the trim does count.
+        let samples = std::iter::once(BUSY)
+            .chain(std::iter::repeat_n(QUIET, 11))
+            .chain(std::iter::once(BUSY))
+            .chain(std::iter::repeat_n(QUIET, 10));
+        assert_eq!(trims(samples), vec![11, 23]);
+    }
+
+    // ---- backoff (2026-11-03) ----------------------------------------------
+
+    const MIB: u64 = 1 << 20;
+
+    /// As `trims`, but every trim reports `returned(k)` bytes given back,
+    /// `k` = 0 for the first trim.
+    fn trims_returning(
+        samples: impl IntoIterator<Item = u64>,
+        mut returned: impl FnMut(usize) -> u64,
+    ) -> Vec<usize> {
+        let mut idle = IdleTrim::default();
+        let mut at = Vec::new();
+        for (i, cpu) in samples.into_iter().enumerate() {
+            if idle.observe(cpu) {
+                idle.trimmed(returned(at.len()));
+                at.push(i + 1);
+            }
+        }
+        at
+    }
+
+    fn gaps(at: &[usize]) -> Vec<usize> {
+        at.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+
+    #[test]
+    fn backs_off_while_trims_return_little() {
+        let samples = std::iter::once(BUSY).chain(std::iter::repeat_n(QUIET, 4_000));
+        assert_eq!(
+            trims_returning(samples, |_| 0),
+            vec![11, 131, 371, 851, 1811, 3611]
+        );
+    }
+
+    #[test]
+    fn fruitful_trims_keep_the_sixty_sample_period() {
+        let samples = || std::iter::once(BUSY).chain(std::iter::repeat_n(QUIET, 200));
+        assert_eq!(
+            trims_returning(samples(), |_| 5 * MIB),
+            vec![11, 71, 131, 191]
+        );
+        // Exactly one MiB is fruitful; one byte less is not.
+        assert_eq!(trims_returning(samples(), |_| MIB), vec![11, 71, 131, 191]);
+        assert_eq!(trims_returning(samples(), |_| MIB - 1), vec![11, 131]);
+        // The largest report there is resets, no overflow.
+        assert_eq!(
+            trims_returning(samples(), |_| u64::MAX),
+            vec![11, 71, 131, 191]
+        );
+    }
+
+    #[test]
+    fn the_backoff_stops_at_thirty_minutes() {
+        // Quiet from the start, for 55 hours of samples: the period climbs
+        // to 1800 and stays there.
+        let at = trims_returning(std::iter::repeat_n(QUIET, 200_000), |_| 0);
+        assert_eq!(&at[..2], &[60, 180]);
+        let gaps = gaps(&at);
+        assert_eq!(&gaps[..5], &[120, 240, 480, 960, 1_800]);
+        assert!(gaps[4..].iter().all(|&gap| gap == 1_800), "{gaps:?}");
+        assert_eq!(at.len(), 115);
+    }
+
+    #[test]
+    fn a_fruitful_trim_resets_the_backoff() {
+        let samples = std::iter::once(BUSY).chain(std::iter::repeat_n(QUIET, 1_100));
+        // Three fruitless trims, one that returns 1 MiB, then fruitless again.
+        let at = trims_returning(samples, |k| if k == 3 { MIB } else { 0 });
+        assert_eq!(at, vec![11, 131, 371, 851, 911, 1031]);
+    }
+
+    #[test]
+    fn a_busy_sample_resets_the_backoff() {
+        // Backed off to 960 by sample 851, then one busy sample at 902.
+        let samples = std::iter::once(BUSY)
+            .chain(std::iter::repeat_n(QUIET, 900))
+            .chain(std::iter::once(BUSY))
+            .chain(std::iter::repeat_n(QUIET, 400));
+        let at = trims_returning(samples, |_| 0);
+        // The trim after the busy sample still comes 10 samples later, and
+        // the retrims after it start again from 120, not from 1800.
+        assert_eq!(at, vec![11, 131, 371, 851, 912, 1032, 1272]);
+    }
+
+    #[test]
+    fn the_trims_own_cpu_does_not_reset_the_backoff() {
+        // The sample right after each trim is busy (the trim's own CPU);
+        // IdleTrim ignores it, so the backoff keeps climbing.
+        let mut idle = IdleTrim::default();
+        let mut at = Vec::new();
+        let mut after_trim = false;
+        for i in 0..4_001 {
+            let cpu = if i == 0 || after_trim { BUSY } else { QUIET };
+            after_trim = idle.observe(cpu);
+            if after_trim {
+                idle.trimmed(0);
+                at.push(i + 1);
+            }
+        }
+        assert_eq!(at, vec![11, 131, 371, 851, 1811, 3611]);
+    }
+
+    #[test]
+    fn an_unreported_trim_leaves_the_period_alone() {
+        // Only the second trim's result arrives (fruitless); the others
+        // (a failed blocking task) change nothing.
+        let mut idle = IdleTrim::default();
+        let mut at = Vec::new();
+        let samples = std::iter::once(BUSY).chain(std::iter::repeat_n(QUIET, 400));
+        for (i, cpu) in samples.enumerate() {
+            if idle.observe(cpu) {
+                if at.len() == 1 {
+                    idle.trimmed(0);
+                }
+                at.push(i + 1);
+            }
+        }
+        assert_eq!(at, vec![11, 71, 191, 311]);
+    }
+}
+
 /// Ask jemalloc to give freed pages back on a timer. Its 10-second decay runs
 /// only when a thread next calls the allocator, which a node that just shed its
 /// working set does not do. This repairs what RSS reports, not the decision.

@@ -4417,6 +4417,9 @@ async fn async_main(
             // the immediate tick divides CPU clock ticks by too little time and
             // spikes the load.
             tick.tick().await;
+            // See memory::IdleTrim.
+            #[cfg(feature = "trim-on-idle")]
+            let mut idle_trim = cellobjects::memory::IdleTrim::default();
             loop {
                 tick.tick().await;
                 // What SQLite freed when a cell stopped stays on the C
@@ -4442,6 +4445,18 @@ async fn async_main(
                     };
                 if sample_tx.send(Message::SampleLoad(sample)).is_err() {
                     return;
+                }
+                // After the sample
+                // is posted, so the core never waits for a trim; the trim's
+                // own CPU lands in the next sample, which IdleTrim ignores.
+                // What the trim gave back sets when the next retrim comes.
+                #[cfg(feature = "trim-on-idle")]
+                if idle_trim.observe(sample.cpu_percent_x100) {
+                    if let Ok(returned) =
+                        tokio::task::spawn_blocking(cellobjects::memory::trim_c_heap_on_idle).await
+                    {
+                        idle_trim.trimmed(returned);
+                    }
                 }
             }
         })

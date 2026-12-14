@@ -20,6 +20,16 @@ check-cfg = ["cfg(cellobjects_internal_tests)", "cfg(cellobjects_proxy_internals
 [lints.clippy]
 disallowed_macros = "forbid"
 
+# On by default, so every ordinary
+# `cargo build --release` ships it; `--no-default-features` builds upstream's
+# behaviour for an A/B comparison.
+[features]
+default = ["trim-on-idle"]
+# Once the process has been quiet (under 5% of one core) for 10 s, hand glibc's
+# free pages back to the kernel with malloc_trim(0), and again every 60 s while
+# it stays quiet. See memory::IdleTrim.
+trim-on-idle = []
+
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
