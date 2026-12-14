@@ -2899,30 +2899,31 @@ impl State {
             return;
         }
         // A firing alarm is tracked on the cell rather than in its phase, so
-        // it is looked for first. Expiry re-arms it exactly as a failed
-        // handler would, which keeps alarms at-least-once instead of turning
-        // a stuck handler into a lost one.
+        // it is looked for first.
+        //
+        // Its deadline only WATCHES, it never retires the firing (upstream
+        // denoland/celld#256; after Cello 0090 + #328). Upstream booked an
+        // expiry as a failed handler and re-armed the alarm 500 ms later while
+        // the first copy still ran, so a handler slower than the operation
+        // deadline ran again beside itself, a new copy every ~15.5 s until one
+        // answered (a 40-s alarm ran as 3 copies). Aborting the copy at the deadline instead
+        // would livelock every handler longer than two deadlines.
+        // What settles the firing now: the shell's answer (the handler ends,
+        // throws, is killed at CELLOBJECTS_HANDLER_BUDGET_S once its event has
+        // begun, or its isolate drops the reply), a reset (`reset_cell`, which
+        // also asks the shell to abort the copy), and a fence. The shell
+        // guarantees an answer: past the handler budget plus one deadline it
+        // re-sends the abort, and past one more deadline it reports the firing
+        // as failed itself (cellobjects/actor.rs, Effect::FireAlarm), so a firing
+        // whose answer was lost cannot pin its cell for ever. Every expiry
+        // here only renews the watch.
         if matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op) {
-            // The cell comes from the index here, unlike the event, which
-            // carries its own: an expiry that cannot find the op has nothing
-            // to time out, so depending on the index is safe, while the event
-            // cannot depend on it because a fold may retire the firing state
-            // while the write it reports is still unproven. The epoch is read
-            // for completeness and never used — a failure opens no gate, and
-            // the gate is the only thing `alarm_finished` reads it for.
-            let epoch = match cell.phase {
-                Phase::Resident { epoch } => epoch,
-                _ => 0,
-            };
-            let (id, now_mono_ms) = (id.clone(), self.now_mono_ms);
-            self.alarm_finished(
-                op,
-                (id, epoch),
-                now_ms,
-                now_mono_ms,
-                Err(Failure::Ambiguous),
-                effects,
-            );
+            if let Some(deadline_ms) = self.config.operation_deadline_ms {
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::OperationDeadline { op },
+                    at_mono_ms: self.now_mono_ms.saturating_add(deadline_ms),
+                });
+            }
             return;
         }
         if phase_op(&cell.phase) != Some(op) {
@@ -6409,6 +6410,35 @@ impl State {
                     result: Err(RequestError::DurabilityUnproven),
                 });
             }
+        }
+        // After Cello 0028 (from meln1k/cellDST), plus the abort a review of it
+        // found missing: a handler still running against this runtime has
+        // opened no barrier yet, so the loop above cannot reach it. Its runtime
+        // is being discarded, so it settles as the gated case does, as a failed
+        // handler: its op retired, so its late `AlarmFinished` finds nothing,
+        // and the wake entry left for the next activation to find. And the
+        // shell is told to STOP that copy (`AbortAlarm`): the stop below gives
+        // the cell back to its isolate but cancels no event already running, so
+        // without the abort the old copy ran on (up to the handler budget) while
+        // the next activation fired the still-due alarm beside it.
+        let firing = self.cells.get(id).and_then(|cell| match &cell.alarm {
+            Some(AlarmState::Firing { op, .. }) => Some(*op),
+            _ => None,
+        });
+        if let Some(op) = firing {
+            effects.push(Effect::AbortAlarm {
+                op,
+                cell: id.to_string(),
+            });
+            let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+            self.alarm_finished(
+                op,
+                (id.to_string(), epoch),
+                now_ms,
+                now_mono_ms,
+                Err(Failure::Ambiguous),
+                effects,
+            );
         }
         // Requests already running against this runtime lose it here, exactly
         // as a fence does. Leaving them in `active_requests` would leave the

@@ -1228,6 +1228,14 @@ pub enum Effect {
         epoch: Epoch,
         scheduled_ms: i64,
     },
+    /// Stop the running copy of firing `op` on
+    /// `cell`. Emitted when a reset discards the runtime the copy runs in; the
+    /// core has already settled the firing as failed, so the copy's late answer
+    /// is ignored. The shell maps it to the same abort a drain uses.
+    AbortAlarm {
+        op: OpId,
+        cell: CellId,
+    },
     Complete {
         request: RequestId,
         result: Result<Route, RequestError>,

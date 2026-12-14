@@ -4113,6 +4113,18 @@ impl Actor {
                     );
                 }
             }
+            // A reset stops the copy it settled (the core has booked it failed).
+            Effect::AbortAlarm { op, cell } => {
+                tracing::warn!(
+                    event = "alarm_abort_on_reset",
+                    %cell,
+                    op,
+                    "the cell's runtime was reset while its alarm handler ran; aborting that copy"
+                );
+                if let Some(runtime) = &self.host {
+                    runtime.abort_alarm(&cell, op);
+                }
+            }
             Effect::FireAlarm {
                 op,
                 cell,
@@ -4120,6 +4132,19 @@ impl Actor {
                 scheduled_ms,
             } => {
                 if let Some(runtime) = self.host.clone() {
+                    // The core no longer re-fires
+                    // an alarm at its operation deadline (one copy at a time),
+                    // so this task owns two jobs upstream left to that deadline:
+                    // say when a handler overruns (upstream logged nothing), and
+                    // make sure the core always gets an answer. Past the handler
+                    // budget plus one deadline the abort is re-sent each deadline
+                    // (a drain or swap abort can race the event's start); past
+                    // one more deadline the firing is reported failed here, so a
+                    // lost answer (an alarm parked before its first turn, a drive
+                    // held by a gate) cannot pin its cell. By then the copy has
+                    // been told to stop and is past its own budget.
+                    let deadline_ms = self.operation_deadline_ms.max(1);
+                    let budget_ms = crate::engine_api::handler_budget().as_millis() as u64;
                     out.spawn_scoped(async move {
                         // The shell reports the firing raw: the deadline that
                         // stands after the handler, whether a wake entry
@@ -4132,13 +4157,80 @@ impl Actor {
                         // the far side of the proof. On failure the core
                         // re-arms or resets; either way the entry stays
                         // discoverable and at-least-once holds.
-                        let result = runtime
-                            .fire_alarm(op, cell.clone(), scheduled_ms)
+                        let started_mono_ms = crate::asyncrt::mono_ms();
+                        let fire = runtime.fire_alarm(op, cell.clone(), scheduled_ms);
+                        let mut fire = std::pin::pin!(fire);
+                        let mut overran = false;
+                        let mut abort_resent = false;
+                        let answer = loop {
+                            match crate::asyncrt::timeout(
+                                std::time::Duration::from_millis(deadline_ms),
+                                fire.as_mut(),
+                            )
                             .await
-                            .map_err(|error| {
+                            {
+                                Ok(answer) => break Some(answer),
+                                Err(_) => {
+                                    let elapsed_ms =
+                                        crate::asyncrt::mono_ms().saturating_sub(started_mono_ms);
+                                    if !overran {
+                                        overran = true;
+                                        tracing::warn!(
+                                            event = "alarm_running_long",
+                                            %cell,
+                                            op,
+                                            elapsed_ms,
+                                            deadline_ms,
+                                            "alarm handler still running past the operation deadline; it is not fired again while it runs"
+                                        );
+                                    }
+                                    if elapsed_ms >= budget_ms.saturating_add(deadline_ms) {
+                                        if !abort_resent {
+                                            abort_resent = true;
+                                            tracing::warn!(
+                                                event = "alarm_abort_resent",
+                                                %cell,
+                                                op,
+                                                elapsed_ms,
+                                                budget_ms,
+                                                "alarm handler unanswered past its budget; re-sending the abort each deadline"
+                                            );
+                                        }
+                                        runtime.abort_alarm(&cell, op);
+                                    }
+                                    if elapsed_ms
+                                        >= budget_ms.saturating_add(deadline_ms.saturating_mul(2))
+                                    {
+                                        tracing::warn!(
+                                            event = "alarm_answer_lost",
+                                            %cell,
+                                            op,
+                                            elapsed_ms,
+                                            budget_ms,
+                                            "alarm handler never answered past its budget and the abort; settling it as failed so its cell is not pinned"
+                                        );
+                                        break None;
+                                    }
+                                }
+                            }
+                        };
+                        let result = match answer {
+                            Some(answer) => answer.map_err(|error| {
                                 eprintln!("cellobjects alarm dispatch failed: {error:#}");
                                 Failure::Definite
-                            });
+                            }),
+                            None => Err(Failure::Ambiguous),
+                        };
+                        if overran {
+                            tracing::warn!(
+                                event = "alarm_finished_after_overrun",
+                                %cell,
+                                op,
+                                elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(started_mono_ms),
+                                outcome = if result.is_ok() { "ok" } else { "failed" },
+                                "an alarm handler that overran its operation deadline has finished"
+                            );
+                        }
                         CompletedEffect::plain(Event::AlarmFinished {
                             op,
                             cell,
