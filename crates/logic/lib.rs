@@ -5646,7 +5646,11 @@ impl State {
         if !self.draining {
             return;
         }
-        let mut in_flight = self.handoffs_in_flight();
+        // Drain accounting (as Cello 0.3.4): the batch is
+        // counted afresh at every check (`handoffs_in_flight`), not carried in
+        // a local counter. Failing one cell's outputs below can finish a
+        // request, and `shed_one` can then start an eviction of another cell
+        // that the counter never saw.
 
         // A reserved cell can become idle on any event. Promote it into the
         // ordinary eviction state without spending another handoff permit.
@@ -5659,7 +5663,8 @@ impl State {
         // and sorting the resident inventory: peer traffic still reaches the
         // draining actor, and repeating that complete scan for every queued
         // request can starve the node-lease timer until the donor self-fences.
-        if in_flight >= self.config.max_releases {
+        // Drain accounting: recounted.
+        if self.handoffs_in_flight() >= self.config.max_releases {
             return;
         }
 
@@ -5681,7 +5686,8 @@ impl State {
             })
             .collect();
         for (id, epoch) in dormant_queues {
-            if in_flight >= self.config.max_releases {
+            // Drain accounting: recounted.
+            if self.handoffs_in_flight() >= self.config.max_releases {
                 return;
             }
             let op = self.cell_op(&id);
@@ -5693,7 +5699,6 @@ impl State {
                 cell: id,
                 epoch,
             });
-            in_flight += 1;
         }
 
         // Reserve the complete batch even when its cells are active. Future
@@ -5735,7 +5740,8 @@ impl State {
             },
         );
         for (id, _, _, _, _) in residents {
-            if in_flight >= self.config.max_releases {
+            // Drain accounting: recounted.
+            if self.handoffs_in_flight() >= self.config.max_releases {
                 return;
             }
             let requests = self
@@ -5744,6 +5750,12 @@ impl State {
                 .filter_map(|(request, cell)| (cell == &id).then_some(*request))
                 .collect();
             let cell = self.cells.get_mut(&id).expect("resident cell listed above");
+            // Drain accounting (as Cello 0.3.4): failing an
+            // earlier cell's outputs can have started an eviction of this one,
+            // which already counts as a handoff.
+            if !matches!(cell.phase, Phase::Resident { .. }) || cell.quiescing {
+                continue;
+            }
             let alarm = match cell.alarm {
                 Some(AlarmState::Firing { op, .. }) => Some(op),
                 _ => None,
@@ -5759,7 +5771,6 @@ impl State {
                 alarm,
                 keep_hibernatable: false,
             });
-            in_flight += 1;
             let _ = self.begin_eviction(&id, true, effects);
         }
         // A cell evicted before the drain kept its record on this node --
@@ -5779,11 +5790,11 @@ impl State {
             })
             .collect();
         for (id, epoch) in dormant {
-            if in_flight >= self.config.max_releases {
+            // Drain accounting: recounted.
+            if self.handoffs_in_flight() >= self.config.max_releases {
                 return;
             }
             self.release_dormant(&id, epoch, effects);
-            in_flight += 1;
         }
     }
 
@@ -5923,6 +5934,19 @@ impl State {
         // batch reserves more cells than permits, and the pump promotes
         // them as permits return.
         if self.eviction_permits.len() >= self.eviction_ceiling() {
+            return Err(EvictRefusal::ConcurrencyLimit);
+        }
+        // Drain accounting (as Cello 0.3.4): a drain counts
+        // every handoff against `max_releases`. A quiescing cell already holds
+        // its slot; any other eviction -- policy, operator, pressure or
+        // capacity -- takes a new one, so it must find room. Upstream let an
+        // eviction for a capacity waiter (`shed_one`, reached when the drain
+        // fails a cell's outputs) or an idle one push the handoffs past the
+        // ceiling `validate` asserts.
+        if self.draining
+            && !self.quiescing_cells.contains(id)
+            && self.handoffs_in_flight() >= self.config.max_releases
+        {
             return Err(EvictRefusal::ConcurrencyLimit);
         }
         let op = self.cell_op(id);
