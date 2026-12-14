@@ -92,6 +92,17 @@ pub(super) fn op_r2_get(
     let request = serde_json::from_str::<GetRequest>(&args.get(2).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 get options: {error}"));
     let stream_service = http_stream_service();
+    // The body belongs to
+    // the request that opened it, as a request body does, so the registry's
+    // 60-s idle expiry -- meant for sources nobody holds -- cannot end it
+    // while a slow client keeps that request's response from pulling (a
+    // Worker that streams the body through JS reads it only as fast as the
+    // client takes it). When the request ends, the body goes back to that
+    // idle expiry rather than being cancelled (own_r2_body_stream), so a
+    // reader in another request -- the "running" request is not always the
+    // reader's -- keeps it while it reads. Weak: the read must not keep the
+    // request alive by itself.
+    let owner = std::sync::Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         let request = request?;
         let range = request
@@ -111,6 +122,9 @@ pub(super) fn op_r2_get(
                 let stream_id = stream_service
                     .register_source(HttpStreamSource::Stream(blob.body))
                     .ok_or_else(|| format!("R2 get: {HTTP_STREAM_REGISTRATION_CLOSED}"))?;
+                if let Some(owner) = owner.upgrade() {
+                    owner.own_r2_body_stream(stream_id);
+                }
                 serde_json::json!({
                     "state": "hit",
                     "object": object_json(&key, &blob.meta, Some(blob.range)),

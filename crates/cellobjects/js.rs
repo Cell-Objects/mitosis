@@ -11589,6 +11589,22 @@ impl IoContext {
         }
     }
 
+    /// Own an R2 body stream, as `own_body_stream`
+    /// does a request body, except that the end of this request hands the
+    /// stream to the registry's idle expiry instead of cancelling it
+    /// (`HttpStreamClaim::releasing_to_idle`).
+    pub(crate) fn own_r2_body_stream(&self, stream_id: u64) {
+        let Some(claim) = claim_http_stream(stream_id) else {
+            return;
+        };
+        let replaced = self
+            .body_streams
+            .lock()
+            .unwrap()
+            .insert(stream_id, claim.releasing_to_idle());
+        drop(replaced);
+    }
+
     #[doc(hidden)]
     pub fn own_body_stream(&self, stream_id: u64) {
         let Some(claim) = claim_http_stream(stream_id) else {

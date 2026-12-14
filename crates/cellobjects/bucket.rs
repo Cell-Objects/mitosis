@@ -190,6 +190,12 @@ pub struct Bucket {
     /// 412 — converting "may have committed" into a false rejection. The
     /// ambiguity must surface as `Err` so the caller reconciles.
     pub cas_store: Arc<dyn ObjectStore>,
+    /// The same bucket
+    /// and retries over a transport with no TOTAL request timeout, only idle
+    /// bounds (`crate::stream_client`), for reads whose body streams to a
+    /// consumer that sets the pace: [`Self::get_blob_streamed`], an R2
+    /// binding's `get`. Every other operation keeps the bounded client.
+    pub stream_store: Arc<dyn ObjectStore>,
     pub backend: StorageBackend,
     /// Bucket name, for messages — the store is already bound to it.
     pub name: String,
@@ -573,6 +579,7 @@ impl Bucket {
     ) -> Self {
         Self {
             cas_store: store.clone(),
+            stream_store: store.clone(),
             store,
             paginated,
             backend: StorageBackend::S3,
@@ -592,6 +599,7 @@ impl Bucket {
         prefix: String,
     ) -> Self {
         Self {
+            stream_store: store.clone(),
             store,
             paginated: Arc::new(UnpaginatedStore),
             cas_store,
@@ -647,6 +655,7 @@ impl Bucket {
         Ok(Bucket {
             store: store.clone(),
             paginated: store.clone(),
+            stream_store: store.clone(),
             cas_store: store,
             backend: StorageBackend::Local,
             name: database.display().to_string(),
@@ -715,9 +724,20 @@ impl Bucket {
             retry_timeout: Duration::from_secs(30),
             ..RetryConfig::default()
         };
-        let (store, paginated, cas_store): (
+        // The streaming store retries a failed
+        // request as the fleet client does (they come within a second), but
+        // leaves a failed BODY after its first 10 s to the resume layer
+        // (`stream_client::resuming`), which checks the range it gets back
+        // and resumes at any point of a long download.
+        let stream_retry = RetryConfig {
+            max_retries: 2,
+            retry_timeout: Duration::from_secs(10),
+            ..RetryConfig::default()
+        };
+        let (store, paginated, cas_store, stream_store): (
             Arc<dyn ObjectStore>,
             Arc<dyn PaginatedListStore>,
+            Arc<dyn ObjectStore>,
             Arc<dyn ObjectStore>,
         ) = match backend {
             StorageBackend::S3 => {
@@ -756,11 +776,17 @@ impl Bucket {
                     }
                 }
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                // See `Bucket::stream_store`.
+                let stream_builder = builder
+                    .clone()
+                    .with_retry(stream_retry.clone())
+                    .with_http_connector(crate::stream_client::IdleTimeoutConnector::default());
                 let client = Arc::new(builder.build().context("build s3 client")?);
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build s3 cas client")?),
+                    Arc::new(stream_builder.build().context("build s3 stream client")?),
                 )
             }
             StorageBackend::Gcs => {
@@ -786,11 +812,17 @@ impl Bucket {
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                // See `Bucket::stream_store`.
+                let stream_builder = builder
+                    .clone()
+                    .with_retry(stream_retry.clone())
+                    .with_http_connector(crate::stream_client::IdleTimeoutConnector::default());
                 let client = Arc::new(builder.build().context("build gcs client")?);
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build gcs cas client")?),
+                    Arc::new(stream_builder.build().context("build gcs stream client")?),
                 )
             }
             StorageBackend::Azure => {
@@ -815,11 +847,21 @@ impl Bucket {
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                // See `Bucket::stream_store`.
+                let stream_builder = builder
+                    .clone()
+                    .with_retry(stream_retry.clone())
+                    .with_http_connector(crate::stream_client::IdleTimeoutConnector::default());
                 let client = Arc::new(builder.build().context("build azure client")?);
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build azure cas client")?),
+                    Arc::new(
+                        stream_builder
+                            .build()
+                            .context("build azure stream client")?,
+                    ),
                 )
             }
             StorageBackend::Local => {
@@ -830,6 +872,7 @@ impl Bucket {
             store,
             paginated,
             cas_store,
+            stream_store,
             backend,
             name: bucket.to_string(),
             prefix,
@@ -1317,6 +1360,33 @@ impl Bucket {
         range: BlobRange,
         conditions: &BlobConditions,
     ) -> anyhow::Result<BlobRead> {
+        self.get_blob_via(&self.store, key, range, conditions, false)
+            .await
+    }
+
+    /// [`Self::get_blob`]
+    /// through [`Self::stream_store`], for a body that streams to a consumer
+    /// that sets its own pace. Its length never ends it; a dropped bucket
+    /// connection or a stall is resumed from the next byte, pinned to the
+    /// object's ETag (`crate::stream_client::resuming`).
+    pub async fn get_blob_streamed(
+        &self,
+        key: &str,
+        range: BlobRange,
+        conditions: &BlobConditions,
+    ) -> anyhow::Result<BlobRead> {
+        self.get_blob_via(&self.stream_store, key, range, conditions, true)
+            .await
+    }
+
+    async fn get_blob_via(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        key: &str,
+        range: BlobRange,
+        conditions: &BlobConditions,
+        resumable: bool,
+    ) -> anyhow::Result<BlobRead> {
         let scoped = self.key(key);
         let options = GetOptions {
             range: match range {
@@ -1331,7 +1401,7 @@ impl Bucket {
             if_none_match: conditions.if_none_match.clone(),
             ..GetOptions::default()
         };
-        let result = match self.store.get_opts(&self.blob_path(key), options).await {
+        let result = match store.get_opts(&self.blob_path(key), options).await {
             Ok(result) => result,
             // Only an absent key is a miss. A range that overshoots the end
             // of the object is served short, as R2 serves it; a range that
@@ -1367,13 +1437,27 @@ impl Bucket {
         // here rather than by the store.
         let served = result.range.clone();
         let label = format!("read body {}://{}/{scoped}", self.scheme(), self.name);
-        let body = result
-            .into_stream()
-            .map(move |chunk| match chunk {
-                Ok(bytes) => Ok(bytes.to_vec()),
-                Err(error) => Err(format!("{label}: {error}")),
-            })
-            .boxed();
+        let body = match (resumable, meta.etag.clone()) {
+            // See `get_blob_streamed`.
+            (true, Some(etag)) => crate::stream_client::resuming(
+                result.into_stream(),
+                crate::stream_client::Resume {
+                    store: store.clone(),
+                    path: self.blob_path(key),
+                    etag,
+                    next: served.start,
+                    end: served.end,
+                    label,
+                },
+            ),
+            _ => result
+                .into_stream()
+                .map(move |chunk| match chunk {
+                    Ok(bytes) => Ok(bytes.to_vec()),
+                    Err(error) => Err(format!("{label}: {error}")),
+                })
+                .boxed(),
+        };
         Ok(BlobRead::Hit(Blob {
             meta,
             range: (served.start, served.end.saturating_sub(served.start)),

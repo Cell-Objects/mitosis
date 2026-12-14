@@ -404,6 +404,10 @@ pub(crate) async fn head(bucket_name: &str, key: &str) -> Result<Option<BlobMeta
 ///
 /// Shared with `cellobjects r2 get`, which drains the body to stdout instead of
 /// handing it to an isolate.
+///
+/// Through the bucket's
+/// streaming client, so a client that reads slowly gets the whole object;
+/// only a stalled upstream ends the body early.
 pub(crate) async fn read(
     bucket_name: &str,
     key: &str,
@@ -411,7 +415,7 @@ pub(crate) async fn read(
     conditions: &BlobConditions,
 ) -> Result<BlobRead, String> {
     store()?
-        .get_blob(&blob_key(bucket_name, key), range, conditions)
+        .get_blob_streamed(&blob_key(bucket_name, key), range, conditions)
         .await
         .map_err(|error| error.to_string())
 }

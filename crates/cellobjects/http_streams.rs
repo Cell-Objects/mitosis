@@ -711,14 +711,22 @@ impl HttpStreamService {
             stream_id,
             generation,
             armed: true,
+            release_to_idle: false,
         })
     }
 
-    fn release_claim(&self, stream_id: u64, generation: u64) {
+    fn release_claim(&self, stream_id: u64, generation: u64, to_idle: bool) {
         let mut drain = HttpStreamDrain::default();
         let mut notify = false;
         {
             let mut state = self.state.lock().unwrap();
+            // A claim released "to idle" leaves an
+            // unowned source to the ordinary idle expiry, from now, instead of
+            // cancelling it (see `HttpStreamClaim::releasing_to_idle`).
+            let idle_deadline = to_idle
+                .then(|| self.registration_clock(&mut state, &mut drain))
+                .flatten()
+                .map(|(_, now_ms)| now_ms.saturating_add(HTTP_STREAM_IDLE_TIMEOUT_MS));
             let mut remove = false;
             if let Some(stream) = state
                 .sources
@@ -732,6 +740,10 @@ impl HttpStreamService {
                 // and an available source with no owners can be reclaimed now.
                 remove = stream.owners == 0
                     && matches!(stream.source, HttpStreamSourceSlot::Available(_));
+                if let (true, Some(deadline_ms)) = (remove, idle_deadline) {
+                    stream.deadline_ms = deadline_ms;
+                    remove = false;
+                }
                 notify = true;
             }
             if remove {
@@ -1703,9 +1715,25 @@ pub(crate) struct HttpStreamClaim {
     stream_id: u64,
     generation: u64,
     armed: bool,
+    /// See [`Self::releasing_to_idle`].
+    release_to_idle: bool,
 }
 
 impl HttpStreamClaim {
+    /// When this claim is
+    /// released and leaves the source with no owner, hand it to the
+    /// registry's ordinary idle expiry (60 s from then) instead of cancelling
+    /// it. For an R2 body owned by the request that opened it: while that
+    /// request lives the body never idles out, however slowly its reader
+    /// pulls; once it ends, the body behaves as an unowned one always did. So
+    /// a body read by ANOTHER request (a continuation that ran inside the
+    /// owner's turn, a body kept for a later request) is not cut when the
+    /// owner ends; it lives on while it is read.
+    pub(crate) fn releasing_to_idle(mut self) -> Self {
+        self.release_to_idle = true;
+        self
+    }
+
     fn take_source(mut self) -> Result<HttpChunkStream, String> {
         let source = self
             .service
@@ -1724,8 +1752,9 @@ impl Drop for HttpStreamClaim {
             let service = self.service.clone();
             let stream_id = self.stream_id;
             let generation = self.generation;
+            let to_idle = self.release_to_idle;
             run_http_cleanup_from_drop(move || {
-                service.release_claim(stream_id, generation);
+                service.release_claim(stream_id, generation, to_idle);
             });
         }
     }

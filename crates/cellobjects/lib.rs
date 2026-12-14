@@ -94,6 +94,7 @@ pub mod replication;
 pub mod runtime;
 pub mod startup;
 pub mod storage;
+pub(crate) mod stream_client;
 pub mod telemetry;
 pub mod wake;
 pub mod wake_entry;
