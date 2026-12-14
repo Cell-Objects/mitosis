@@ -1954,7 +1954,7 @@ class DurableObjectStorage {
     // gate synchronously ahead of the still-queued earlier one, then wait
     // inside the block for its tail while it waits outside for the gate --
     // a cycle nothing releases until the block limit resets the object
-    // (#321). Waiting first keeps the two orders the same: the slot is
+    // (upstream #325, Cello's #321). Waiting first keeps the two orders the same: the slot is
     // released inside the block, while the predecessor still holds the
     // gate, so this transaction always queues behind (or nests within) the
     // holder it waits for. The slot is released inside the block, when the

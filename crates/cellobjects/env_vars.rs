@@ -208,17 +208,21 @@ const REMOVED_PREFIX: (&str, &str) = (
 /// celld's own spelling. Mitosis renamed every `CELLD_*` variable to
 /// `CELLOBJECTS_*`; celld and nearly every other fork still read `CELLD_*`, so
 /// a celld setup keeps working unchanged: each `CELLD_<NAME>` is read as
-/// `CELLOBJECTS_<NAME>`. Without this a kept `CELLD_OPERATOR_TOKEN` was ignored
-/// without a word and left the internal listener with no token.
+/// `CELLOBJECTS_<NAME>`. Without this a kept setting was ignored without a
+/// word: a kept `CELLD_BUCKET`, say, left the node on another bucket.
 const RENAMED_PREFIX: (&str, &str) = ("CELLD_", "CELLOBJECTS_");
 
-/// Copy each `CELLD_<NAME>` to `CELLOBJECTS_<NAME>` when that is not set; the
-/// same name set to two different values refuses to start. It writes the
-/// process environment, so it runs first in `main`, before any thread exists.
+/// Rename each `CELLD_<NAME>` to `CELLOBJECTS_<NAME>`: set the new name when it
+/// is not set, and remove the old one, so a child process (`cellobjects dev`'s
+/// node, which drops or sets some settings for itself) sees only the new names
+/// and no kept `CELLD_*` setting comes back in it. The same name set to two
+/// different values refuses to start. It writes the process environment, so it
+/// runs first in `main`, before any thread exists.
 fn adopt_celld_names() -> anyhow::Result<()> {
     let (old, new) = RENAMED_PREFIX;
     let mut adopted = Vec::new();
-    for (name, value) in std::env::vars_os() {
+    let variables: Vec<_> = std::env::vars_os().collect();
+    for (name, value) in variables {
         let Some(rest) = name.to_str().and_then(|name| name.strip_prefix(old)) else {
             continue;
         };
@@ -233,6 +237,7 @@ fn adopt_celld_names() -> anyhow::Result<()> {
             }
             Some(_) => {}
         }
+        std::env::remove_var(&name);
     }
     if !adopted.is_empty() {
         eprintln!("cellobjects: reading {} as {new}*", adopted.join(", "));
