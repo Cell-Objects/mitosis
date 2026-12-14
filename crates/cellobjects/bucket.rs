@@ -664,9 +664,9 @@ impl Bucket {
     }
 
     /// The body of [`Self::open`], taking the cloud configuration instead
-    /// of deriving it from the `GOOGLE_*` and `AZURE_*` environments. A
-    /// caller that passes explicit sources is independent of that
-    /// environment.
+    /// of deriving it from the `GOOGLE_*` and `AZURE_*` environments (and
+    /// the `AWS_*` one). A caller that
+    /// passes explicit sources is independent of that environment.
     #[doc(hidden)]
     pub fn open_with_sources(
         bucket: &str,
@@ -679,6 +679,9 @@ impl Bucket {
         let CloudSources {
             gcs: gcs_builder,
             azure: azure_env,
+            s3: s3_builder,
+            s3_endpoint: env_endpoint,
+            s3_stream: s3_stream_client,
         } = sources;
         let (backend, bucket, prefix) = split_spec(bucket);
         // The prefix is spliced into keys as plain text and stripped off
@@ -751,8 +754,10 @@ impl Bucket {
                 // NoSuchBucket that names the key prefix, pointing well
                 // away from the cause. An explicit argument (--endpoint /
                 // S3_ENDPOINT, resolved by the caller) still wins.
-                let endpoint = endpoint.map(str::to_string).or_else(resolve_env_endpoint);
-                let mut builder = AmazonS3Builder::from_env()
+                // Both from `sources`,
+                // which is the environment for every upstream caller.
+                let endpoint = endpoint.map(str::to_string).or(env_endpoint);
+                let mut builder = s3_builder
                     .with_bucket_name(bucket)
                     .with_region(region)
                     .with_conditional_put(S3ConditionalPut::ETagMatch)
@@ -777,10 +782,15 @@ impl Bucket {
                 }
                 let cas_builder = builder.clone().with_retry(cas_retry);
                 // See `Bucket::stream_store`.
-                let stream_builder = builder
-                    .clone()
-                    .with_retry(stream_retry.clone())
-                    .with_http_connector(crate::stream_client::IdleTimeoutConnector::default());
+                let stream_builder = builder.clone().with_retry(stream_retry.clone());
+                // A remote bucket's own client, idle-bounded
+                // exactly as patch 3's (see `CloudSources::s3_stream`).
+                let stream_builder = match s3_stream_client {
+                    Some(client) => stream_builder
+                        .with_http_connector(crate::stream_client::GivenClient(client)),
+                    None => stream_builder
+                        .with_http_connector(crate::stream_client::IdleTimeoutConnector::default()),
+                };
                 let client = Arc::new(builder.build().context("build s3 client")?);
                 (
                     client.clone(),
@@ -2016,6 +2026,16 @@ impl AzureEnv {
 pub struct CloudSources {
     pub gcs: GoogleCloudStorageBuilder,
     pub azure: AzureEnv,
+    /// The S3 builder and the
+    /// endpoint the environment supplies (`AWS_*`, `AWS_ENDPOINT_URL`).
+    pub s3: AmazonS3Builder,
+    pub s3_endpoint: Option<String>,
+    /// The client an S3
+    /// bucket's [`Bucket::stream_store`] uses, already idle-bounded
+    /// (`crate::stream_client::idle_bounded`), instead of one patch 3 builds
+    /// from the process's options. A remote bucket passes its own (one per
+    /// endpoint + key); `None` for every upstream caller.
+    pub s3_stream: Option<object_store::client::HttpClient>,
 }
 
 impl CloudSources {
@@ -2023,6 +2043,24 @@ impl CloudSources {
         CloudSources {
             gcs: GoogleCloudStorageBuilder::from_env(),
             azure: AzureEnv::from_process(),
+            s3: AmazonS3Builder::from_env(),
+            s3_endpoint: resolve_env_endpoint(),
+            s3_stream: None,
+        }
+    }
+
+    /// Sources that read nothing
+    /// from the process environment. A bucket opened with these uses only
+    /// the endpoint, region and credentials its caller passes, so the
+    /// fleet's `AWS_*` settings (a session token above all) never reach a
+    /// client for another account's bucket.
+    pub fn isolated() -> CloudSources {
+        CloudSources {
+            gcs: GoogleCloudStorageBuilder::new(),
+            azure: AzureEnv::default(),
+            s3: AmazonS3Builder::new(),
+            s3_endpoint: None,
+            s3_stream: None,
         }
     }
 }
@@ -2231,4 +2269,114 @@ pub fn is_unauthorized(error: &anyhow::Error) -> bool {
             || text.contains("status code: 403 Forbidden")
             || text.contains("status code: 401 Unauthorized")
     })
+}
+
+/// The sources a remote R2 client is
+/// built from never read the fleet's `AWS_*` environment. The environment is
+/// process-wide, so the probe runs in a child copy of this test binary that
+/// has a fleet-like environment set.
+#[cfg(test)]
+mod r2_remote_env_tests {
+    use super::*;
+    use object_store::aws::AmazonS3ConfigKey as Key;
+
+    const FLEET_ENV: [(&str, &str, Key); 8] = [
+        ("AWS_ACCESS_KEY_ID", "fleet-key-id", Key::AccessKeyId),
+        (
+            "AWS_SECRET_ACCESS_KEY",
+            "fleet-secret",
+            Key::SecretAccessKey,
+        ),
+        ("AWS_SESSION_TOKEN", "fleet-session-token", Key::Token),
+        (
+            "AWS_ENDPOINT_URL",
+            "http://fleet.invalid:9000",
+            Key::Endpoint,
+        ),
+        ("AWS_SKIP_SIGNATURE", "true", Key::SkipSignature),
+        ("AWS_REQUEST_PAYER", "true", Key::RequestPayer),
+        (
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "/fleet",
+            Key::ContainerCredentialsRelativeUri,
+        ),
+        ("AWS_DEFAULT_REGION", "fleet-region", Key::DefaultRegion),
+    ];
+
+    #[test]
+    fn remote_client_never_reads_the_aws_environment() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "bucket::r2_remote_env_tests::probe", "--ignored"])
+            .envs(FLEET_ENV.iter().map(|(name, value, _)| (name, value)))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "run by remote_client_never_reads_the_aws_environment with a fleet AWS_* environment"]
+    fn probe() {
+        let blank = AmazonS3Builder::new();
+        let fleet = CloudSources::from_process();
+        let remote = CloudSources::isolated();
+        for (name, _, key) in FLEET_ENV {
+            // Control: the environment reached this process and an upstream
+            // client would carry it ...
+            assert_ne!(
+                fleet.s3.get_config_value(&key),
+                blank.get_config_value(&key),
+                "{name}"
+            );
+            // ... and a remote client carries none of it.
+            assert_eq!(
+                remote.s3.get_config_value(&key),
+                blank.get_config_value(&key),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            fleet.s3_endpoint.as_deref(),
+            Some("http://fleet.invalid:9000")
+        );
+        assert_eq!(remote.s3_endpoint, None);
+    }
+
+    #[test]
+    fn isolated_open_takes_only_what_the_caller_passes() {
+        // Weird inputs to the isolated open: no endpoint, no credentials, a
+        // gs:// spec with S3 credentials. None of them may borrow anything.
+        let credentials = || StaticCredentials {
+            access_key_id: "id".to_string(),
+            secret_access_key: "secret".to_string(),
+            session_token: None,
+        };
+        let open = |spec: &str, endpoint: Option<&str>, credentials| {
+            Bucket::open_with_sources(
+                spec,
+                endpoint,
+                "auto",
+                credentials,
+                None,
+                CloudSources::isolated(),
+            )
+        };
+        let bucket = open(
+            "s3://ps-media-alpha/store",
+            Some("http://127.0.0.1:1"),
+            Some(credentials()),
+        );
+        let bucket = bucket.unwrap();
+        assert_eq!(
+            (bucket.name.as_str(), bucket.prefix.as_str()),
+            ("ps-media-alpha", "store/")
+        );
+        assert!(open("s3://ps-media-alpha", None, None).is_ok());
+        assert!(open("gs://ps-media-alpha", None, Some(credentials())).is_err());
+        assert!(open("s3://ps-media-alpha/a b", Some("http://127.0.0.1:1"), None).is_err());
+    }
 }

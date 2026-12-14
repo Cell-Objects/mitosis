@@ -84,10 +84,33 @@ impl HttpConnector for IdleTimeoutConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         let inner =
             ReqwestConnector::default().connect(&options.clone().with_timeout_disabled())?;
-        Ok(HttpClient::new(IdleTimeoutService {
-            inner,
-            idle: self.idle,
-        }))
+        Ok(idle_bounded(inner, self.idle))
+    }
+}
+
+/// `inner` with this module's bounds: the response headers within `idle`, no
+/// body bytes while the reader waits for `idle` is a stall, and a retry or
+/// resume answered from anywhere but the byte it asked for is refused.
+/// `inner` must bound no whole request and no single read itself; these
+/// bounds replace both.
+///
+/// [`IdleTimeoutConnector`]
+/// builds `inner` from the process's [`ClientOptions`]; a remote bucket hands
+/// its own client instead (one per endpoint + key, `r2_store`; HTTP/1.1 only
+/// like the fleet's, `remote_base_builder`), so its streamed reads get the
+/// fleet binding's idle bounds and range check.
+pub(crate) fn idle_bounded(inner: HttpClient, idle: Duration) -> HttpClient {
+    HttpClient::new(IdleTimeoutService { inner, idle })
+}
+
+/// Hands object_store a client
+/// built elsewhere, as it is (its options are already in it).
+#[derive(Debug)]
+pub(crate) struct GivenClient(pub(crate) HttpClient);
+
+impl HttpConnector for GivenClient {
+    fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(self.0.clone())
     }
 }
 

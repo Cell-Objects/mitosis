@@ -849,3 +849,121 @@ async fn a_body_that_runs_past_its_range_fails() {
         "{error}"
     );
 }
+
+// ---- a remote bucket ---------------------------------------------------------
+//
+// Handover 0004 T2. Patch 4 first streamed a remote bucket's reads through its
+// bounded client (reqwest's per-read timeout, object_store's 30-s retry
+// window): the resume layer applied, this module's transport did not. These
+// run through a remote bucket opened as r2_store opens one (the production
+// ClientPair, over plain http). Three tell the two transports apart (the
+// Range-ignoring retry, the walk-away, the stall's error: each FAILS on the
+// pre-T2 wiring); the slow reader and the drops pin what both share; the last
+// pins the bounded client under every other op (T6 review 3a). Over TLS:
+// r2_store's r2_remote_tls_tests.
+
+fn remote_bucket(addr: SocketAddr, idle: Duration) -> Bucket {
+    crate::r2_store::open_remote_plain_for_test(&format!("http://{addr}"), idle)
+}
+
+/// The headline: a slow reader gets a large object from a Worker's own
+/// bucket whole, in one request, with the production bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_bucket_gives_a_slow_reader_the_whole_object() {
+    let fake = fake_s3(16 * MIB, Mode::Serve).await;
+    let bucket = remote_bucket(fake.addr, STREAM_IDLE_TIMEOUT);
+    let started = Instant::now();
+    let blob = streamed(&bucket, "big", BlobRange::Whole).await;
+    let (got, error) = drain(blob.body, 0, MIB, None).await;
+    let secs = started.elapsed().as_secs_f64();
+    assert_eq!((got, error), (16 * MIB, None));
+    assert!(secs >= 15.0, "the reader set the pace: {secs} s");
+    assert_eq!(fake.stats.requests.load(Ordering::SeqCst), 1);
+}
+
+/// V3 L1 through a remote bucket: a retry or resume answered with the whole
+/// object (Range ignored) is refused, never spliced in at the wrong offset.
+/// The bounded transport spliced it (the byte check in `drain` fails).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_bucket_refuses_a_retry_that_ignores_range() {
+    let fake = fake_s3(32 * MIB, Mode::IgnoreRangeAfter(4 * MIB)).await;
+    let bucket = remote_bucket(fake.addr, STREAM_IDLE_TIMEOUT);
+    let blob = streamed(&bucket, "big", BlobRange::Whole).await;
+    let (got, error) = drain(blob.body, 0, u64::MAX / 4, None).await;
+    let error = error.expect("a range-ignoring retry must fail the read");
+    assert!(error.contains("asked for bytes from 4194304"), "{error}");
+    assert_eq!(got, 4 * MIB);
+}
+
+/// The wake slack through a remote bucket: a reader that polls into the
+/// upstream's silence, walks away for longer than the bound and comes back
+/// is not a stall. The bounded transport's timer fired and forced a resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_bucket_reader_that_walks_away_is_not_a_stall() {
+    let fake = fake_s3(4 * MIB, Mode::PauseAfter(MIB, Duration::from_millis(5500))).await;
+    let bucket = remote_bucket(fake.addr, Duration::from_secs(1));
+    let mut body = streamed(&bucket, "big", BlobRange::Whole).await.body;
+    let mut got = 0u64;
+    while got < MIB {
+        got += body.next().await.unwrap().unwrap().len() as u64;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let empty = futures_util::poll!(body.next());
+    assert!(empty.is_pending(), "expected the silence");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (rest, error) = drain(body, got, u64::MAX / 4, None).await;
+    assert_eq!(error, None);
+    assert_eq!(got + rest, 4 * MIB);
+    assert_eq!(
+        fake.stats.requests.load(Ordering::SeqCst),
+        1,
+        "no resume was needed"
+    );
+}
+
+/// A true stall of a Worker's own bucket still ends the read, after the
+/// resumes, with this module's stall error (not a short body).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_bucket_stall_ends_after_the_resumes() {
+    let fake = fake_s3(8 * MIB, Mode::StallAfter(MIB)).await;
+    let bucket = remote_bucket(fake.addr, Duration::from_secs(1));
+    let started = Instant::now();
+    let blob = streamed(&bucket, "big", BlobRange::Whole).await;
+    let (got, error) = drain(blob.body, 0, u64::MAX / 4, None).await;
+    let secs = started.elapsed().as_secs_f64();
+    let error = error.expect("a stall must fail the read");
+    assert!(error.contains("no body bytes for 1 s"), "{error}");
+    assert!(error.contains("after 5 resumes"), "{error}");
+    assert_eq!(got, MIB);
+    assert!(secs < 90.0, "{secs}");
+}
+
+/// Dropped connections of a Worker's own bucket are resumed, byte-exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_bucket_resumes_dropped_connections_byte_exact() {
+    let fake = fake_s3(24 * MIB, Mode::DropEvery(5 * MIB)).await;
+    let bucket = remote_bucket(fake.addr, Duration::from_secs(1));
+    let blob = streamed(&bucket, "big", BlobRange::Whole).await;
+    let (got, error) = drain(blob.body, 0, 4 * MIB, None).await;
+    assert_eq!((got, error), (24 * MIB, None));
+    assert!(fake.stats.requests.load(Ordering::SeqCst) >= 5);
+}
+
+/// Every other op of a remote bucket goes through its BOUNDED client, whose
+/// per-read limit (1 s in tests) ends a request that is never answered. With
+/// the two clients swapped (T6 review 3a) a head would hang on forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_bucket_bounds_its_other_ops() {
+    let fake = fake_s3(MIB, Mode::NoHeaders).await;
+    let bucket = remote_bucket(fake.addr, Duration::from_secs(1));
+    let started = Instant::now();
+    let head = tokio::time::timeout(Duration::from_secs(30), bucket.head_blob("big"))
+        .await
+        .expect("a head with no answer must end, not hang");
+    assert!(head.is_err(), "a head with no answer must fail");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+}

@@ -835,7 +835,7 @@ async fn load_worker_at_pointer(
         .collect();
     // (env name, bucket name). The bucket name is the key space the
     // binding owns inside the fleet bucket; see [[r2]].
-    let r2_bindings = bindings(&manifest, "r2_bucket")
+    let mut r2_bindings: Vec<(String, String)> = bindings(&manifest, "r2_bucket")
         .filter_map(|binding| {
             Some((
                 binding.get("name")?.as_str()?.to_string(),
@@ -843,6 +843,16 @@ async fn load_worker_at_pointer(
             ))
         })
         .collect();
+    // Each remote binding is
+    // registered (append-only: a deployment that fails to load or to be
+    // adopted changes nothing a running generation uses) and the isolate gets
+    // its `@remote/<n>` name in place of a bucket_name.
+    for binding in bindings(&manifest, "r2_remote_bucket") {
+        let config = crate::r2_store::RemoteConfig::from_manifest(binding, &worker_vars(&manifest))
+            .map_err(anyhow::Error::msg)?;
+        let name = config.binding.clone();
+        r2_bindings.push((name, crate::r2_store::register_remote(config)));
+    }
     // (env name, stable database identity). A Cloudflare database_id survives
     // Worker renames and lets several Workers share the resource. A cellobjects-only
     // config without one falls back to the database name.
@@ -897,7 +907,9 @@ async fn load_worker_at_pointer(
         .filter_map(|binding| binding.get("name")?.as_str().map(str::to_string))
         .collect();
     let services = service_bindings(&manifest);
-    let vars = worker_vars(&manifest);
+    // The remote buckets' keys
+    // are cellobjects's, never the Worker's.
+    let vars = js_vars(worker_vars(&manifest));
     let compat = crate::worker_compat(&manifest.raw_metadata);
     let assets = match &manifest.assets {
         Some(reference) => Some(
@@ -1011,6 +1023,14 @@ fn service_bindings(manifest: &Manifest) -> Vec<(String, String, Option<String>)
         .collect()
 }
 
+/// The vars a Worker's `env`
+/// holds: all but the remote buckets' keys (r2_store::CREDENTIAL_VAR_PREFIX).
+fn js_vars(vars: Vec<(String, String)>) -> Vec<(String, String)> {
+    vars.into_iter()
+        .filter(|(name, _)| !name.starts_with(crate::r2_store::CREDENTIAL_VAR_PREFIX))
+        .collect()
+}
+
 fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
     bindings(manifest, "plain_text")
         .filter_map(|binding| {
@@ -1020,4 +1040,60 @@ fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
             ))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod r2_remote_vars_tests {
+    use super::*;
+
+    fn pairs(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), "v".to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_remote_keys_never_reach_the_worker() {
+        let vars = pairs(&[
+            "SIGNING_KEY__A",
+            "CELLOBJECTS_R2__MEDIA_BUCKET__A__ACCESS_KEY_ID",
+            "CELLOBJECTS_R2__MEDIA_BUCKET__A__SECRET_ACCESS_KEY",
+            "ROOM_ENGINE_SECRET",
+        ]);
+        let names = js_vars(vars)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["SIGNING_KEY__A", "ROOM_ENGINE_SECRET"]);
+    }
+
+    #[test]
+    fn js_vars_weird_names() {
+        // only the exact reserved prefix is cellobjects's; near misses stay the Worker's
+        let vars = pairs(&[
+            "CELLOBJECTS_R2__",
+            "CELLOBJECTS_R2__X",
+            "CELLOBJECTS_R2_X",
+            "cellobjects_r2__x",
+            "XCELLOBJECTS_R2__X",
+            "CELLOBJECTS_R3__X",
+            "",
+        ]);
+        let names = js_vars(vars)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "CELLOBJECTS_R2_X",
+                "cellobjects_r2__x",
+                "XCELLOBJECTS_R2__X",
+                "CELLOBJECTS_R3__X",
+                ""
+            ]
+        );
+        assert!(js_vars(Vec::new()).is_empty());
+    }
 }

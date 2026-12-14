@@ -119,6 +119,42 @@ impl Record for Head {
     }
 }
 
+/// The most first-level
+/// prefixes [`fleet_in`] looks under; a bucket with more is refused.
+const FLEET_CHECK_PREFIXES: usize = 100;
+
+/// Where in `store` a cellobjects
+/// fleet lives, if one does: `deploy/` at its root (a pointer, or the
+/// directory without one), or a pointer one level down (a fleet that shares
+/// its bucket under a prefix, as `s3://<bucket>/tenant-a`). A fleet two
+/// levels down is not looked for. A bucket with more than
+/// FLEET_CHECK_PREFIXES first-level prefixes is refused unchecked.
+async fn fleet_in(store: &crate::bucket::Bucket) -> anyhow::Result<Option<String>> {
+    use crate::fleet::CURRENT_POINTER_KEY;
+    if store.get(CURRENT_POINTER_KEY).await?.is_some() {
+        return Ok(Some(CURRENT_POINTER_KEY.to_string()));
+    }
+    let prefixes = store.common_prefixes("").await?;
+    if prefixes.len() > FLEET_CHECK_PREFIXES {
+        bail!(
+            "--bucket has {} first-level prefixes; cellobjects r2 --direct looks under each \
+             (at most {FLEET_CHECK_PREFIXES}) for a cellobjects fleet and cannot check them all",
+            prefixes.len()
+        );
+    }
+    for prefix in prefixes {
+        let prefix = prefix.trim_end_matches('/');
+        if prefix == "deploy" {
+            return Ok(Some("deploy/".to_string()));
+        }
+        let pointer = format!("{prefix}/{CURRENT_POINTER_KEY}");
+        if store.get(&pointer).await?.is_some() {
+            return Ok(Some(pointer));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
     let Some(command) = Command::parse(arguments)? else {
         print_help();
@@ -127,8 +163,22 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
     let storage = command.fleet.clone().resolve("cellobjects r2")?;
     // The binding's store, installed exactly as a node installs it, so
     // every call below reaches the same keys the Worker reads.
-    crate::js::set_r2_store(storage.open().await?);
+    let store = storage.open().await?;
     let bucket = command.bucket.as_str();
+    // With --direct, --bucket
+    // is an r2_remote_buckets binding's own bucket, keys at its root. It never
+    // acts on a fleet: refuse a bucket that holds one (REREVIEW-A L5).
+    if command.direct {
+        if let Some(place) = fleet_in(&store).await? {
+            bail!(
+                "--bucket holds a cellobjects fleet (at {place:?}): cellobjects r2 --direct never \
+                 reads or writes a fleet bucket"
+            );
+        }
+        crate::r2_store::set_direct(store);
+    } else {
+        crate::js::set_r2_store(store);
+    }
 
     match command.action {
         Action::Get { key } => {
@@ -175,6 +225,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
         } => {
             let request = json!({ "http": http, "custom": custom }).to_string();
             let mut put = crate::js::r2_ops::open_put(bucket.to_string(), key.clone(), &request)
+                .await
                 .map_err(anyhow::Error::msg)?;
             let mut source = Source::open(file.as_deref())?;
             let mut buffer = vec![0u8; READ_CHUNK];
@@ -329,6 +380,10 @@ enum Action {
 struct Command {
     action: Action,
     bucket: String,
+    /// `--bucket` is a remote
+    /// binding's own bucket, keys at its root (or its PREFIX), not under
+    /// `r2/<name>/`.
+    direct: bool,
     fleet: crate::cli_options::FleetFlags,
     json: bool,
 }
@@ -380,6 +435,7 @@ impl Command {
         let mut fleet = crate::cli_options::FleetFlags::default();
         let mut bounds = Bounds::default();
         let mut json = false;
+        let mut direct = false;
         while let Some(argument) = arguments.next() {
             let mut value = |flag: &str| {
                 arguments
@@ -398,6 +454,7 @@ impl Command {
                 }
                 "--prefix" => prefix = value("--prefix")?,
                 "--json" => json = true,
+                "--direct" => direct = true,
                 // cellobjects has neither concept, and a flag that silently means
                 // nothing is the gap the compatibility page forbids.
                 flag @ ("--local" | "--remote" | "--jurisdiction") => bail!(
@@ -498,9 +555,37 @@ impl Command {
             _ => unreachable!("the verb was matched above"),
         };
         bounds.validate()?;
+        // --direct addresses
+        // only a bucket named on the command line. CELLOBJECTS_BUCKET and
+        // S3_ENDPOINT are the fleet's: an environment that fills them in must
+        // never turn --direct into a command on the fleet.
+        if direct {
+            let (Some(target), Some(_)) = (&fleet.bucket, &fleet.endpoint) else {
+                bail!(
+                    "cellobjects r2 --direct needs --bucket s3://<bucket> and \
+                     --endpoint https://<host> on the command line; it never takes \
+                     CELLOBJECTS_BUCKET or S3_ENDPOINT, which name the fleet"
+                );
+            };
+            let name = |spec: &str| crate::bucket::split_spec(spec.trim()).1.to_string();
+            if crate::cli_options::bucket_from_environment()
+                .is_some_and(|fleet_bucket| name(&fleet_bucket) == name(target))
+            {
+                bail!("--bucket {target:?} is the fleet bucket (CELLOBJECTS_BUCKET): cellobjects r2 --direct never acts on the fleet");
+            }
+            // A remote binding is one whole bucket: no prefix to name. A
+            // prefix could also start inside a fleet, below its pointer.
+            if !crate::bucket::split_spec(target.trim()).2.is_empty() {
+                bail!(
+                    "cellobjects r2 --direct takes a whole bucket, --bucket s3://<bucket> with no \
+                     prefix (got {target:?})"
+                );
+            }
+        }
         Ok(Some(Self {
             action,
             bucket,
+            direct,
             fleet: fleet.with_environment(),
             json,
         }))
@@ -582,6 +667,11 @@ LISTING OPTIONS (list)
 
 FLEET OPTIONS
 {FLEET_HELP}
+  --direct            an r2_remote_buckets binding's own bucket: --bucket
+                      and --endpoint on the command line (never from
+                      CELLOBJECTS_BUCKET / S3_ENDPOINT), AWS_* hold its key; keys
+                      at its root or its prefix, not under r2/<name>/. A
+                      bucket that holds a fleet is refused
 
 An object written here carries the same record as one a Worker writes:
 customMetadata, cacheExpiry and the checksums travel in a cellobjects envelope
@@ -589,4 +679,210 @@ beside the five content headers. A copy made with another tool still reads
 through the binding, and its user metadata becomes its customMetadata."
     );
     let _ = crate::cli_output::Output::new(crate::cli_output::Format::Text).help(&text);
+}
+
+/// `--direct` never acts on a
+/// bucket the environment names (REVIEW-A F3).
+#[cfg(test)]
+mod r2_direct_tests {
+    use super::*;
+
+    fn parse(arguments: &[&str]) -> anyhow::Result<Option<Command>> {
+        Command::parse(
+            arguments
+                .iter()
+                .map(|argument| argument.to_string())
+                .collect(),
+        )
+    }
+
+    fn refusal(arguments: &[&str]) -> String {
+        match parse(arguments) {
+            Ok(_) => panic!("accepted {arguments:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    const BUCKET: [&str; 2] = ["--bucket", "s3://ps-media-a"];
+    const ENDPOINT: [&str; 2] = ["--endpoint", "https://acct.r2.cloudflarestorage.com"];
+
+    #[test]
+    fn direct_with_both_flags() {
+        let command = parse(&[&["list", "media", "--direct"][..], &BUCKET, &ENDPOINT].concat())
+            .unwrap()
+            .unwrap();
+        assert!(command.direct);
+        assert_eq!(command.fleet.bucket.as_deref(), Some("s3://ps-media-a"));
+        // without --direct nothing changes
+        assert!(!parse(&["list", "media"]).unwrap().unwrap().direct);
+    }
+
+    #[test]
+    fn direct_without_the_flags_is_refused() {
+        for arguments in [
+            vec!["list", "media", "--direct"],
+            [&["list", "media", "--direct"][..], &BUCKET].concat(),
+            [&["list", "media", "--direct"][..], &ENDPOINT].concat(),
+            [&["put", "media", "k", "--pipe", "--direct"][..], &ENDPOINT].concat(),
+            [&["delete", "media", "k", "--direct"][..], &BUCKET].concat(),
+        ] {
+            assert!(
+                refusal(&arguments).contains("needs --bucket"),
+                "{arguments:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_never_takes_the_fleet_from_the_environment() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "r2_cli::r2_direct_tests::environment_probe",
+                "--ignored",
+            ])
+            .env("CELLOBJECTS_BUCKET", "s3://fleet-bucket/tenant-a")
+            .env("S3_ENDPOINT", "https://fleet.example")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "run by direct_never_takes_the_fleet_from_the_environment, with CELLOBJECTS_BUCKET / S3_ENDPOINT set"]
+    fn environment_probe() {
+        // the environment fills in neither flag for --direct ...
+        assert!(refusal(&["list", "media", "--direct"]).contains("needs --bucket"));
+        assert!(
+            refusal(&[&["list", "media", "--direct"][..], &ENDPOINT].concat())
+                .contains("needs --bucket")
+        );
+        // ... and the fleet bucket named on the command line is refused, with any prefix
+        for bucket in [
+            "s3://fleet-bucket",
+            "s3://fleet-bucket/tenant-a",
+            "fleet-bucket/other",
+            " s3://fleet-bucket/x",
+        ] {
+            let error = refusal(
+                &[
+                    &["list", "media", "--direct", "--bucket", bucket][..],
+                    &ENDPOINT,
+                ]
+                .concat(),
+            );
+            assert!(error.contains("is the fleet bucket"), "{bucket}: {error}");
+        }
+        // another bucket is fine; without --direct the environment fills in the fleet as upstream
+        assert!(parse(&[&["list", "media", "--direct"][..], &BUCKET, &ENDPOINT].concat()).is_ok());
+        let fleet = parse(&["list", "media"]).unwrap().unwrap().fleet;
+        assert_eq!(fleet.bucket.as_deref(), Some("s3://fleet-bucket/tenant-a"));
+    }
+
+    // ---- a fleet under a prefix (REREVIEW-A L5) ----
+
+    #[test]
+    fn direct_takes_no_prefix() {
+        for bucket in [
+            "s3://fleet/rra",
+            "s3://fleet/rra/deploy",
+            "s3://ps-media-a/x/",
+            "ps-media-a/store",
+        ] {
+            let error = refusal(
+                &[
+                    &["list", "media", "--direct", "--bucket", bucket][..],
+                    &ENDPOINT,
+                ]
+                .concat(),
+            );
+            assert!(error.contains("takes a whole bucket"), "{bucket}: {error}");
+        }
+        // a trailing slash alone is no prefix
+        assert!(parse(
+            &[
+                &["list", "media", "--direct", "--bucket", "s3://ps-media-a/"][..],
+                &ENDPOINT
+            ]
+            .concat()
+        )
+        .is_ok());
+    }
+
+    /// `fleet_in` over a local store holding `keys`.
+    fn fleet_in_keys(keys: &[&str]) -> anyhow::Result<Option<String>> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::bucket::Bucket::open_dev(&dir.path().join("b.sqlite3")).unwrap();
+        crate::r2_store::r2_remote_tests::run(async move {
+            for key in keys {
+                store.put(key, b"{}".to_vec()).await.unwrap();
+            }
+            fleet_in(&store).await
+        })
+    }
+
+    #[test]
+    fn fleet_in_normal() {
+        assert_eq!(
+            fleet_in_keys(&["tenant_media/a.example/x", "tenant_media/b.example/y"]).unwrap(),
+            None
+        );
+        assert_eq!(fleet_in_keys(&[]).unwrap(), None);
+        assert_eq!(
+            fleet_in_keys(&["deploy/current.json", "cells/x"])
+                .unwrap()
+                .as_deref(),
+            Some("deploy/current.json")
+        );
+        // the fleet one level down
+        assert_eq!(
+            fleet_in_keys(&[
+                "other/x",
+                "rra/deploy/current.json",
+                "rra/deploy/rra/1/manifest.json"
+            ])
+            .unwrap()
+            .as_deref(),
+            Some("rra/deploy/current.json")
+        );
+    }
+
+    #[test]
+    fn fleet_in_weird() {
+        // deploy/ at the root without its pointer (between writes): still a fleet
+        assert_eq!(
+            fleet_in_keys(&["deploy/rra/1/manifest.json"])
+                .unwrap()
+                .as_deref(),
+            Some("deploy/")
+        );
+        // a "deploy" OBJECT at the root, a pointer-like key that is not the pointer, two levels down: not one
+        assert_eq!(
+            fleet_in_keys(&[
+                "deploy",
+                "x/deploy/current.json.bak",
+                "a/b/deploy/current.json"
+            ])
+            .unwrap(),
+            None
+        );
+        // too many first-level prefixes to look under: refused
+        let keys = (0..=FLEET_CHECK_PREFIXES)
+            .map(|i| format!("p{i}/k"))
+            .collect::<Vec<_>>();
+        let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+        let error = fleet_in_keys(&keys).unwrap_err().to_string();
+        assert!(error.contains("cannot check them all"), "{error}");
+        // exactly the bound: looked under each
+        let keys = (0..FLEET_CHECK_PREFIXES)
+            .map(|i| format!("p{i}/k"))
+            .collect::<Vec<_>>();
+        let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(fleet_in_keys(&keys).unwrap(), None);
+    }
 }

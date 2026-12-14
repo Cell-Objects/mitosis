@@ -25,7 +25,6 @@ use object_store::MultipartUpload;
 use std::collections::BTreeMap;
 
 pub use crate::host_channels::set_r2_store;
-pub(crate) use crate::r2_store::blob_key;
 pub(crate) use crate::r2_store::delete;
 pub(crate) use crate::r2_store::head;
 pub(crate) use crate::r2_store::list;
@@ -33,8 +32,9 @@ pub(crate) use crate::r2_store::object_json;
 pub(crate) use crate::r2_store::open_put;
 pub(crate) use crate::r2_store::put_once;
 pub(crate) use crate::r2_store::puts;
+pub(crate) use crate::r2_store::r2_error;
 pub(crate) use crate::r2_store::read;
-pub(crate) use crate::r2_store::store;
+pub(crate) use crate::r2_store::target;
 pub(crate) use crate::r2_store::Envelope;
 pub(crate) use crate::r2_store::GetRequest;
 pub(crate) use crate::r2_store::Open;
@@ -248,7 +248,8 @@ pub(super) fn op_r2_put_begin(
     let key = args.get(1).to_rust_string_lossy(scope);
     let request_json = args.get(2).to_rust_string_lossy(scope);
     let id = asyncrt::enqueue(async move {
-        let put = open_put(bucket_name, key, &request_json)?;
+        // Async, it may prove the bucket.
+        let put = open_put(bucket_name, key, &request_json).await?;
         reap_puts();
         let put_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         puts()
@@ -365,7 +366,14 @@ impl UploadEntry {
             self.upload
                 .put_part(bytes.into())
                 .await
-                .map_err(|error| format!("R2 multipart part {next} of {}: {error}", self.key))?;
+                // A remote bucket's failure is short
+                .map_err(|error| {
+                    r2_error(
+                        &self.bucket_name,
+                        &format!("R2 multipart part {next} of {}", self.key),
+                        error,
+                    )
+                })?;
             self.flushed.push(next);
         }
     }
@@ -434,10 +442,13 @@ pub(super) fn op_r2_mp_begin(
             checksums: BTreeMap::new(),
             storage_class: request.storage_class,
         };
-        let upload = store()?
-            .begin_multipart(&blob_key(&bucket_name, &key), &envelope.write())
+        // A remote binding's own bucket.
+        let to = target(&bucket_name).await?;
+        let upload = to
+            .store
+            .begin_multipart(&format!("{}{key}", to.scope), &envelope.write())
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| to.error(error))?;
         let upload_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         uploads().lock().unwrap().insert(
             upload_id,
@@ -624,15 +635,21 @@ async fn complete(
         entry.held -= bytes.len();
         entry.written += bytes.len() as u64;
         entry.upload.put_part(bytes.into()).await.map_err(|error| {
-            format!("R2 multipart part {number} of upload {upload_id}: {error}")
+            r2_error(
+                &entry.bucket_name,
+                &format!("R2 multipart part {number} of upload {upload_id}"),
+                error,
+            )
         })?;
         entry.flushed.push(*number);
     }
-    let result = entry
-        .upload
-        .complete()
-        .await
-        .map_err(|error| format!("R2 multipart complete of upload {upload_id}: {error}"))?;
+    let result = entry.upload.complete().await.map_err(|error| {
+        r2_error(
+            &entry.bucket_name,
+            &format!("R2 multipart complete of upload {upload_id}"),
+            error,
+        )
+    })?;
     let meta = BlobMeta {
         size: entry.written,
         etag: result.e_tag.clone(),

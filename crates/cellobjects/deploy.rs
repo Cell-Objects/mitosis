@@ -18,9 +18,9 @@ use crate::protocol::{
     asset_blob_key, AssetConfig, AssetEntry, AssetIndex, AssetManifestRef, DeployPointer, Manifest,
     ModuleKind, ModuleRef, QueueConsumerAttachment, QueueConsumerConfig, QueueConsumerDeployment,
     Rollout, RunWorkerFirst, FEATURE_ASSETS_V1, FEATURE_CONTAINERS_V1, FEATURE_CRON_V1,
-    FEATURE_D1_V1, FEATURE_KV_V1, FEATURE_PYTHON_WORKERS_V1, FEATURE_QUEUES_V1, FEATURE_R2_V1,
-    FEATURE_SQLITE_VEC_V1, FEATURE_WASM_V1, FEATURE_WORKFLOWS_V1,
-    QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
+    FEATURE_D1_V1, FEATURE_KV_V1, FEATURE_PYTHON_WORKERS_V1, FEATURE_QUEUES_V1,
+    FEATURE_R2_REMOTE_BUCKETS_V1, FEATURE_R2_V1, FEATURE_SQLITE_VEC_V1, FEATURE_WASM_V1,
+    FEATURE_WORKFLOWS_V1, QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
 };
 use anyhow::{anyhow, bail, Context};
 use flate2::write::GzEncoder;
@@ -56,6 +56,10 @@ const SUPPORTED_KEYS: &[&str] = &[
     "queues",
     "workflows",
     "r2_buckets",
+    // An R2 binding whose objects
+    // live in a bucket of its own. A cellobjects without the patch refuses the key
+    // (this list), so it can never deploy such a binding as a fleet binding.
+    "r2_remote_buckets",
     "worker_loaders",
     "containers",
     "no_bundle",
@@ -546,6 +550,17 @@ impl Built {
                         let bucket = binding.get("bucket_name").and_then(Value::as_str)?;
                         Some((format!("env.{name} (R2)"), bucket.to_string()))
                     }
+                    // A bucket of
+                    // its own; its key vars are cellobjects's, not in `env`.
+                    Some("r2_remote_bucket") => {
+                        let bucket = binding.get("bucket").and_then(Value::as_str)?;
+                        Some((format!("env.{name} (R2, own bucket)"), bucket.to_string()))
+                    }
+                    Some("plain_text")
+                        if name.starts_with(crate::r2_store::CREDENTIAL_VAR_PREFIX) =>
+                    {
+                        None
+                    }
                     Some("worker_loader") => Some((
                         format!("env.{name} (Worker Loader)"),
                         "Dynamic Workers".to_string(),
@@ -733,6 +748,9 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             }
             if project.has_r2 {
                 features.push(FEATURE_R2_V1.to_string());
+            }
+            if needs_r2_remote(&project.metadata) {
+                features.push(FEATURE_R2_REMOTE_BUCKETS_V1.to_string());
             }
             if sqlite_vec {
                 features.push(FEATURE_SQLITE_VEC_V1.to_string());
@@ -1832,12 +1850,28 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         if bucket.get("jurisdiction").is_some() {
             bail!("r2 binding {binding} sets `jurisdiction`, which cellobjects does not have");
         }
+        // An r2_buckets entry is
+        // always a fleet binding. A boolean `remote` is Wrangler's local
+        // development switch, ignored as upstream ignores it; anything else is
+        // refused, so the shape of a bucket of its own can never land here,
+        // where an older cellobjects would drop it.
+        if bucket
+            .get("remote")
+            .is_some_and(|remote| !remote.is_boolean())
+        {
+            bail!(
+                "r2 binding {binding}: `remote` may only be Wrangler's boolean; \
+                 a bucket of its own is an `r2_remote_buckets` entry"
+            );
+        }
         bindings.push(json!({
             "type": "r2_bucket",
             "name": binding,
             "bucket_name": bucket_name,
         }));
     }
+    let remote_buckets = r2_remote_buckets(object.get("r2_remote_buckets"))?;
+    bindings.extend(remote_buckets.iter().cloned());
     // `worker_loaders` is how a Dynamic Workers project asks for a Worker
     // Loader. workerd declares the loaders in a `List(Binding)`, so a config
     // can name more than one, and each one holds its own cache of the Workers
@@ -1929,6 +1963,9 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             }
         }
     }
+    // Each remote bucket's key
+    // is a pair of vars with fixed names; no other var may use their prefix.
+    r2_remote_credentials(&remote_buckets, &vars)?;
     for (name, value) in &vars {
         if !valid_binding(name) {
             bail!("invalid var binding name: {name:?}");
@@ -1945,6 +1982,7 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             || service_count > 0
             || declared_vars
             || !r2_binding_names.is_empty()
+            || !remote_buckets.is_empty()
             || !worker_loaders.is_empty())
     {
         bail!("an asset-only project cannot declare Worker bindings");
@@ -2014,7 +2052,7 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         has_kv: !kv_namespaces.is_empty(),
         has_queues: !queue_producers.is_empty() || !queue_consumers.is_empty(),
         queue_consumers,
-        has_r2: !r2_buckets.is_empty(),
+        has_r2: !r2_buckets.is_empty() || !remote_buckets.is_empty(),
         containers,
         python,
     })
@@ -2295,6 +2333,146 @@ fn optional_queue_u32(value: &Value, field: &str) -> anyhow::Result<Option<u32>>
             u32::try_from(value).map_err(|_| anyhow!("queue {field} is too large: {value}"))
         })
         .transpose()
+}
+
+/// Whether a manifest's
+/// bindings need a node that serves remote buckets.
+fn needs_r2_remote(metadata: &Value) -> bool {
+    metadata["bindings"].as_array().is_some_and(|bindings| {
+        bindings
+            .iter()
+            .any(|binding| binding["type"] == "r2_remote_bucket")
+    })
+}
+
+/// Check the config's
+/// `r2_remote_buckets` and answer their manifest bindings. Each entry is
+/// `{binding, endpoint, bucket, region?}`: one whole R2 bucket, at an https
+/// endpoint, under its own key (see [`r2_remote_credentials`]).
+fn r2_remote_buckets(value: Option<&Value>) -> anyhow::Result<Vec<Value>> {
+    let entries = match value {
+        None => return Ok(Vec::new()),
+        Some(Value::Array(entries)) => entries,
+        Some(_) => bail!("config `r2_remote_buckets` must be an array"),
+    };
+    const FIELDS: [&str; 4] = ["binding", "endpoint", "bucket", "region"];
+    let mut out = Vec::new();
+    let mut places = BTreeSet::new();
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            bail!("an r2_remote_buckets entry must be an object");
+        };
+        let field = |name: &str| object.get(name).and_then(Value::as_str);
+        let binding = field("binding").unwrap_or_default();
+        if !valid_binding(binding) {
+            bail!("r2_remote_buckets: invalid binding name {binding:?}");
+        }
+        for (name, value) in object {
+            if !FIELDS.contains(&name.as_str()) {
+                bail!("r2 remote bucket {binding}: unknown field `{name}`");
+            }
+            if !value.is_string() {
+                bail!("r2 remote bucket {binding}: `{name}` must be a string");
+            }
+        }
+        let endpoint = field("endpoint").unwrap_or_default();
+        if !https_endpoint(endpoint) {
+            bail!(
+                "r2 remote bucket {binding}: `endpoint` must be https://HOST[:PORT] \
+                 (no path, no user, no http), got {endpoint:?}"
+            );
+        }
+        let bucket = field("bucket").unwrap_or_default();
+        if !crate::r2_store::valid_r2_bucket(bucket) {
+            bail!(
+                "r2 remote bucket {binding}: `bucket` {bucket:?} is not an R2 bucket name \
+                 (3-63 of a-z 0-9 -, a letter or digit at both ends)"
+            );
+        }
+        let region = field("region").unwrap_or("auto");
+        if !(1..=32).contains(&region.len())
+            || !region
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            bail!("r2 remote bucket {binding}: `region` {region:?} is not a region name");
+        }
+        // One bucket, one binding: two bindings on the same bucket of the same
+        // account would mix two tenants' objects. The endpoints compare as
+        // r2_store::account normalises them (`:443`, case, a trailing `/`);
+        // two names for one host (an IP and a hostname) are not detected.
+        let account = crate::r2_store::account(endpoint);
+        if !places.insert((account, bucket.to_string())) {
+            bail!("r2 remote bucket {binding}: another binding already uses bucket {bucket:?} at {endpoint}");
+        }
+        out.push(json!({
+            "type": "r2_remote_bucket",
+            "name": binding,
+            "endpoint": endpoint,
+            "bucket": bucket,
+            "region": region,
+        }));
+    }
+    Ok(out)
+}
+
+/// `https://HOST[:PORT]`, an
+/// optional trailing `/`, nothing else. The key travels to this endpoint, so
+/// never in clear and never to a path the manifest picks.
+pub(crate) fn https_endpoint(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && port.is_none_or(|port| {
+            !port.is_empty()
+                && port.len() <= 5
+                && port.chars().all(|c| c.is_ascii_digit())
+                && port
+                    .parse::<u32>()
+                    .is_ok_and(|port| (1..=65535).contains(&port))
+        })
+}
+
+/// Each remote bucket's key is
+/// two vars of the deployment, named after its binding
+/// (`CELLOBJECTS_R2__<BINDING>__ACCESS_KEY_ID`, `..__SECRET_ACCESS_KEY`), never a
+/// node environment variable and never a name the config picks. Both must be
+/// set, and no other var may start with the prefix (a typo would otherwise
+/// leave a binding without its key until its first request).
+fn r2_remote_credentials(
+    remote_buckets: &[Value],
+    vars: &BTreeMap<&str, &str>,
+) -> anyhow::Result<()> {
+    let mut expected = BTreeSet::new();
+    for remote in remote_buckets {
+        let binding = remote["name"].as_str().unwrap_or_default();
+        let (key_id, secret) = crate::r2_store::credential_vars(binding);
+        for name in [key_id, secret] {
+            if vars.get(name.as_str()).is_none_or(|value| value.is_empty()) {
+                bail!("r2 remote bucket {binding}: no value for the var {name}");
+            }
+            expected.insert(name);
+        }
+    }
+    for name in vars.keys() {
+        if name.starts_with(crate::r2_store::CREDENTIAL_VAR_PREFIX) && !expected.contains(*name) {
+            bail!(
+                "var {name}: the prefix {} is reserved for the keys of r2_remote_buckets",
+                crate::r2_store::CREDENTIAL_VAR_PREFIX
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The upstream workflow-name rule (`^[a-zA-Z0-9_][a-zA-Z0-9-_]*$`, at most 64
@@ -3047,4 +3225,370 @@ fn strip_jsonc(source: &str) -> String {
 #[cfg(all(test, cellobjects_internal_tests))]
 mod deploy_contract {
     include!(env!("CELLOBJECTS_INTERNAL_DEPLOY_TESTS"));
+}
+
+#[cfg(test)]
+mod r2_remote_config_tests {
+    use super::*;
+
+    const ENDPOINT: &str = "https://acct.r2.cloudflarestorage.com";
+
+    fn entry() -> Value {
+        json!({ "binding": "MEDIA_BUCKET__A", "endpoint": ENDPOINT, "bucket": "ps-media-a" })
+    }
+
+    fn with(field: &str, value: Value) -> Value {
+        let mut entry = entry();
+        entry[field] = value;
+        entry
+    }
+
+    fn refused(entries: Value) -> String {
+        match r2_remote_buckets(Some(&entries)) {
+            Ok(_) => panic!("accepted {entries}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// The vars a remote binding's key needs.
+    fn key_vars(binding: &str) -> Value {
+        let (id, secret) = crate::r2_store::credential_vars(binding);
+        json!({ id: "kid", secret: "secret" })
+    }
+
+    // ---- r2_remote_buckets entries ----
+
+    #[test]
+    fn remote_bucket_normal() {
+        let full = with("region", json!("auto"));
+        let bindings = r2_remote_buckets(Some(&json!([
+            full,
+            json!({ "binding": "MEDIA_BUCKET__B", "endpoint": ENDPOINT, "bucket": "ps-media-b" })
+        ])))
+        .unwrap();
+        assert_eq!(
+            bindings[0],
+            json!({
+                "type": "r2_remote_bucket", "name": "MEDIA_BUCKET__A", "endpoint": ENDPOINT,
+                "bucket": "ps-media-a", "region": "auto",
+            })
+        );
+        // default: region auto
+        assert_eq!(bindings[1]["region"], json!("auto"));
+        assert_eq!(bindings[1].as_object().unwrap().len(), 5);
+        assert!(r2_remote_buckets(None).unwrap().is_empty());
+        assert!(r2_remote_buckets(Some(&json!([]))).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remote_bucket_weird_shapes() {
+        for value in [json!({}), json!("x"), json!(1)] {
+            assert!(
+                refused(value.clone()).contains("must be an array"),
+                "{value}"
+            );
+        }
+        for value in [json!(["x"]), json!([1]), json!([null]), json!([[]])] {
+            assert!(
+                refused(value.clone()).contains("must be an object"),
+                "{value}"
+            );
+        }
+        for binding in [
+            json!(""),
+            json!("1X"),
+            json!("A B"),
+            json!("A-B"),
+            json!(7),
+            json!(null),
+        ] {
+            assert!(
+                refused(json!([with("binding", binding.clone())])).contains("invalid binding name"),
+                "{binding}"
+            );
+        }
+        for field in [
+            "remote",
+            "access_key_id",
+            "secret_access_key",
+            "Bucket",
+            "bucket_name",
+            "jurisdiction",
+            // REREVIEW-B: a binding is one whole bucket; `prefix` is gone
+            "prefix",
+        ] {
+            assert!(
+                refused(json!([with(field, json!("x"))])).contains("unknown field"),
+                "{field}"
+            );
+        }
+        for (field, value) in [
+            ("endpoint", json!(1)),
+            ("bucket", json!(null)),
+            ("region", json!(true)),
+        ] {
+            assert!(
+                refused(json!([with(field, value)])).contains("must be a string"),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_bucket_weird_endpoints() {
+        for endpoint in [
+            "",
+            "http://acct.r2.cloudflarestorage.com",
+            "acct.r2.cloudflarestorage.com",
+            "HTTPS://acct.example",
+            "https://",
+            "https://acct.example/path",
+            "https://user@acct.example",
+            "https://acct.example?x=1",
+            "https://acct.example#f",
+            "https://acct.example:",
+            "https://acct.example:0",
+            "https://acct.example:70000",
+            "https://acct.example:8a",
+            "https://acct..example",
+            "https://-.example x",
+            "ftp://acct.example",
+            "https://[::1]:443",
+            " https://acct.example",
+        ] {
+            assert!(!https_endpoint(endpoint), "{endpoint:?}");
+            assert!(
+                refused(json!([with("endpoint", json!(endpoint))]))
+                    .contains("`endpoint` must be https"),
+                "{endpoint:?}"
+            );
+        }
+        for endpoint in [
+            "https://acct.r2.cloudflarestorage.com",
+            "https://127.0.0.1:9701",
+            "https://acct.example/",
+            "https://localhost:443",
+        ] {
+            assert!(https_endpoint(endpoint), "{endpoint:?}");
+        }
+    }
+
+    #[test]
+    fn remote_bucket_weird_buckets_regions() {
+        let longest = "a".repeat(63);
+        assert!(r2_remote_buckets(Some(&json!([with("bucket", json!(longest))]))).is_ok());
+        for bucket in [
+            "",
+            "ab",
+            "a".repeat(64).as_str(),
+            "PS-media",
+            "ps_media",
+            "ps.media",
+            "ps-media-",
+            "-ps",
+            "ps-media-{name}",
+            "ps-mé",
+        ] {
+            assert!(
+                refused(json!([with("bucket", json!(bucket))]))
+                    .contains("is not an R2 bucket name"),
+                "{bucket:?}"
+            );
+        }
+        for region in ["", "Auto", "us east", "a".repeat(33).as_str(), "auto;x"] {
+            assert!(
+                refused(json!([with("region", json!(region))])).contains("is not a region name"),
+                "{region:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_bucket_one_bucket_one_binding() {
+        // the same bucket of the same account twice: refused (also in another case of the host)
+        let twin = json!({ "binding": "MEDIA_BUCKET__B", "endpoint": ENDPOINT.to_uppercase().replace("HTTPS", "https"), "bucket": "ps-media-a" });
+        assert!(refused(json!([entry(), twin])).contains("already uses bucket"));
+        let slash = json!({ "binding": "MEDIA_BUCKET__S", "endpoint": format!("{ENDPOINT}/"), "bucket": "ps-media-a" });
+        assert!(refused(json!([entry(), slash])).contains("already uses bucket"));
+        let same = with("binding", json!("MEDIA_BUCKET__C"));
+        assert!(refused(json!([entry(), same])).contains("already uses bucket"));
+        // REREVIEW-A L4: the default port, a leading-zero port, and both with a slash
+        for endpoint in [
+            format!("{ENDPOINT}:443"),
+            format!("{ENDPOINT}:443/"),
+            format!("{ENDPOINT}:0443"),
+            format!("{}:443", ENDPOINT.to_uppercase().replace("HTTPS", "https")),
+        ] {
+            let twin = json!({ "binding": "MEDIA_BUCKET__P", "endpoint": endpoint, "bucket": "ps-media-a" });
+            assert!(
+                refused(json!([entry(), twin])).contains("already uses bucket"),
+                "{endpoint}"
+            );
+            // in either order
+            let twin = json!({ "binding": "MEDIA_BUCKET__P", "endpoint": endpoint, "bucket": "ps-media-a" });
+            assert!(
+                refused(json!([twin, entry()])).contains("already uses bucket"),
+                "{endpoint}"
+            );
+        }
+        // another port of the same host is another endpoint (not detected as the same)
+        let port = json!({ "binding": "MEDIA_BUCKET__Q", "endpoint": format!("{ENDPOINT}:8443"), "bucket": "ps-media-a" });
+        assert_eq!(
+            r2_remote_buckets(Some(&json!([entry(), port])))
+                .unwrap()
+                .len(),
+            2
+        );
+        // the same bucket NAME in another account is another bucket
+        let other_account = json!({ "binding": "MEDIA_BUCKET__E", "endpoint": "https://other.r2.cloudflarestorage.com", "bucket": "ps-media-a" });
+        assert_eq!(
+            r2_remote_buckets(Some(&json!([entry(), other_account])))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    // ---- projects (read_project): keys, the r2_buckets `remote`, features ----
+
+    fn build_project(config: Value) -> anyhow::Result<Project> {
+        let dir = tempfile::tempdir()?;
+        let mut config = config;
+        config["name"] = json!("r2t");
+        config["main"] = json!("worker.js");
+        std::fs::write(dir.path().join("worker.js"), "export default {};\n")?;
+        let path = dir.path().join("wrangler.json");
+        std::fs::write(&path, config.to_string())?;
+        read_project(&path, dir.path(), &VarOverrides::None)
+    }
+
+    fn bindings_of(project: &Project, kind: &str) -> Vec<Value> {
+        project.metadata["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == kind)
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn project_with_remote_buckets_normal() {
+        let mut vars = key_vars("MEDIA_BUCKET__A");
+        vars["OTHER"] = json!("x");
+        let project =
+            build_project(json!({ "r2_remote_buckets": [entry()], "vars": vars })).unwrap();
+        assert!(project.has_r2 && needs_r2_remote(&project.metadata));
+        assert_eq!(bindings_of(&project, "r2_remote_bucket").len(), 1);
+        // the key vars are deployment vars (the node reads them from the manifest)
+        let texts = bindings_of(&project, "plain_text")
+            .into_iter()
+            .map(|b| b["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        let (id, secret) = crate::r2_store::credential_vars("MEDIA_BUCKET__A");
+        assert!(
+            texts.contains(&id) && texts.contains(&secret) && texts.contains(&"OTHER".to_string())
+        );
+        let plain =
+            build_project(json!({ "r2_buckets": [{ "binding": "B", "bucket_name": "b" }] }))
+                .unwrap();
+        assert!(plain.has_r2 && !needs_r2_remote(&plain.metadata));
+    }
+
+    #[test]
+    fn project_weird_keys() {
+        let (id, secret) = crate::r2_store::credential_vars("MEDIA_BUCKET__A");
+        // no vars at all, only one of the two, an empty one
+        let error = build_project(json!({ "r2_remote_buckets": [entry()] }))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(&id), "{error}");
+        let error =
+            build_project(json!({ "r2_remote_buckets": [entry()], "vars": { &id: "kid" } }))
+                .err()
+                .unwrap()
+                .to_string();
+        assert!(error.contains(&secret), "{error}");
+        let error = build_project(
+            json!({ "r2_remote_buckets": [entry()], "vars": { &id: "", &secret: "s" } }),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains(&id), "{error}");
+        // a reserved-prefix var no remote bucket owns (a typo, or another binding's name)
+        let mut vars = key_vars("MEDIA_BUCKET__A");
+        vars["CELLOBJECTS_R2__MEDIA_BUCKET__X__ACCESS_KEY_ID"] = json!("kid");
+        let error = build_project(json!({ "r2_remote_buckets": [entry()], "vars": vars }))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("is reserved for the keys of r2_remote_buckets"),
+            "{error}"
+        );
+        let error = build_project(json!({ "r2_buckets": [{ "binding": "B", "bucket_name": "b" }], "vars": key_vars("B") })).err().unwrap().to_string();
+        assert!(error.contains("is reserved"), "{error}");
+        // the key names come from the binding, never from the config: an entry that names one is refused
+        let error = build_project(json!({ "r2_remote_buckets": [with("access_key_id", json!("AWS_SECRET_ACCESS_KEY"))], "vars": key_vars("MEDIA_BUCKET__A") })).err().unwrap().to_string();
+        assert!(error.contains("unknown field `access_key_id`"), "{error}");
+    }
+
+    #[test]
+    fn project_r2_buckets_remote_is_only_wranglers_boolean() {
+        for flag in [true, false] {
+            let project = build_project(
+                json!({ "r2_buckets": [{ "binding": "B", "bucket_name": "b", "remote": flag }] }),
+            )
+            .unwrap();
+            assert!(!needs_r2_remote(&project.metadata));
+            assert!(bindings_of(&project, "r2_bucket")[0]
+                .get("remote")
+                .is_none());
+        }
+        // the old shape (a bucket of its own inside r2_buckets, credentials named by the config) is refused
+        for remote in [
+            json!({ "endpoint": ENDPOINT, "bucket": "ps-media-{name}", "access_key_id": "AWS_SECRET_ACCESS_KEY", "secret_access_key": "X" }),
+            json!("ps-media-a"),
+            json!(1),
+            json!(null),
+        ] {
+            let error = build_project(
+                json!({ "r2_buckets": [{ "binding": "B", "bucket_name": "b", "remote": remote }] }),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(error.contains("may only be Wrangler's boolean"), "{error}");
+        }
+    }
+
+    #[test]
+    fn project_weird_names_and_assets() {
+        // a remote binding may not share a name with any other binding or var
+        let clash = json!({ "r2_buckets": [{ "binding": "MEDIA_BUCKET__A", "bucket_name": "b" }], "r2_remote_buckets": [entry()], "vars": key_vars("MEDIA_BUCKET__A") });
+        assert!(build_project(clash)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("every name in `env` must be unique"));
+        let mut vars = key_vars("MEDIA_BUCKET__A");
+        vars["MEDIA_BUCKET__A"] = json!("text");
+        let clash = json!({ "r2_remote_buckets": [entry()], "vars": vars });
+        assert!(build_project(clash)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("must be unique"));
+        let twins =
+            json!({ "r2_remote_buckets": [entry(), entry()], "vars": key_vars("MEDIA_BUCKET__A") });
+        assert!(build_project(twins).is_err());
+        // feature detection never mistakes another kind
+        assert!(!needs_r2_remote(
+            &json!({ "bindings": [{ "type": "r2_bucket", "name": "B", "remote": {} }] })
+        ));
+        assert!(!needs_r2_remote(&json!({ "bindings": {} })));
+        assert!(!needs_r2_remote(&json!({})));
+    }
 }

@@ -71,6 +71,7 @@ pub const SUPPORTED_DEPLOYMENT_FEATURES: &[&str] = &[
     FEATURE_QUEUES_V1,
     FEATURE_SQLITE_VEC_V1,
     FEATURE_R2_V1,
+    FEATURE_R2_REMOTE_BUCKETS_V1,
     FEATURE_WASM_V1,
     FEATURE_WORKFLOWS_V1,
     FEATURE_PYTHON_WORKERS_V1,
@@ -95,6 +96,10 @@ pub const FEATURE_CRON_V1: &str = "cron-v1";
 /// application calls, at request time, on a node the developer is not
 /// watching — the gate moves that failure to the deploy.
 pub const FEATURE_R2_V1: &str = "r2-v1";
+/// `r2_remote_bucket`
+/// bindings, whose objects live in a bucket of their own. A node without the
+/// patch would not install them at all, so it refuses the deployment.
+pub const FEATURE_R2_REMOTE_BUCKETS_V1: &str = "r2-remote-buckets-v1";
 pub const FEATURE_SQLITE_VEC_V1: &str = "sqlite-vec-v1";
 pub const FEATURE_WASM_V1: &str = "wasm-v1";
 /// A deployment whose `main` is a `.py` file. Required because the bundle

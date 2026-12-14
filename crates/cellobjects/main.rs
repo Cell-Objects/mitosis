@@ -3560,8 +3560,13 @@ async fn async_main(
             } else {
                 ""
             };
+            // A build may stamp itself at compile time (CELLOBJECTS_BUILD_STAMP,
+            // e.g. "prod.3"), so `cellobjects --version` tells it from a plain
+            // build of the same version.
+            let ours = option_env!("CELLOBJECTS_BUILD_STAMP")
+                .map_or(String::new(), |stamp| format!("+{stamp}"));
             cellobjects::cli_output::Output::new(cellobjects::cli_output::Format::Text).line(
-                format_args!("cellobjects {}{profile}", env!("CARGO_PKG_VERSION")),
+                format_args!("cellobjects {}{ours}{profile}", env!("CARGO_PKG_VERSION")),
             )?;
             return Ok(());
         }
