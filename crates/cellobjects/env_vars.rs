@@ -242,6 +242,7 @@ pub fn validate() -> anyhow::Result<()> {
 
     for name in [
         "CELLOBJECTS_ACTIVATIONS",
+        "CELLOBJECTS_ALARM_SUMMARY_S",
         "CELLOBJECTS_DEPLOY_POLL_S",
         "CELLOBJECTS_FETCH_TIMEOUT_S",
         "CELLOBJECTS_HANDLER_BUDGET_S",

@@ -13,6 +13,7 @@ mod tokio_select;
 pub use tokio_select::__asyncrt_select_support;
 
 pub mod actor;
+pub mod alarm_ledger;
 #[cfg(all(test, cellobjects_internal_tests))]
 mod conformance_core_loop_tests {
     include!(env!("CELLOBJECTS_CONFORMANCE_CORE_LOOP_TESTS"));

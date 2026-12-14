@@ -3625,6 +3625,11 @@ impl Actor {
                     }
                 }
                 if let (Some(runtime), Some(op)) = (&self.host, alarm) {
+                    crate::alarm_ledger::stop_asked(
+                        &cell,
+                        op,
+                        crate::alarm_ledger::StopReason::Drain,
+                    );
                     runtime.abort_alarm(&cell, op);
                 }
                 if !websockets.is_empty() {
@@ -4121,6 +4126,7 @@ impl Actor {
                     op,
                     "the cell's runtime was reset while its alarm handler ran; aborting that copy"
                 );
+                crate::alarm_ledger::stop_asked(&cell, op, crate::alarm_ledger::StopReason::Reset);
                 if let Some(runtime) = &self.host {
                     runtime.abort_alarm(&cell, op);
                 }
@@ -4145,6 +4151,9 @@ impl Actor {
                     // been told to stop and is past its own budget.
                     let deadline_ms = self.operation_deadline_ms.max(1);
                     let budget_ms = crate::engine_api::handler_budget().as_millis() as u64;
+                    // Noted before the task starts, so a drain abort that comes
+                    // before its first poll still finds the copy.
+                    crate::alarm_ledger::copy_started(&cell, op);
                     out.spawn_scoped(async move {
                         // The shell reports the firing raw: the deadline that
                         // stands after the handler, whether a wake entry
@@ -4175,6 +4184,7 @@ impl Actor {
                                         crate::asyncrt::mono_ms().saturating_sub(started_mono_ms);
                                     if !overran {
                                         overran = true;
+                                        crate::alarm_ledger::ran_long();
                                         tracing::warn!(
                                             event = "alarm_running_long",
                                             %cell,
@@ -4187,6 +4197,12 @@ impl Actor {
                                     if elapsed_ms >= budget_ms.saturating_add(deadline_ms) {
                                         if !abort_resent {
                                             abort_resent = true;
+                                            crate::alarm_ledger::abort_resent();
+                                            crate::alarm_ledger::stop_asked(
+                                                &cell,
+                                                op,
+                                                crate::alarm_ledger::StopReason::Budget,
+                                            );
                                             tracing::warn!(
                                                 event = "alarm_abort_resent",
                                                 %cell,
@@ -4209,6 +4225,7 @@ impl Actor {
                                             budget_ms,
                                             "alarm handler never answered past its budget and the abort; settling it as failed so its cell is not pinned"
                                         );
+                                        crate::alarm_ledger::answer_lost();
                                         break None;
                                     }
                                 }
@@ -4221,6 +4238,7 @@ impl Actor {
                             }),
                             None => Err(Failure::Ambiguous),
                         };
+                        crate::alarm_ledger::copy_ended(&cell, op, result.is_ok());
                         if overran {
                             tracing::warn!(
                                 event = "alarm_finished_after_overrun",

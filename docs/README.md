@@ -81,6 +81,27 @@ later `waitUntil` alarm does not delay the response of another event.
 A hibernated cell fires its alarm on the node that owns it. One node holds
 the waker role, and it wakes only the cells whose owner node has stopped.
 
+A Durable Object runs one copy of its alarm at a time. A handler that runs
+past `CELLOBJECTS_OPERATION_DEADLINE_MS` is logged (`alarm_running_long`) and
+is not fired again while it runs. Every copy gets an answer: one that outlives
+`CELLOBJECTS_HANDLER_BUDGET_S` is aborted again at each deadline, and one
+deadline later the node settles it as failed and retries the alarm
+(`alarm_answer_lost`). A reset of the object's runtime stops its running copy
+(`alarm_abort_on_reset`).
+
+To check this on a running node, read its `alarm_summary` lines. The node logs
+one at most every `CELLOBJECTS_ALARM_SUMMARY_S` (default: an hour) while
+alarms run, with counts since the process started:
+
+- `single_flight=held`: no copy ever started beside a running copy of the same
+  object that nothing had told to stop. `BROKEN`: at least one did, and each
+  such start is an `alarm_second_copy` error that names the object.
+- `answer_lost`: copies the node had to settle itself. `longest_stop_ms`: the
+  longest a stopped copy ran on after its stop.
+- `alarm_copy_beside_stopping` and `alarm_stopped_copy_ended` lines show a copy
+  that a reset or a drain stopped. `RUST_LOG=info,cellobjects::alarm_ledger=debug`
+  logs the start and end of every copy.
+
 ## What do you build with cells
 
 - **Real-time applications.** A multiplayer game, a chat room, or a
@@ -647,6 +668,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLOBJECTS_DEPLOY_POLL_S` | The deployment pointer poll interval in seconds (default: 30) |
 | `CELLOBJECTS_DEPLOY_MAX_AGE_S` | Seconds before cellobjects forces a resident Durable Object onto a new deployment (default: 60; 0 forces at once) |
 | `CELLOBJECTS_OPERATION_DEADLINE_MS` | The deadline for a non-restore operation (default: 15000) |
+| `CELLOBJECTS_ALARM_SUMMARY_S` | How often, at most, a node logs its `alarm_summary` line while alarms run (default: 3600) |
 | `CELLOBJECTS_MAX_CELL_REQUESTS` | Concurrent fetch events for one Durable Object (default: 64) |
 | `CELLOBJECTS_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
 | `CELLOBJECTS_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |

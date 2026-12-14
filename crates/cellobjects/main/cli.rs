@@ -372,6 +372,7 @@ TUNING:
   CELLOBJECTS_MAX_RSS_MB                Active-memory shed threshold (default: 80%; 0 disables)
   CELLOBJECTS_ALARM_RESIDENT_MS         Near-alarm residency window
   CELLOBJECTS_WAKER_TICK_MS             Orphan-alarm scan interval
+  CELLOBJECTS_ALARM_SUMMARY_S           Alarm single-flight log summary interval (default: 3600)
   CELLOBJECTS_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
   CELLOBJECTS_FETCH_TIMEOUT_S           Outbound fetch timeout
   CELLOBJECTS_HANDLER_BUDGET_S          JavaScript handler budget
