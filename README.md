@@ -4,7 +4,7 @@
 
 <h1 align="center">Mitosis</h1>
 
-<p align="center"><b>Self-hosted, distributed Durable Objects &amp; Workers, with 480 bugs found and fixed.</b></p>
+<p align="center"><b>Self-hosted, distributed Durable Objects &amp; Workers, with a human team for dev &amp; review behind it.</b></p>
 
 <p align="center">
   <a href="https://cellobjects.com/">Website</a> ·
