@@ -91,10 +91,10 @@ fleet bucket.
 | R2: reads, writes, lists, multipart uploads | Works | [`r2`](examples/r2) |
 | Cron Triggers: one run for each occurrence across the fleet | Works | [`cron`](examples/cron) |
 | Static assets: asset-only or with a Worker, `_headers`, `_redirects` | Works | [`static-assets`](examples/static-assets) |
-| Workflows | We are building it | |
-| Dynamic Workers | We are building it | |
-| Facets of Durable Objects | We are building it | |
-| Raw TCP with `connect()` | We are building it | |
+| Workflows | Releasing in 32h (26 December) | |
+| Dynamic Workers | Releasing in 32h (26 December) | |
+| Facets of Durable Objects | Releasing in 32h (26 December) | |
+| Raw TCP with `connect()` | Releasing in 32h (26 December) | |
 | Containers, Sandboxes, Python Workers | Not in the new node; `rust-final` has them as experiments | |
 
 A service that is not there is refused when you deploy or when you first use it, with
