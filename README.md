@@ -9,6 +9,7 @@
 <p align="center">
   <a href="https://cellobjects.com/">Website</a> ·
   <a href="#whats-new">What's new</a> ·
+  <a href="#fixed-for-the-next-release">Fixed for next release</a> ·
   <a href="#how-complete-it-is">How complete it is</a> ·
   <a href="#install">Quickstart</a> ·
   <a href="docs/guarantees.md">Guarantees</a> ·
@@ -91,6 +92,67 @@ new: we wrote the node and the command line again, in Go.
   through what people reported and repaired there, checked it against Mitosis, and
   fixed what applied to us. Credits are in [NOTICE](NOTICE).
 
+## Fixed for the next release
+
+These repairs are finished and tested on a branch. They are not in `main` yet:
+they come with the next release.
+
+**Workflows.** Workflows is under human review. These faults were found before
+its release, so no released version has them.
+
+- Restarting a workflow at a later step could run earlier steps again, even a
+  payment.
+- A workflow whose steps took more than 5 minutes together stopped for good
+  ([celld issue #299](https://cellobjects.com/issues-tracker/denoland--celld/299/)). Now a run
+  may take 15 minutes, and it hands over to the next run before its time is up.
+- A step that a crash interrupts now counts as a try, so a step with
+  `retries: { limit: 0 }` starts at most once.
+- After a short pause, part of a workflow could stand still for up to 15
+  minutes.
+- A workflow with a pause and a step of the same name could fail for good.
+
+**Saves.**
+
+- A cell could tell others about a save before the save was safe. After a
+  crash, they knew of something that was gone.
+- A cell that cleared something and saved it again at once, without waiting in
+  between, could lose the new save.
+- A cell stopped in the middle of two saves that belong together could keep
+  one without the other.
+- With a full disk, a cell that did not wait for its save still answered that
+  all was well.
+- Deleting everything could delete nothing, without a word, while the cell was
+  in the middle of reading.
+
+**Order.**
+
+- Two calls that one request made to the same cell could arrive the wrong way
+  round: 27 of 60 pairs did in our test.
+- A chat room that passes its messages on to another cell could mix up their
+  order.
+
+**Deploys and renames.**
+
+- A deploy could stop a queue for five minutes, and jobs with a single try
+  were lost.
+- After a deploy, visitors to a busy room waited up to a minute, until
+  everybody already in it had finished.
+- After an app was renamed, its scheduled jobs could run twice each time.
+
+**Alarms and uploads.**
+
+- After a machine died, some alarms rang a minute late. In our test with two
+  machines it was 1 min 1 s before the repair, and 13 s after.
+- An upload that broke off half-way looked complete to the other machine,
+  which could keep half a file.
+- A visitor whose upload was refused early saw a broken connection instead of
+  the reason.
+
+**Now works as on Cloudflare.**
+
+- A Worker whose main handler uses `this`.
+- An app made of a great many small files.
+
 ## How complete it is
 
 cellobjects runs the programmatic Workers platform: the runtime, and each binding
@@ -110,7 +172,7 @@ fleet bucket.
 | R2: reads, writes, lists, multipart uploads | Works | [`r2`](examples/r2) |
 | Cron Triggers: one run for each occurrence across the fleet | Works | [`cron`](examples/cron) |
 | Static assets: asset-only or with a Worker, `_headers`, `_redirects` | Works | [`static-assets`](examples/static-assets) |
-| Workflows | Releasing in 32h (26 December) | |
+| Workflows | Releasing in 32h (26 December), under human review | |
 | Dynamic Workers | Releasing in 32h (26 December) | |
 | Facets of Durable Objects | Releasing in 32h (26 December) | |
 | Raw TCP with `connect()` | Releasing in 32h (26 December) | |
