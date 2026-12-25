@@ -1,9 +1,22 @@
-# Mitosis
+<p align="center">
+  <a href="https://cellobjects.com/"><img src="docs/images/logo.png" width="300" alt="A cell divides into two, each with a database of its own"></a>
+</p>
 
-<a href="https://cellobjects.com/"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/mitosis-dark.png">
-  <img src="docs/images/mitosis-light.png" alt="A cell divides into two, each with a database of its own">
-</picture></a>
+<h1 align="center">Mitosis</h1>
+
+<p align="center"><b>Self-hosted, distributed Durable Objects &amp; Workers, on your own Linux machines.</b></p>
+
+<p align="center">
+  <a href="https://cellobjects.com/">Website</a> ·
+  <a href="#whats-new">What's new</a> ·
+  <a href="#how-complete-it-is">How complete it is</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="docs/guarantees.md">Guarantees</a> ·
+  <a href="docs/limitations.md">Limitations</a> ·
+  <a href="https://discord.gg/wDDqhPJJp">Discord</a>
+</p>
+
+---
 
 Mitosis is a community-maintained continuation of
 [celld](https://github.com/denoland/celld), the self-hosted, distributed
@@ -28,39 +41,72 @@ platform, or a Mitosis under another name. See [License](#license).
 
 The program is called `cellobjects`, and its settings are `CELLOBJECTS_*`.
 
-- The tag `upstream-v0.6.3` is celld v0.6.3 exactly as Deno released it,
-  with every earlier release in the history before it.
-- The tag `rust-final` is the same code with celld renamed to cellobjects,
-  our patches, and patches borrowed from other forks, one commit each.
-- `main` is the version with the new node.
+## What's new
 
-## Moving from celld
+The engine that runs your JavaScript is still celld's. Everything around it is
+new: we wrote the node and the command line again, in Go.
 
-**Not with data yet.** This version does not find the alarms that celld or
-`rust-final` wrote: an object that sleeps would miss its alarm until something
-opens it. Use this version for a new fleet, and stay on `rust-final` for a
-bucket that has data. We are planning a tool that carries the alarms over.
+| In numbers | |
+| --- | --- |
+| **480 bugs fixed** | Found in celld, in its forks and in our own new code. Each has an entry in our bug list. |
+| **585 issues read** | Every issue of celld and of seven of its forks, checked one by one against our code. |
+| **43 forks searched** | 2,455 commits of other people, for fixes that we were missing. |
+| **800+ small commits** | One step at a time, so that each step can be tested by itself. |
+| **4,000 tests** | And simulations that play crashes, lost messages, slow storage and wrong clocks. |
 
-- Settings are `CELLOBJECTS_*`, but celld's `CELLD_*` names keep working:
-  cellobjects reads each `CELLD_<NAME>` as `CELLOBJECTS_<NAME>` and says so
-  once at start. The same setting under both names with two different
-  values stops it at start.
-- Do not mix celld and cellobjects nodes in one fleet: nodes connect to each
-  other under the new names.
-- Health checks: cellobjects answers at `/.well-known/cellobjects/health`,
-  and at celld's `/.well-known/celld/health` too, so a check written for
-  celld keeps working. The overload header is now `x-cellobjects-overload`.
-- cellobjects reads its configuration from `~/.config/cellobjects`, not
-  `~/.config/celld`. `cellobjects dev` keeps its local state in
-  `PROJECT/.cellobjects` and starts empty; celld's state stays in
-  `PROJECT/.celld`.
-- cellobjects does not recognise the containers, Docker networks and network
-  bridges that celld created, which carry `celld` names and labels. Remove
-  them after the switch.
-- Traces and logs report the service name `cellobjects`.
-- `cellobjects connect` has no default control plane, where celld's pointed
-  at a service of Deno's. Give one with `--control-url` or
-  `CELLOBJECTS_CONTROL_URL`.
+- **A new core.** The core is the part that decides which machine owns a cell, when
+  the cell may answer and when it may sleep. It is written new, and keeps each fact
+  in one place, so two copies of a fact can no longer disagree. We tried every order
+  of events in small made-up fleets, and played recordings of real nodes to it: in all
+  123,550 steps it decided the same as the old core.
+- **Alarms that ring on time.** On our two-node test fleet, half of 6,662 alarms rang
+  within 2 ms of their time and 99% within 10 ms. None rang early, none rang twice,
+  none was missed. Eight rang 4 to 7 s late, because their cell was still busy with
+  its previous alarm. Each alarm is also noted in the bucket before your code's answer
+  leaves, so another machine can ring it if yours dies.
+- **A fleet clock.** Machines rarely agree on the time. Here they vote on it, and one
+  wrong clock is outvoted. A machine is taken for dead only after another one has
+  measured its silence with a stopwatch, never because two clocks differ.
+- **Saves that work like git.** celld copied a cell's whole database again when
+  the cell moved, or when it saved something after a sleep. Now each change is stored once, and a small note lists
+  the changes that make up the cell. In our test, a cell of 20 MB moves to another
+  machine with 0.001 MB sent.
+- **Fixes from other versions.** celld lives on in many forks. We took over the fixes
+  that made sense here, among them several from
+  [Cello](https://github.com/ryuzcorp/cello). [NOTICE](NOTICE) names the authors.
+
+## How complete it is
+
+cellobjects runs the programmatic Workers platform: the runtime, and each binding
+that Cloudflare builds on Workers and Durable Objects. A KV namespace, a
+queue and a D1 database are each a cell, so
+they get the same lease, the same replication, and the same failover as a
+Durable Object. R2 bindings read, write, and list objects directly in the
+fleet bucket.
+
+| Service | State | Example |
+| --- | --- | --- |
+| Workers: fetch handlers, service bindings, JS RPC, Node.js compat | Works | [`hello`](examples/hello) |
+| Durable Objects: SQLite storage, alarms, hibernating WebSockets | Works | [`counter`](examples/counter) |
+| KV: list, metadata, expiration, bulk import | Works | [`kv`](examples/kv) |
+| Queues: producers, batching consumers, retries, dead letters | Works | [`queues`](examples/queues) |
+| D1: SQL databases, batches, migrations | Works | [`d1`](examples/d1) |
+| R2: reads, writes, lists, multipart uploads | Works | [`r2`](examples/r2) |
+| Cron Triggers: one run for each occurrence across the fleet | Works | [`cron`](examples/cron) |
+| Static assets: asset-only or with a Worker, `_headers`, `_redirects` | Works | [`static-assets`](examples/static-assets) |
+| Workflows | We are building it | |
+| Dynamic Workers | We are building it | |
+| Facets of Durable Objects | We are building it | |
+| Raw TCP with `connect()` | We are building it | |
+| Containers, Sandboxes, Python Workers | Not in the new node; `rust-final` has them as experiments | |
+
+A service that is not there is refused when you deploy or when you first use it, with
+a message that says so. The [Cloudflare compatibility](docs/cloudflare-compat.md) page
+lists each gap in the services that work. A product that needs the Cloudflare network,
+a GPU, or a browser farm is out of scope.
+
+**Bugs that are left:** our list still has about 390 open entries. Most are small, a few
+are serious, so this version is a beta: keep a second copy of data that you can't lose.
 
 ## What it is
 
@@ -68,7 +114,7 @@ Self-hosted, distributed **Durable Objects**.
 
 cellobjects is a daemon that runs a Cloudflare Workers application
 on your own machines: Workers, Durable Objects, KV, Queues, D1, R2,
-Workflows, Cron Triggers, and static assets, deployed from the
+Cron Triggers, and static assets, deployed from the
 `wrangler.json` that you already have. Each object is a cell: a named
 server with its own SQLite database. cellobjects stores the long-term state in
 your S3-compatible, Google Cloud Storage, or Azure Blob Storage bucket.
@@ -76,25 +122,19 @@ It needs no serving control plane or consensus service.
 An inactive cell costs almost nothing. Read the
 [documentation](docs/README.md).
 
-<a href="https://cellobjects.com/#what-a-cell-is"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/cells-dark.png">
-  <img src="docs/images/cells-light.png" alt="On the left, everybody waits in one line for one server. On the right, each person has a cell of their own, and everybody is answered">
-</picture></a>
+<a href="https://cellobjects.com/#what-a-cell-is"><img src="docs/images/cells.png" alt="On the left, everybody waits in one line for one server. On the right, each person has a cell of their own, and everybody is answered"></a>
 
 You make one cell for each user, room or agent, and reach it by its name.
 Cloudflare calls it a Durable Object.
 
 ## How it works
 
-<a href="https://cellobjects.com/celld/"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/parts-dark.png">
-  <img src="docs/images/parts-light.png" alt="V8 runs your code, SQLite keeps its data, and LTX copies every change into your safe">
-</picture></a>
+<a href="https://cellobjects.com/celld/"><img src="docs/images/parts.png" alt="V8 runs your code, SQLite keeps its data, and LTX copies every change into your safe"></a>
 
 The safe in the picture is your storage bucket.
 
-A node is one `cellobjects` process, and you run one on each machine. Every
-node embeds V8 and executes Wrangler bundles. The nodes that share one
+A node is one `cellobjects-node` process with its engine beside it, and you run
+one on each machine. The engine embeds V8 and executes Wrangler bundles. The nodes that share one
 bucket are a fleet, and that bucket holds the deployments, the cell
 state, and small ownership records. A conditional bucket write gives a node the
 ownership of a cell, so exactly one node owns a cell at a time. The fleet
@@ -116,7 +156,7 @@ complete protocol.
 
 celld's developers checked its design before release, and we have run its
 code in production since. These points are about celld and
-`rust-final`, not about the new node.
+`rust-final`; what we checked on the new node is in [What's new](#whats-new).
 
 - **Model-checked.** The coordination protocol is specified in TLA+. Model
   checking found four bugs and a split-brain that lost an acknowledged
@@ -143,28 +183,19 @@ code in production since. These points are about celld and
 <table>
   <tr>
     <td width="33%" valign="top">
-      <a href="examples/wsecho"><picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/room-dark.png">
-        <img src="docs/images/room-light.png" alt="Six people connected to one cell, which sends a message to all of them">
-      </picture></a>
+      <a href="examples/wsecho"><img src="docs/images/room.png" alt="Six people connected to one cell, which sends a message to all of them"></a>
       <br><b>Chat rooms</b><br>
       One cell holds the room. Everyone connects to it, so everyone sees the same messages in the same order.
       <br><a href="examples/wsecho">WebSocket example</a>
     </td>
     <td width="33%" valign="top">
-      <a href="examples/pi"><picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/agent-dark.png">
-        <img src="docs/images/agent-light.png" alt="One cell is awake and works through its tasks; twelve others sleep">
-      </picture></a>
+      <a href="examples/pi"><img src="docs/images/agent.png" alt="One cell is awake and works through its tasks; twelve others sleep"></a>
       <br><b>AI agents</b><br>
       One cell per agent, memory included. It wakes when someone writes, and costs almost nothing asleep.
       <br><a href="examples/pi">Agent example</a>
     </td>
     <td width="33%" valign="top">
-      <a href="examples/rpc"><picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/document-dark.png">
-        <img src="docs/images/document-light.png" alt="Two people edit one page that a cell holds">
-      </picture></a>
+      <a href="examples/rpc"><img src="docs/images/document.png" alt="Two people edit one page that a cell holds"></a>
       <br><b>Live documents</b><br>
       Every edit goes through the cell that holds the page, one at a time, so nobody's copy drifts.
       <br><a href="examples/rpc">Method call example</a>
@@ -172,62 +203,25 @@ code in production since. These points are about celld and
   </tr>
   <tr>
     <td width="33%" valign="top">
-      <a href="examples/queues"><picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/job-dark.png">
-        <img src="docs/images/job-light.png" alt="Jobs walk from a queue to a worker; one that failed goes back to try again">
-      </picture></a>
+      <a href="examples/queues"><img src="docs/images/job.png" alt="Jobs walk from a queue to a worker; one that failed goes back to try again"></a>
       <br><b>Background jobs</b><br>
       Answer now, do the slow part later. A job that fails goes back in the queue and gets another try.
       <br><a href="examples/queues">Queues example</a>
     </td>
     <td width="33%" valign="top">
-      <a href="examples/counter"><picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/customer-dark.png">
-        <img src="docs/images/customer-light.png" alt="A new cell with a database of its own divides off for a new customer">
-      </picture></a>
+      <a href="examples/counter"><img src="docs/images/customer.png" alt="A new cell with a database of its own divides off for a new customer"></a>
       <br><b>A database per customer</b><br>
       New customer, new cell. Each one keeps its own SQLite database, apart from all the others.
       <br><a href="examples/counter">Counter example</a>
     </td>
     <td width="33%" valign="top">
-      <a href="examples/static-assets"><picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/website-dark.png">
-        <img src="docs/images/website-light.png" alt="A web page with a counter, put online with the command cellobjects deploy">
-      </picture></a>
+      <a href="examples/static-assets"><img src="docs/images/website.png" alt="A web page with a counter, put online with the command cellobjects deploy"></a>
       <br><b>Websites and APIs</b><br>
       Ship the pages and the API behind them together, from the <code>wrangler.json</code> you already have.
       <br><a href="examples/static-assets">Static site example</a>
     </td>
   </tr>
 </table>
-
-## What runs on cellobjects
-
-cellobjects runs the programmatic Workers platform: the runtime, and each binding
-that Cloudflare builds on Workers and Durable Objects. A KV namespace, a
-queue, a D1 database, and a Workflow are each a cell, so
-they get the same lease, the same replication, and the same failover as a
-Durable Object. R2 bindings read, write, and list objects directly in the
-fleet bucket. Each row links to a project that deploys as-is:
-
-| service | example |
-| --- | --- |
-| Workers: fetch handlers, service bindings, JS RPC, Node.js compat | [`hello`](examples/hello) |
-| Durable Objects: SQLite storage, alarms, hibernating WebSockets | [`counter`](examples/counter) |
-| KV: list, metadata, expiration, bulk import | [`kv`](examples/kv) |
-| Queues: producers, batching consumers, retries, dead letters | [`queues`](examples/queues) |
-| D1: SQL databases, batches, migrations | [`d1`](examples/d1) |
-| R2: reads, writes, lists, multipart uploads | [`r2`](examples/r2) |
-| Workflows: durable steps, sleeps, events, pause and restart | [`workflow`](examples/workflow) |
-| Cron Triggers: one run for each occurrence across the fleet | [`cron`](examples/cron) |
-| Static assets: asset-only or with a Worker, `_headers`, `_redirects` | [`static-assets`](examples/static-assets) |
-| Dynamic Workers: runtime-loaded code and Tail Worker observability | [`dynamic-worker-tails`](examples/dynamic-worker-tails) |
-| Containers (experimental): a Durable Object that supervises a container, `@cloudflare/containers` | [`container`](examples/container) |
-| Sandboxes: the Cloudflare Sandbox SDK, `@cloudflare/sandbox`, on a container per sandbox | [`sandbox`](examples/sandbox) |
-
-A product that needs the Cloudflare network, a GPU, or a browser farm is out
-of scope. The [Cloudflare compatibility](docs/cloudflare-compat.md) page
-lists each gap in the services above.
 
 ## Install
 
@@ -390,6 +384,10 @@ to the bucket and its credentials as fleet administrator access.
 
 ## Operate a fleet
 
+Start a new fleet with an empty bucket. If yours comes from celld or `rust-final`, read
+[Moving from celld](docs/moving-from-celld.md) first: a cell that sleeps there does not
+bring its alarm along by itself.
+
 `cellobjects diagnose` enumerates every node lease by default, then performs a signed
 direct probe of each live peer:
 
@@ -527,6 +525,14 @@ isolate holds a dead heap until something allocates, so cellobjects forces a
 collection when a measurement is above that share. A restart of the process
 is not necessary.
 
+## Versions
+
+- The tag `upstream-v0.6.3` is celld v0.6.3 exactly as Deno released it,
+  with every earlier release in the history before it.
+- The tag `rust-final` is the same code with celld renamed to cellobjects,
+  our patches, and patches borrowed from other forks, one commit each.
+- `main` is the version with the new node.
+
 ## Contributions
 
 Mitosis is human driven. Pull requests are open, and a person reads every one
@@ -568,7 +574,8 @@ for other people's code, or Mitosis under another name.
 
 This is a summary; the terms are in [LICENSE](LICENSE). For another license, ask
 Reactive Technologies LLC, for now in the
-[community chat](https://cellobjects.com/community/).
+[community chat](https://cellobjects.com/community/) or on
+[Discord](https://discord.gg/wDDqhPJJp).
 
 If you change Mitosis, we would be glad to get the change as a pull request. You do
 not have to send it.
