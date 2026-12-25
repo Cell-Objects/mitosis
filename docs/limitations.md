@@ -4,6 +4,8 @@ This version of cellobjects is a beta with these operational limits. See
 [Cloudflare compatibility](cloudflare-compat.md) for the supported services,
 APIs, and Wrangler configuration.
 
+We are fixing 6 issues at the moment.
+
 ## Fleets
 
 - A fleet runs one application. cellobjects has no account service, multi-tenant

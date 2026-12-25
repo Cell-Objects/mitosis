@@ -105,8 +105,8 @@ a message that says so. The [Cloudflare compatibility](docs/cloudflare-compat.md
 lists each gap in the services that work. A product that needs the Cloudflare network,
 a GPU, or a browser farm is out of scope.
 
-**Bugs that are left:** our list still has about 390 open entries. Most are small, a few
-are serious, so this version is a beta: keep a second copy of data that you can't lose.
+**Bugs that are left:** our list still has about 390 open entries, most of them small.
+This version is a beta.
 
 ## What it is
 
