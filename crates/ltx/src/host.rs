@@ -1,5 +1,3 @@
-//! Host facilities that can affect LTX scheduling or timestamps.
-
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
@@ -15,18 +13,14 @@ type FileAge = dyn Fn(&Path) -> io::Result<Duration> + Send + Sync;
 type ReadFile = dyn Fn(PathBuf) -> HostFuture<io::Result<Vec<u8>>> + Send + Sync;
 type RunBlocking = dyn Fn(BlockingJob) -> HostFuture<Result<(), HostTaskError>> + Send + Sync;
 
-/// The filesystem metadata that the LTX engine uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostMetadata {
     pub len: u64,
     pub is_dir: bool,
     pub is_file: bool,
-    /// The modification time as Unix milliseconds, or zero when it is not
-    /// available from the host filesystem.
     pub modified_unix_millis: i64,
 }
 
-/// One directory entry returned by the injected filesystem.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostDirEntry {
     pub path: PathBuf,
@@ -34,17 +28,13 @@ pub struct HostDirEntry {
     pub is_dir: bool,
 }
 
-/// The operations on one open injected file.
 pub trait HostFileIo: Send {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>>;
     fn sync_all(&mut self) -> io::Result<()>;
-    /// The file's current length, from the open handle (an `fstat`, not a
-    /// path walk).
     fn file_len(&mut self) -> io::Result<u64>;
 }
 
-/// One open file owned by an injected filesystem.
 pub struct HostFile {
     inner: Box<dyn HostFileIo>,
 }
@@ -73,11 +63,7 @@ impl HostFile {
     }
 }
 
-/// The complete local-file surface used by cellobjects and the LTX engine.
 pub trait FileSystem: Send + Sync {
-    /// Opens an anonymous read/write scratch file. The handle owns its storage,
-    /// so cancellation and process exit cannot leave a compaction scratch file.
-    /// Custom filesystems must implement this to compact oversized sources.
     fn temporary_file(&self, _directory: Option<&Path>) -> io::Result<HostFile> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -97,11 +83,6 @@ pub trait FileSystem: Send + Sync {
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
 }
 
-/// The telemetry-only microsecond clock for the capture ledger
-/// (`db::SyncTiming`). Nothing branches on these values — they exist so
-/// the closed-book attribution ledger can sum — so deterministic
-/// schedules are unchanged; the host owns the ambient primitive exactly
-/// as it owns the filesystem and the wall clock.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn telemetry_us() -> u64 {
     use std::sync::OnceLock;
@@ -112,7 +93,6 @@ pub(crate) fn telemetry_us() -> u64 {
         .as_micros() as u64
 }
 
-/// The ordinary direct-filesystem backend.
 #[derive(Default)]
 pub struct DirectFileSystem;
 
@@ -223,7 +203,6 @@ impl FileSystem for DirectFileSystem {
     }
 }
 
-/// A failure to dispatch or join one host blocking job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostTaskError {
     message: String,
@@ -253,17 +232,12 @@ struct Inner {
     filesystem: Arc<dyn FileSystem>,
 }
 
-/// The clock and executor facilities used by the LTX engine.
-///
-/// The default uses the host clock, filesystem, and Tokio executor. A caller
-/// can inject one object when it needs to own these observations and jobs.
 #[derive(Clone)]
 pub struct LtxHost {
     inner: Arc<Inner>,
 }
 
 impl LtxHost {
-    /// Creates an injected host from four cohesive facilities.
     pub fn new<N, A, R, RF, B, BF>(now: N, age: A, read: R, blocking: B) -> Self
     where
         N: Fn() -> i64 + Send + Sync + 'static,
@@ -284,7 +258,6 @@ impl LtxHost {
         }
     }
 
-    /// Selects the filesystem used by synchronous local LTX operations.
     pub fn with_filesystem(mut self, filesystem: Arc<dyn FileSystem>) -> Self {
         Arc::get_mut(&mut self.inner)
             .expect("a fresh LtxHost has one owner")
@@ -340,22 +313,18 @@ impl LtxHost {
         self.inner.filesystem.create_dir_all(path)
     }
 
-    /// Returns the current wall time as Unix milliseconds.
     pub fn now_unix_millis(&self) -> i64 {
         (self.inner.now_unix_millis)()
     }
 
-    /// Returns the age of one file according to the host wall-clock view.
     pub fn file_age(&self, path: &Path) -> io::Result<Duration> {
         (self.inner.file_age)(path)
     }
 
-    /// Reads one compactor input through the host executor.
     pub async fn read_file(&self, path: impl Into<PathBuf>) -> io::Result<Vec<u8>> {
         (self.inner.read_file)(path.into()).await
     }
 
-    /// Runs one CPU or filesystem job through the host blocking executor.
     pub async fn run_blocking<T, F>(&self, operation: F) -> Result<T, HostTaskError>
     where
         T: Send + 'static,
@@ -374,8 +343,6 @@ impl LtxHost {
     }
 }
 
-// This is the lower crate's stand-alone production backend. cellobjects injects an
-// execution-domain-backed host on every engine path.
 #[allow(clippy::disallowed_methods)]
 impl Default for LtxHost {
     fn default() -> Self {

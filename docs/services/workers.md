@@ -44,6 +44,13 @@ a Worker must keep its state in a binding, not in module scope.
 
 - cellobjects does not manage a custom domain or terminate TLS.
 - `ctx.passThroughOnException()` has no effect, because cellobjects has no CDN.
+- A service binding's `props` must be a JSON object; a deploy refuses any other
+  JSON value. The keys of `ctx.props` arrive in sorted order, not in the order
+  of the configuration (an accepted difference: the configuration is read with
+  Go's `encoding/json`, and celld sorted them too).
+- Props given to `ctx.exports.X({ props })` are copied when the stub is made,
+  and what Cloudflare refuses there throws `DataCloneError`. A service binding
+  among them is allowed but not copied yet (ledger 46.1).
 - cellobjects does not supply a Workers AI binding. The process rejects
   `CELLOBJECTS_AI_BINDING` and `CELLOBJECTS_AI_URL`, and a deployment rejects an `ai`
   declaration.

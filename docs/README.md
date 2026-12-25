@@ -35,10 +35,9 @@ The constructor runs again on each activation, because a cell keeps no
 memory across these transitions. A hibernated cell wakes like a cold start,
 but its WebSocket clients stay connected and it stays on its node.
 
-Each activation can add a new epoch prefix to the bucket. cellobjects deletes
-the older prefixes only when `CELLOBJECTS_LTX_RETENTION_SECS` enables epoch GC,
-so without it the bytes of a cell increase with each activation. See
-[epoch GC](guarantees.md#epoch-gc).
+An activation sends only what the cell writes, and no copy of what is in the bucket
+already. The owner puts small packages together and deletes what the cell does not need
+any more. See [epoch GC](guarantees.md#epoch-gc).
 
 One 8 GB node holds 1,000 resident cells, so one resident cell costs
 approximately $0.05 each month.
@@ -392,11 +391,35 @@ cellobjects \
 non-loopback `--listen`. You must route the advertised address to the
 internal listener, not to the public listener; cellobjects cannot verify this.
 
+A node measures its lease on two clocks of the kernel, `CLOCK_BOOTTIME` and
+`CLOCK_MONOTONIC_RAW`, and does not start on Linux without them. If a container
+refuses them, allow `clock_gettime` in its seccomp profile. gVisor answers the
+second one with the clock that the time service corrects, and the node cannot
+tell: do not run a fleet of more than one node inside it. A node whose counter
+the kernel calibrated wrongly by more than 0.25% gives its cells away after 15
+minutes, and its log says `fleet_clock_drift`.
+
 ## Add nodes
 
 Start each node with the same bucket settings and its own reachable
 `--advertise` address. The nodes find each other through leases in the
 bucket; there is no join command.
+
+**A node may come back at another address:** a node holds writes of other
+nodes that the bucket does not have yet, and after a crash they look for it
+through its lease. Before its own start recovers anything, a node writes its new
+address into its old lease, and the others find it there. Nodes of a version
+before this one do not; in a fleet that still runs one, advertise a fixed host
+address or a DNS name that follows the node.
+
+**A node's data directory is its disk's identity:** the node draws an id for it
+once (the file `place-id`, beside `node-id`). A machine replaced under the old
+`CELLOBJECTS_NODE` with an empty directory is another disk, and the others never
+take its "I hold nothing" for the old disk's answer. Never put a node's volume
+back from a snapshot or a backup: start on an empty one. Never resume a node's
+VM from a memory snapshot either: start it afresh. A copy or a restore that
+the node notices starts as a new disk, sets the old fragments aside in
+`peerlog-of-<old id>`, and logs an Error that says how to go back.
 
 Peer traffic has no TLS and cell fetch and RPC traffic is not signed, and
 the internal listener has an unauthenticated operator API unless
@@ -404,6 +427,12 @@ the internal listener has an unauthenticated operator API unless
 advertised addresses on a trusted private network or an encrypted overlay
 such as WireGuard or Tailscale, and never expose the internal listener to
 the internet. See [security](security.md).
+
+A proxy or load balancer in front of a node must let go of a resting
+connection before the node closes it, or now and then a request meets the
+node's goodbye and the visitor gets a 502. The node keeps one for 65 seconds,
+longer than nginx and AWS's load balancers do (60). For a proxy that keeps them
+longer, set `CELLOBJECTS_LINE_VISITOR_IDLE_S` above its number.
 
 The node that receives a request activates a new cell, so a load balancer
 must include a new node in its rotation. A node at its residency cap or
@@ -496,6 +525,10 @@ Kubernetes `terminationGracePeriodSeconds`) above
 rejects the removed `CELLOBJECTS_SHUTDOWN_DRAIN_MS` and
 `CELLOBJECTS_DRAIN_TOKEN_WAIT_MS` at startup.
 
+Under systemd, also set `OOMPolicy=continue`: without it systemd stops the
+whole node when memory runs out and Linux kills one engine
+([The supervisor](guarantees.md#the-supervisor)).
+
 Concurrent stops do not flood the survivors: a draining node claims a
 fleet drain token, so nodes hand off one at a time. A node that cannot
 claim the token within its wait proceeds without it.
@@ -521,6 +554,18 @@ To roll out a new version, use the rolling update of your orchestrator:
 stop each node with SIGTERM, wait for its replacement to report healthy,
 and then move to the next node. cellobjects paces the handoffs and readiness
 itself.
+
+A node is two programs of one build: the node and `cellobjects-engine`, which
+runs the applications. Put both in place by a rename (write the new file
+beside the old one and `mv` it over it, as package managers do), not by
+writing over the old file, and then restart the node. Until then the node
+keeps the engine that it was started with, also when an engine dies and a new
+one starts, so a security fix in the engine does not run before the restart.
+The log names the engine that runs (`sha256` in the line `engine_ready`) and
+says, once, that its file was replaced (`engine_program_replaced`). Keep the
+engine on a local disk: on a network mount such as NFS, a file that another
+machine replaces or removes is gone for the node too, and no engine can start
+until the node is restarted.
 
 `POST /shutdown?handoff=preserve` prepares a same-node restart that keeps
 the ownership records. It cancels cold activations and uploads each
@@ -611,21 +656,65 @@ page size, or `--all` for everything (one request per 1000, with progress
 on stderr). The listing is not a snapshot, but a sequence of `--after`
 commands lists each existing instance once.
 
-`cellobjects cell gc --dry-run` takes the same options and prints, for each cell,
-the epoch prefixes that epoch GC can delete, their bytes, and the restore
-base. It writes nothing, and it exits with an error at the end if it could
-not read a cell.
+`cellobjects cell gc --dry-run` takes the same options and prints, for each cell, the
+epochs that hold packages the cell does not need any more, and their bytes. It writes
+nothing, and it exits with an error at the end if it could not read a cell. It names a
+cell that lacks a package.
 
 ```sh
-cellobjects cell gc --dry-run --bucket "$CELLOBJECTS_BUCKET" --grace-secs 3600
+cellobjects cell gc --dry-run --bucket "$CELLOBJECTS_BUCKET"
 ```
 
-The real deletion can come later or not at all. Only a node with a
-positive `CELLOBJECTS_LTX_RETENTION_SECS` deletes, with that grace instead of
-`--grace-secs`. A cell deletes only while it is active, after its
-activation has a write and, if paged, after its local file is complete.
-With `CELLOBJECTS_LTX_COMPACTION=0`, a cell on a fleet node waits for a handoff
-snapshot. One pass deletes at most 64 epochs of a cell.
+The owner deletes these itself while the cell is active, after it has put packages
+together and, if the cell is read page by page, after its local file is complete.
+`CELLOBJECTS_LTX_COMPACTION=0` turns both off.
+
+### Look into one object
+
+```sh
+cellobjects cell classes --bucket "$CELLOBJECTS_BUCKET"
+cellobjects cell show Room "Room 12" --bucket "$CELLOBJECTS_BUCKET"
+cellobjects cell show Room "Room 12" --table messages --bucket "$CELLOBJECTS_BUCKET"
+```
+
+The first command names the classes of the live version. The second one shows the tables
+of an object, its key-value entries and its next alarm; the third one shows 50 rows of a
+table, the newest first (key-value entries: by key), and prints on stderr how to go on. An object is named by the name
+that the app gave it (`idFromName`, `getByName`) or by its id. Put `--` before a class and
+a name that begins with a dash.
+
+`cell show` reads the object's saves in the bucket. It does not open the object, does not
+wake it up, and works when its node is off. It cannot change anything. In a fleet of
+several nodes the newest saves of an open object reach its place in the bucket later: the
+command then says that they may be missing, and `--json` has `"complete": false`.
+
+D1 databases, KV namespaces, queues and workflows are refused: they have commands of
+their own.
+
+### An object that cannot start
+
+When a deployment no longer has an object's class, the object cannot start. Every
+request for it fails, and its alarm tries again by itself: first a waker tick
+later (`CELLOBJECTS_WAKER_TICK_MS`, a minute), then after a pause that doubles at
+each failure, up to `CELLOBJECTS_ALARM_LOOK_MAX_MS` (an hour). A new deployment
+starts the pause again. The node logs `runtime start failed` with the cell's name
+each time.
+
+**What it leaves behind.** Its data stays where it was, in the last epoch that
+ran. Each try raises the epoch in the ownership record, `cells/<cell>/own.json`,
+and stores nothing else. Nodes built before 2026-12-15 also stored a whole copy
+of the object's database at each try, under `cells/<cell>/ltx/e<epoch>/` (ledger
+27.9).
+
+**How to get it back.** Deploy a version that has the class again. The object
+starts with the data it had.
+
+**How to clear the old copies.** `cellobjects cell gc --dry-run` lists them. Deploy the
+class again and let the object write: its owner then removes them by itself. An object
+that never runs again keeps its copies. Do not delete single epochs by hand: a newer
+epoch names packages of older ones (see
+[epoch-chain restore](guarantees.md#epoch-chain-restore)), and the object would not
+open without them.
 
 ## Hot-cell overload
 
@@ -682,16 +771,14 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLOBJECTS_LOG_PIPELINE` | Fleet log rounds in flight (default: 4) |
 | `CELLOBJECTS_LOG_HEDGE_MS` | The wait before a second copy of a slow log append. The default is adaptive: 4 times the slowest recent append, at least 250 ms. `0` disables the copy |
 | `CELLOBJECTS_LTX_TRUNCATE_PAGES` | The WAL size, in pages, at which cellobjects truncates the WAL at the next checkpoint (default: 128, 512 KiB). A database larger than 4 MiB waits until the WAL is larger than the database. `0` disables it |
-| `CELLOBJECTS_LTX_RETENTION_SECS` | Unset or `0` (default): cellobjects deletes no epoch prefix. A positive value enables [epoch GC](guarantees.md#epoch-gc): the owner deletes the prefixes below the restore base, but keeps its own epoch, the one before it, and each epoch younger than this many seconds. A pass runs at most every 5 minutes. With `CELLOBJECTS_LTX_HYDRATE_MBPS=0`, a paged cell never qualifies. Epoch GC skips facet streams and needs [list-after-write consistency](guarantees.md#what-the-bucket-must-provide) |
 | `CELLOBJECTS_LTX_COMPACTION` | `1` (default) creates additive L1 objects, so a takeover reads tens of objects instead of thousands. Set `0` on every node of a mixed fleet until all nodes read v0.5.2 block objects |
 | `CELLOBJECTS_LTX_COMPACTION_MIN_TXIDS` | The TXID distance that queues an L1 compaction (default: 256) |
-| `CELLOBJECTS_LTX_COMPACTION_MIN_MB` | The L0 MiB that queue an L1 compaction (default: 32, at most 64) |
 | `CELLOBJECTS_LTX_COMPACTIONS` | Concurrent L1 compactions per node (default: 2) |
 | `CELLOBJECTS_LTX_PAGED` | `1` (default): a takeover of a chain of at least `CELLOBJECTS_LTX_PAGED_MIN_MB` reads pages from the bucket on first use instead of a full download. Until the background fill completes, a page fault blocks the cell's isolate, so a large query can take minutes. Set `0` to download every chain. Set `0` on every node of a mixed fleet with a node before v0.4.1, which permanently refuses a paged cell. The `paged_gate` log event reports when paging turns on or off |
 | `CELLOBJECTS_LTX_PAGED_MIN_MB` | The chain size, in MiB, from which a restore pages (default: 256; `0` pages every chain) |
 | `CELLOBJECTS_LTX_HYDRATE_MBPS` | The background fill rate of a paged cell, in MiB per second, one cell at a time per node (default: 16; `0` keeps the cell sparse) |
 | `CELLOBJECTS_LTX_DURABILITY_TIMEOUT_SECS` | The budget for one durability proof, and for the final snapshot of a handoff (default: 10). A queued write waits at most six budgets. A slow store can need more |
-| `CELLOBJECTS_TOKIO_THREADS` | Host Tokio worker threads (default: the CPU count). The `host_runtime` log event at startup reports `worker_count` |
+| `CELLOBJECTS_TOKIO_THREADS` | The engine's worker threads (default: the CPU count, plus the most isolates one Worker may have but not over 64, so that requests that never end leave some). The `host_runtime` log event at startup reports `worker_count` |
 | `RUST_LOG` | The runtime log filter |
 
 An L1 compaction merges at most 256 source objects within a 64 MiB buffer.

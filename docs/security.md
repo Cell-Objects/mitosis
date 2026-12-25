@@ -184,6 +184,36 @@ secret. A holder of the bucket credentials controls the fleet. Give each
 credential access to one fleet bucket only, and rotate it after a suspected
 disclosure.
 
+Whoever holds these credentials can also read what every object has stored.
+`cellobjects cell show` makes that easy; it needs no node and leaves no line in
+the node's log. The database files that it opens were made by the application. It
+gives SQLite no other file and no write access, but it runs as you, with your
+environment. A service that opens the objects of applications it does not trust
+should start it as a user without other rights, with a memory limit and an
+environment that has only the bucket's settings.
+
+### Keep the bucket credentials out of the engine
+
+The node holds the bucket credentials, the operator token and the keys of remote
+R2 buckets in its environment. The engine, which runs the application code,
+gets only the variables it reads (`enginehost.Environment`; ledger 36.8), so
+none of these is in the engine's environment.
+
+On Linux the node also makes itself non-dumpable at start
+(`prctl(PR_SET_DUMPABLE, 0)`). Its `/proc/<pid>/environ`, `fd` and `mem` then
+belong to root, so a process of the same user, an engine whose code escaped V8
+included, cannot read the node's environment or memory. What stays readable:
+`stat`, `statm`, `status` and the task list, which the node's own memory
+sampler and tools such as `ps` use. The cost:
+
+- the node leaves no core dump;
+- reading its environment (`/proc/<pid>/environ`, as `check_egress.sh` does)
+  or attaching a debugger needs root or `CAP_SYS_PTRACE`.
+
+The engine itself stays dumpable, and the files its user can read (the dev
+store, `~/.aws`, the node's state directory) stay readable to it, until the
+sandbox phase (ledger 36.9).
+
 ## Cell ownership
 
 Each cell is a SQLite database with one writer. An ownership epoch fences each

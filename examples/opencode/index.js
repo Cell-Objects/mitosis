@@ -28,10 +28,6 @@ export class OpenCodeDO extends DurableObject {
         storage: this.ctx.storage,
       });
 
-      // The SDK resolves the model from its own provider registry. Report the
-      // resolution instead of a model this example names: a request for an
-      // unregistered provider falls back without an error, so a hardcoded name
-      // in the response would claim a model that never ran.
       const model = await check(
         "model.default",
         () => opencode.model.default(),
@@ -51,9 +47,6 @@ export class OpenCodeDO extends DurableObject {
         () => opencode.session.get({ sessionID: session.id }),
       );
 
-      // `prompt` only enqueues the message and returns before the model runs.
-      // `wait` blocks until the run completes, so a probe that stops at
-      // `prompt` reports success even when no model answers.
       await check(
         "session.prompt",
         () => opencode.session.prompt({ sessionID: session.id, text: PROMPT }),
@@ -106,9 +99,6 @@ function modelRef(model) {
   };
 }
 
-// An assistant reply is one entry of a `content` array that also carries
-// reasoning and tool parts. Join the text parts only, because a reasoning part
-// is present even when the model produced no answer.
 function assistantText(messages) {
   const rows = messages?.data ?? messages ?? [];
   for (const message of rows) {

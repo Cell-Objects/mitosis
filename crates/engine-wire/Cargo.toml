@@ -1,0 +1,25 @@
+[package]
+name = "cellobjects-engine-wire"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+build = "build.rs"
+
+[lib]
+path = "lib.rs"
+
+[features]
+conn = ["dep:tokio"]
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ["cfg(cellobjects_internal_tests)"]
+
+[dependencies]
+prost.workspace = true
+tokio = { workspace = true, optional = true, features = ["io-util", "net", "rt", "sync"] }
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true

@@ -3,9 +3,6 @@ import { PiHarness } from "agents/harness";
 import { Lifecycle } from "agents/lifecycle";
 import { createWorkersAI } from "agents/providers/pi";
 
-// The pi provider speaks OpenAI chat completions, so any endpoint with that
-// shape serves it: OpenRouter by default, or a local server through
-// PI_ENDPOINT.
 function createDirectAi(url, key) {
   return {
     async run(model, input, options) {

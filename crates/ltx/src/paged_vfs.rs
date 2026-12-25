@@ -1,37 +1,7 @@
-//! paged_vfs.rs — a SQLite VFS that faults main-db pages in from the bucket.
-//!
-//! The fault-in model of paged restore. The main db is a real local file
-//! that starts sparse, sized to the pinned cut. On a read of a page the
-//! local file does not hold yet, the VFS fetches that page's run from the
-//! bucket ([`PageSource`]), writes it into the local file, then lets SQLite
-//! read it normally. SQLite otherwise runs as usual over the local file —
-//! WAL, page-1 writes, checkpoint — and faulting is hydration.
-//!
-//! It is a thin wrapper over a base VFS (the host's named VFS, or SQLite's
-//! default): every method forwards, except the main db's `xRead`, which
-//! faults first, `xWrite` and `xTruncate`, which keep the hydration set
-//! honest, and `xOpen`, which sizes the sparse file. The invariants:
-//!
-//! - One registration serves one database. The hydration set is per
-//!   registration, shared by every connection to that file, so a checkpoint
-//!   or an earlier fault by one connection is never overwritten by another
-//!   connection re-faulting the older cut page.
-//! - A page is faulted at most once, and only when the local file does not
-//!   hold newer bytes: a page a connection wrote (a checkpoint) is marked
-//!   hydrated, and a run that arrives with a fault only fills pages not yet
-//!   hydrated.
-//! - A page absent from the cut past the commit reads as
-//!   the sparse file's zeros, and is marked resolved so it never faults again.
-//! - Pages truncated away are forgotten, so a later regrowth faults or
-//!   writes them afresh rather than trusting stale marks.
-//! - A registration serves one file, the cell's database; any other main
-//!   database opened by its name is a plain file, so no second sparse view
-//!   can mark the cell's hydration set for bytes the cell never received.
-//! - The fault runs on the calling thread and touches no runtime; a failure
-//!   surfaces to SQLite as `SQLITE_IOERR_READ` on that read.
-//! - Unregistering frees the registration; open files keep their own
-//!   references to the reader and the hydration set, and SQLite opens
-//!   nothing new through an unregistered VFS.
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
 
 use crate::ltx::lock_pgno;
 use crate::paged::PageSource;
@@ -43,15 +13,10 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-/// Type-erased page reader so one VFS registration can serve any client type.
 pub trait PageReader: Send + Sync {
     fn page_size(&self) -> u32;
     fn commit(&self) -> u32;
-    /// The cut's bytes for `pgno` and the pages stored right after it that
-    /// came along in the same read (first entry is `pgno`); empty if the cut
-    /// has no such page.
     fn read_run(&self, pgno: u32) -> crate::error::Result<Vec<(u32, Vec<u8>)>>;
-    /// Faults served so far, for the hydration count.
     fn faults(&self) -> u64 {
         0
     }
@@ -72,31 +37,49 @@ impl PageReader for PageSource {
     }
 }
 
-/// Per-registration state, hung off the VFS `pAppData`.
-struct VfsAppData {
-    base: *mut ffi::sqlite3_vfs,
-    /// The cell's database, as the base VFS spells it: the one file the
-    /// registration serves.
-    path: CString,
-    reader: Arc<dyn PageReader>,
-    /// Files open through this registration. Unregistering with files still
-    /// open used to free the VFS under them: the pager's close deletes the
-    /// WAL through `xDelete`, which reads `pAppData` of the freed struct.
-    /// The registration is freed by whichever comes last, the unregister or
-    /// the final close.
-    open_files: std::sync::atomic::AtomicUsize,
-    retired: std::sync::atomic::AtomicBool,
-    /// Pages whose newest bytes the local main-db file already holds, shared
-    /// by every connection opened through this registration. Per-connection
-    /// sets would let a later connection re-fault the older cut page over a
-    /// page another connection already checkpointed — silent data rollback.
-    /// One registration serves one database, so registration scope is
-    /// database scope.
-    hydrated: Arc<Mutex<HashSet<u32>>>,
+struct Held {
+    pages: HashSet<u32>, // SHIELD
+    of_the_cut: u32, // SHIELD
+    commit: u32, // SHIELD
+    lock: u32, // SHIELD
+} // SHIELD
+
+impl Held { // SHIELD
+    fn new(commit: u32, lock: u32) -> Self { // SHIELD
+        Self { // SHIELD
+            pages: HashSet::new(), // SHIELD
+            of_the_cut: 0, // SHIELD
+            commit, // SHIELD
+            lock, // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    fn contains(&self, pgno: &u32) -> bool { // SHIELD
+        self.pages.contains(pgno) // SHIELD
+    } // SHIELD
+
+    fn insert(&mut self, pgno: u32) { // SHIELD
+        if self.pages.insert(pgno) && pgno <= self.commit && pgno != self.lock { // SHIELD
+            self.of_the_cut += 1; // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    fn cut_off(&mut self, last: u32) { // SHIELD
+        self.pages.retain(|pgno| *pgno <= last); // SHIELD
+        let of_the_cut = |pgno: &&u32| **pgno <= self.commit && **pgno != self.lock; // SHIELD
+        self.of_the_cut = self.pages.iter().filter(of_the_cut).count() as u32; // SHIELD
+    }
 }
 
-/// Our `sqlite3_file` subclass: SQLite reads `methods` (first field); the rest is
-/// ours. `base` is the underlying VFS's file; `state` its fault-in bookkeeping.
+struct VfsAppData {
+    base: *mut ffi::sqlite3_vfs,
+    path: CString,
+    reader: Arc<dyn PageReader>,
+    open_files: std::sync::atomic::AtomicUsize,
+    retired: std::sync::atomic::AtomicBool,
+    hydrated: Arc<Mutex<Held>>, // SHIELD
+}
+
 #[repr(C)]
 struct PagedFile {
     methods: *const ffi::sqlite3_io_methods,
@@ -105,12 +88,9 @@ struct PagedFile {
 }
 
 struct FileState {
-    /// The registration, for the open-file count (see [`VfsAppData::open_files`]).
     vfs: *mut ffi::sqlite3_vfs,
-    /// `Some` only for the main db; other files (WAL, journal) forward untouched.
     reader: Option<Arc<dyn PageReader>>,
-    /// The registration's shared hydration set (see [`VfsAppData::hydrated`]).
-    hydrated: Arc<Mutex<HashSet<u32>>>,
+    hydrated: Arc<Mutex<Held>>, // SHIELD
     page_size: u32,
 }
 
@@ -123,11 +103,6 @@ unsafe fn base_methods(file: *mut ffi::sqlite3_file) -> *const ffi::sqlite3_io_m
     (*(*paged).base).pMethods
 }
 
-// ── file methods ────────────────────────────────────────────────────────────
-
-/// A panic here would unwind across `extern "C"` and abort the process; the
-/// fault path spawns threads and locks a mutex, both of which can panic.
-/// It is an I/O error to the query instead.
 unsafe extern "C" fn x_read(
     file: *mut ffi::sqlite3_file,
     buf: *mut c_void,
@@ -156,16 +131,8 @@ unsafe fn x_read_inner(
             if state.hydrated.lock().unwrap().contains(&pgno) {
                 continue;
             }
-            // The fetch runs without the lock, so a fault by one connection
-            // never stalls another's read of a hydrated page, and a
-            // background hydration step never stalls a foreground fault.
-            // Two faults of one run both fetch; the loser writes nothing.
             let run = match reader.read_run(pgno) {
                 Ok(run) => run,
-                // The fill can complete while this fetch is in flight, and
-                // then the owner's epoch GC may delete the objects the fetch
-                // reads. The page is in the local file by then; read it there
-                // instead of failing the query.
                 Err(_) if state.hydrated.lock().unwrap().contains(&pgno) => continue,
                 Err(_) => return ffi::SQLITE_IOERR_READ,
             };
@@ -173,12 +140,6 @@ unsafe fn x_read_inner(
             if hydrated.contains(&pgno) {
                 continue;
             }
-            // Absent in the cut. Past the commit (or the lock page) the
-            // sparse file's zeros stand; mark resolved so we do not re-fault.
-            // Inside it the map is broken — a plan starts with a snapshot,
-            // and a snapshot carries every page — and zeros would go out as
-            // data (a 2 GB opener two thirds holes, fleet 2026-09-02): fail
-            // the read instead.
             if run.is_empty() {
                 if pgno <= reader.commit() && pgno != lock_pgno(ps as u32) {
                     return ffi::SQLITE_IOERR_READ;
@@ -186,8 +147,6 @@ unsafe fn x_read_inner(
                 hydrated.insert(pgno);
                 continue;
             }
-            // Hydrate the whole run, except a page that already holds newer
-            // bytes (a checkpoint, or an earlier run) — the cut is older.
             for (pgno_, page) in run {
                 if pgno_ != pgno && hydrated.contains(&pgno_) {
                     continue;
@@ -217,9 +176,6 @@ unsafe extern "C" fn x_write(
     amt: c_int,
     ofst: ffi::sqlite3_int64,
 ) -> c_int {
-    // A write (e.g. a checkpoint) establishes the newest bytes for its pages, so
-    // mark them hydrated to keep a later read from faulting an older cut page
-    // over them.
     let paged = file as *mut PagedFile;
     let state = &*(*paged).state;
     if state.reader.is_some() {
@@ -229,10 +185,8 @@ unsafe extern "C" fn x_write(
         let mut hydrated = state.hydrated.lock().unwrap();
         let write = (*base_methods(file)).xWrite.unwrap();
         let rc = write((*paged).base, buf, amt, ofst);
-        // Only bytes that landed count: a mark on a failed write would turn
-        // the page into a hole the fault path never fills.
         if rc == ffi::SQLITE_OK {
-            hydrated.extend(first..=last);
+            (first..=last).for_each(|pgno| hydrated.insert(pgno)); // SHIELD
         }
         return rc;
     }
@@ -258,15 +212,12 @@ unsafe extern "C" fn x_close(file: *mut ffi::sqlite3_file) -> c_int {
     rc
 }
 
-/// Frees a registration's allocations: after its unregister, once no file
-/// is open through it.
 unsafe fn free_vfs(vfs: *mut ffi::sqlite3_vfs) {
     drop(Box::from_raw((*vfs).pAppData as *mut VfsAppData));
     drop(CString::from_raw((*vfs).zName as *mut c_char));
     drop(Box::from_raw(vfs));
 }
 
-/// Forward an io-method to the base file verbatim.
 macro_rules! forward_io {
     ($name:ident ( $($arg:ident : $ty:ty),* ) $(-> $ret:ty)? => $field:ident) => {
         unsafe extern "C" fn $name(file: *mut ffi::sqlite3_file $(, $arg: $ty)*) $(-> $ret)? {
@@ -278,15 +229,12 @@ macro_rules! forward_io {
 }
 
 unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> c_int {
-    // Pages past the new size are gone from the local file; drop their marks
-    // so a later regrowth faults or writes them afresh instead of reading
-    // the base file's zeros as hydrated data.
     let paged = file as *mut PagedFile;
     let state = &*(*paged).state;
     if state.reader.is_some() {
         let ps = state.page_size.max(1) as i64;
         let keep = ((size + ps - 1) / ps).max(0) as u32;
-        state.hydrated.lock().unwrap().retain(|pgno| *pgno <= keep);
+        state.hydrated.lock().unwrap().cut_off(keep); // SHIELD
     }
     let truncate = (*base_methods(file)).xTruncate.unwrap();
     truncate((*paged).base, size)
@@ -332,11 +280,6 @@ static PAGED_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xUnfetch: None,
 };
 
-// ── vfs methods ───────────────────────────────────────────────────────────────
-
-/// The path SQLite hands `xOpen` is the base VFS's full pathname (absolute,
-/// symlinks resolved on unix), so the registered path is spelled the same
-/// way, by the same VFS, before the comparison.
 unsafe fn full_pathname(base: *mut ffi::sqlite3_vfs, path: &Path) -> Option<CString> {
     let raw = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     let mut out = vec![0u8; (*base).mxPathname as usize + 1];
@@ -347,7 +290,6 @@ unsafe fn full_pathname(base: *mut ffi::sqlite3_vfs, path: &Path) -> Option<CStr
         out.len() as c_int,
         out.as_mut_ptr().cast(),
     );
-    // SQLITE_OK_SYMLINK (OK in the low byte) reports a resolved symlink.
     if rc & 0xff != ffi::SQLITE_OK {
         return None;
     }
@@ -363,7 +305,6 @@ unsafe extern "C" fn x_open(
 ) -> c_int {
     let app = &*((*vfs).pAppData as *mut VfsAppData);
     let base = app.base;
-    // A separate base file, sized as the base VFS expects.
     let base_file = ffi::sqlite3_malloc((*base).szOsFile) as *mut ffi::sqlite3_file;
     if base_file.is_null() {
         return ffi::SQLITE_NOMEM;
@@ -377,12 +318,6 @@ unsafe extern "C" fn x_open(
         return rc;
     }
 
-    // The registration serves one file: the cell's database. Any other
-    // main database opened by this VFS name (a backup destination, an
-    // inspection copy, a neighbour's file) is a plain file, because a second
-    // sparse view of the cut would share the hydration set and mark pages
-    // the cell's file never received, so the cell reads holes
-    // (CellObjectsPagedVfs.tla, `BreakSecondFileShares`).
     let is_cell = flags & ffi::SQLITE_OPEN_MAIN_DB != 0
         && !name.is_null()
         && CStr::from_ptr(name) == app.path.as_c_str();
@@ -404,12 +339,6 @@ unsafe extern "C" fn x_open(
     (*paged).base = base_file;
     (*paged).state = state;
 
-    // Size an EMPTY local main-db file to the cut so its logical size is
-    // right and un-faulted pages read as holes we intercept. A later open
-    // (the actor's connection, an alarm read) finds a file a checkpoint may
-    // have grown past the cut; sizing it again would cut those pages off
-    // while their hydration marks survive (CellObjectsPagedVfs.tla,
-    // `BreakOpenTruncates`).
     if is_cell {
         let methods = &*base_methods(file);
         let mut size: ffi::sqlite3_int64 = 0;
@@ -446,12 +375,8 @@ forward_vfs!(x_sleep(micros: c_int) -> c_int => xSleep);
 forward_vfs!(x_current_time(out: *mut f64) -> c_int => xCurrentTime);
 forward_vfs!(x_get_last_error(n: c_int, out: *mut c_char) -> c_int => xGetLastError);
 
-/// A process-unique suffix for each registration, so re-activations never
-/// collide on a name: SQLite finds a VFS by name, process-wide, and an
-/// unregistered name may still have files open through it.
 static REGISTRATION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// The next registration's name, unique in this process.
 pub fn next_registration_name() -> String {
     format!(
         "cellobjects-paged-{}",
@@ -459,14 +384,6 @@ pub fn next_registration_name() -> String {
     )
 }
 
-/// Registers a paged VFS named `name` that faults the main db's pages in from
-/// `reader`. cellobjects opens the cell's database through this VFS name. Call
-/// [`unregister_paged_vfs`] when the cell closes.
-///
-/// `base` names the VFS the paged one wraps; `None` is SQLite's default.
-/// cellobjects passes its own named VFS when it runs one, so the local file's I/O
-/// stays under that host's control — the deterministic simulation in
-/// particular, which cannot judge a crash image written past it.
 pub fn register_paged_vfs(
     name: &str,
     base: Option<&str>,
@@ -487,11 +404,12 @@ pub fn register_paged_vfs(
         let Some(path) = full_pathname(base, path) else {
             return Err(crate::error::Error::Other("paged vfs path".into()));
         };
+        let held = Held::new(reader.commit(), lock_pgno(reader.page_size())); // SHIELD
         let app = Box::into_raw(Box::new(VfsAppData {
             base,
             path,
             reader,
-            hydrated: Arc::new(Mutex::new(HashSet::new())),
+            hydrated: Arc::new(Mutex::new(held)), // SHIELD
             open_files: std::sync::atomic::AtomicUsize::new(0),
             retired: std::sync::atomic::AtomicBool::new(false),
         }));
@@ -529,14 +447,10 @@ pub fn register_paged_vfs(
     Ok(())
 }
 
-/// How much of the cut the cell's file holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hydration {
-    /// Pages of the cut the file holds (the lock page never counts).
     pub hydrated: u32,
-    /// Pages the cut has, less the lock page.
     pub total: u32,
-    /// Faults the registration served so far, foreground and background.
     pub faults: u64,
 }
 
@@ -546,7 +460,6 @@ impl Hydration {
     }
 }
 
-/// The registration's hydration count, or `None` for an unknown name.
 pub fn hydration(name: &str) -> Option<Hydration> {
     let cname = CString::new(name).ok()?;
     unsafe {
@@ -559,20 +472,13 @@ pub fn hydration(name: &str) -> Option<Hydration> {
         let lock = lock_pgno(app.reader.page_size());
         let hydrated = app.hydrated.lock().unwrap();
         Some(Hydration {
-            hydrated: (1..=commit)
-                .filter(|p| *p != lock && hydrated.contains(p))
-                .count() as u32,
+            hydrated: hydrated.of_the_cut, // SHIELD
             total: commit - u32::from(lock <= commit),
             faults: app.reader.faults(),
         })
     }
 }
 
-/// Faults the rest of the cut in, a run at a time, through the VFS's own
-/// read path: a connection on the cell's file whose reads are issued below
-/// the pager, so every page arrives the way a foreground fault brings it and
-/// nothing else changes. The caller paces the steps and stops them; a
-/// hydrated cell reads only its local file, and its faults are inert.
 pub struct Hydrator {
     conn: rusqlite::Connection,
     name: String,
@@ -594,9 +500,6 @@ impl Hydrator {
         })
     }
 
-    /// Faults in the next hole and the holes after it until at least `pages`
-    /// pages arrived (a fault brings a run, so one read can bring many) or
-    /// the cut is complete; returns the count afterwards.
     pub fn step(&mut self, pages: u32) -> crate::error::Result<Hydration> {
         let cname =
             CString::new(self.name.as_str()).map_err(|_| crate::error::Error::LTXCorrupted)?;
@@ -611,7 +514,6 @@ impl Hydrator {
             (page_size, commit, lock_pgno(page_size))
         };
         let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
-        // SAFETY: `conn` is open, and FILE_POINTER hands out its main file.
         let rc = unsafe {
             ffi::sqlite3_file_control(
                 self.conn.handle(),
@@ -626,10 +528,6 @@ impl Hydrator {
         let mut page = vec![0u8; page_size as usize];
         let gone = || crate::error::Error::Other("hydrator: vfs is gone".into());
         let start = hydration(&self.name).ok_or_else(gone)?.hydrated;
-        // The count is recomputed only after a read that faulted: a page the
-        // file already holds costs one set lookup, never a walk of the cut,
-        // or a whale's step would be quadratic in its pages (the fleet's fill
-        // made no progress in ten minutes).
         while self.cursor <= commit {
             let pgno = self.cursor;
             self.cursor += 1;
@@ -644,7 +542,6 @@ impl Hydrator {
             if held {
                 continue;
             }
-            // SAFETY: `file` is the live main file and `page` holds a page.
             let rc = unsafe {
                 let read = (*(*file).pMethods).xRead.expect("xRead");
                 read(
@@ -667,7 +564,6 @@ impl Hydrator {
     }
 }
 
-/// Unregisters and frees a paged VFS registered by [`register_paged_vfs`].
 pub fn unregister_paged_vfs(name: &str) -> crate::error::Result<()> {
     let cname = CString::new(name).map_err(|_| crate::error::Error::LTXCorrupted)?;
     unsafe {

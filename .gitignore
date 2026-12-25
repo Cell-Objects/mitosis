@@ -4,3 +4,12 @@
 .dev.vars
 node_modules/
 package-lock.json
+
+/go/cellobjects-node
+/go/cellobjects
+/go/wirebench
+/go/fingerprint
+/.claude/
+
+__pycache__/
+*.pyc

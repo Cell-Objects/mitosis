@@ -20,11 +20,9 @@ export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
     if (pathname.startsWith("/container/")) {
-      // One container per path: each name is its own object and process.
       return getContainer(env.MY_CONTAINER, pathname).fetch(request);
     }
     if (pathname.startsWith("/lb")) {
-      // Spread requests over three containers.
       const container = await getRandom(env.MY_CONTAINER, 3);
       return container.fetch(request);
     }

@@ -1,0 +1,26 @@
+[package]
+name = "cellobjects-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+
+[[bin]]
+name = "cellobjects-engine"
+path = "main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+cellobjects = { package = "cellobjects-engine-runtime", path = "runtime" }
+cellobjects-engine-wire = { path = "../engine-wire", features = ["conn"] }
+cellobjects-engine-logic.workspace = true
+cellobjects-ltx.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+prost.workspace = true
+rusqlite.workspace = true
+tikv-jemallocator.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true

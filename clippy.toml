@@ -1,5 +1,3 @@
-# The execution boundary must use cellobjects::asyncrt. Modules outside that boundary
-# carry an explicit lint allow.
 disallowed-methods = [
   { path = "tokio::spawn", reason = "use cellobjects::asyncrt::spawn inside the execution boundary" },
   { path = "tokio::runtime::Handle::spawn", reason = "use cellobjects::asyncrt::spawn inside the execution boundary" },
@@ -76,9 +74,6 @@ disallowed-methods = [
   { path = "tokio::fs::set_permissions", reason = "use the injected whole-node filesystem for cellobjects node storage" },
 ]
 
-# The cellobjects and cellobjects-ltx packages forbid these macros, so no module can lower
-# this policy. Clippy resolves imported and aliased macro calls in every
-# target that Cargo compiles for these packages.
 disallowed-macros = [
   { path = "tokio::select", reason = "use cellobjects::asyncrt::select! for fair polling or select_biased! with a site reason for source-order priority; production uses a process-seeded cyclic start, and simulation uses Domain-derived ordering" },
   { path = "std::println", reason = "use cellobjects::cli_output::Output for cellobjects stdout data and note! for human-readable stderr messages" },

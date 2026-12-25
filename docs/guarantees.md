@@ -15,12 +15,15 @@ a supervisor that restarts the process.
   write.
 - Ranged reads: a read must return the requested byte range and the bytes from
   that range.
-- For epoch GC (`CELLOBJECTS_LTX_RETENTION_SECS`) only, list-after-write consistency:
-  a listing after a successful write must include the written object. Amazon
-  S3, Cloudflare R2, Google Cloud Storage, and Azure Blob Storage provide it. A
-  Tigris Global or Dual-region bucket provides it only in the region of the
-  write, so do not enable epoch GC on one when fleet nodes are in more than one
-  region.
+- For the restore of a cell, for epoch GC and for the detection of a lost
+  ownership record, list-after-write consistency: a listing after a successful
+  write must include the written object. Amazon S3, Cloudflare R2, Google Cloud
+  Storage, and Azure Blob Storage provide it. A Tigris Global or Dual-region
+  bucket provides it only in the region of the write, so do not use
+  one when fleet nodes are in more than one region. On such a bucket, a node
+  outside the region of a cell's writes can list its LTX as empty and claim a
+  cell whose record was lost as new (the read-time and the claim-time checks,
+  ledger 35.51, both list); it never refuses a cell wrongly.
 
 The qualified stores are Amazon S3, Cloudflare R2, Tigris, Google Cloud Storage,
 and Azure Blob Storage. The release tests run against R2; the S3 path uses the
@@ -33,6 +36,11 @@ Backblaze B2, Hetzner Object Storage, and DigitalOcean Spaces do not implement
 the required conditional writes, so two nodes can own one cell on them. A store
 that accepts the conditional headers but ignores the condition fails late and
 silently, so run the storage test.
+
+Akamai (Linode) Object Storage compares the version tag of a conditional write
+without its quotes. Set `CELLOBJECTS_S3_UNQUOTED_IF_MATCH=1` on every node and
+for every command; without it the start check refuses the store, and for any
+other store it must stay unset. It is not qualified yet (D83).
 
 MinIO (the community edition) passes the storage test but is not qualified for
 production. RELEASE.2025-09-06T17-38-46Z answers the conditional create of an
@@ -84,6 +92,26 @@ with a restart policy, or Kubernetes. A node that loses its lease fences itself
 and exits, and without a restart the fleet loses that capacity. The supervisor
 must restart without an attempt limit and wait at least one lease lifetime
 between attempts.
+
+When memory runs out, Linux kills one process, and the node sees to it that
+this is almost always an engine and not the node
+(`CELLOBJECTS_ENGINE_OOM_SCORE_ADD`): the engine's applications pause for a
+moment, and the node keeps its lease. In two cases the node can still go
+first:
+
+- **The node has no room above it.** Linux adds the number to a process's share
+  of the memory, in thousandths, and takes 1000 at most. Kubernetes gives 1000
+  to the processes of a pod without a memory request, and almost that to a pod
+  with a small one, so there an engine is as likely as the node. The node warns
+  at its start (`engine_oom_score_cut`). Give the pod a memory request; a pod
+  whose requests equal its limits, for memory and CPU, leaves the most room.
+- **The node is much larger than its engines.** The default, 500, stands for half
+  of the memory, so a node that uses that much more than an engine goes first.
+
+systemd undoes all this unless the unit says
+`OOMPolicy=continue`, because by default it stops a whole unit as soon as one
+process of it was killed for memory. Kubernetes does the same to a container
+on cgroup v2 unless the kubelet runs with `singleProcessOOMKill`.
 
 ## The mechanism
 
@@ -172,6 +200,18 @@ An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or
 `storage.sync()`; cellobjects rejects output while a write cursor is unfinished.
 
+A transaction (`storage.transaction()`) can still be rolled back after something
+was said about it: when its callback throws, and when its object is ended in the
+middle of it (the CPU limit, an alarm's 15 minutes, a stop or a deploy, its own
+`ctx.abort()`). In both cases an output that the callback itself made, such as a
+`fetch` inside it, can have announced what is rolled back, as on Cloudflare
+(workerd does not hold outputs inside an explicit transaction). Only when the
+callback throws can the answer of another request whose work ran inside the
+transaction have done so too (D100). When the object is ended, that request gets
+an error, like every request of the object that is still under way: its answer
+is held back while the transaction is open, so nobody is told "saved" for what
+the end rolls back.
+
 ### The ensemble needs two nodes
 
 A node never counts itself as a follower, and one follower is enough, therefore
@@ -211,7 +251,31 @@ recovery requirement.
 Recovery has these limits:
 
 - A follower's HTTP error does not prove its data is absent, even when its
-  lease has expired, so persistent errors can block recovery and startup.
+  lease has expired, so persistent errors can block recovery and startup. The
+  error of the refused recovery names each such follower and what it waits for.
+- A follower that does not answer counts as gone once its lease ended three
+  lease lifetimes ago (30 seconds by default, at least 20) and the recovering
+  node has asked it every few seconds for as long without any answer. If no
+  other follower has the range, the acknowledged writes that only it held are
+  then given up, and a loss record in the bucket says so. Trouble of the
+  recovering node itself, such as no free file handle or a name server that
+  does not answer, never counts against the follower.
+- Before such a loss becomes final, the follower is asked one last time. What
+  is left is the moment between that question and one write to the bucket: a
+  follower that comes back in it is too late. A loss record names what was
+  given up, and the follower's own files stay on its disk until its fragment
+  collection removes them.
+- A follower is asked at the address its disk is at: the one in its lease, or
+  the one it wrote into its old lease before its own start recovered anything.
+  A follower of a version before this one writes none, and is not found until
+  its own start is over (see [Add nodes](README.md#add-nodes)).
+- A follower is its disk, not its name. Another disk under its name, another
+  node at its address, or an answer that is not signed is never its answer, and
+  never proves its writes gone: it counts as its silence, and after a grace of
+  silence the writes only it held are given up, with a loss record that names
+  its disk.
+  In Kubernetes, a pod behind a headless service has no name until it is
+  ready, and a starting node is not: set `publishNotReadyAddresses: true`.
 - A restarted follower cannot certify a range with a damaged batch or a gap
   until valid data covers it.
 - An older node's entries-only tail (`CLT1`) proves neither completeness nor
@@ -221,6 +285,22 @@ Recovery has these limits:
 - A torn batch with an unacknowledged write looks like damage after an
   acknowledgement, so the loss record can report an uncertified range when no
   acknowledged write is missing.
+
+How long the cells of a dead node can stay closed, counted from the end of its
+lease (10 seconds after its last renewal) and without the time for reading and
+uploading its log, with the default lease:
+
+| The followers of the dead node | Its cells open again |
+|---|---|
+| One with the whole range can be reached by every node | At the first request, and within 30 seconds without one |
+| It can be reached by some of the nodes only | After 30 seconds to about 3 minutes. 7 minutes at most, in a fleet of up to eight nodes, if the node that can reach it has tried before and failed |
+| All are gone for good | About 2 minutes after the last lease ended |
+| One goes down and comes back again and again | When it stays up long enough to answer. No acknowledged write is given up as long as it is up for three seconds at a time, at least every half minute |
+| One is there and cannot answer, or is live and no node reaches it, or its lease record is missing | Not until somebody helps. The log names it, and what it waits for |
+
+Nodes that cannot get on leave the recovery to each other in turn, so one that
+has no way to the follower does not hold up one that has. A dead node whose
+recovery waits does not hold up the recovery of another one.
 
 A restarting node serves authenticated follower seal and tail requests before
 its own predecessor recovery completes, so nodes that restart together can
@@ -237,41 +317,46 @@ default 1000), and the requests fail with a resolve error only after
 
 ### Epoch-chain restore
 
-A restore chains the epoch prefixes that contain LTX data, from the newest down
-to an epoch that opened with a whole-database snapshot. An epoch that paged in
-continues its predecessor from the cut it paged from, and a predecessor that
-does not end exactly at that cut is not part of the chain. A legacy
-`e<epoch>.seal.json` object does not limit the chain.
+Every save of a cell is one package in the bucket: the pages that it changed, as they
+are after it. A later package is laid over the earlier ones, and that gives the
+database. Each owner has a folder of its own, `cells/<cell>/ltx/e<epoch>/`, so a node
+that was fenced and wakes late writes where nobody reads.
 
-A paged cell reads no chain up front. It opens over a sparse local file, reads
-each page from the objects on first use, and fills the rest in the background; a
-filled cell reads only its local file. A chain smaller than
-`CELLOBJECTS_LTX_PAGED_MIN_MB` is downloaded whole.
+A folder begins with `note.json`. It lists the packages that make up the cell, in
+whatever folder they are, and it goes up before the folder's first package. So a cell
+that is opened again or moves sends only what is new, and no whole copy.
+
+A restore reads the note of the newest folder that has one, and the packages that came
+after it. If a save is missing, the cell does not open, and the log names the save: the
+node does not open a cell without a part of its data. Put the object back from the
+bucket's versions or a backup, and the cell opens again.
+
+A cell above `CELLOBJECTS_LTX_PAGED_MIN_MB` is read page by page. It opens over a
+sparse local file, reads each page from the objects on first use, and fills the rest in
+the background; a filled cell reads only its local file.
 
 ### Epoch GC
 
-When `CELLOBJECTS_LTX_RETENTION_SECS` is positive, the owner of a cell deletes the
-epoch prefixes that no restore reads, in both `CELLOBJECTS_DURABILITY` modes:
+The owner of a cell keeps its packages few, in both `CELLOBJECTS_DURABILITY` modes. It
+puts several in one when they are many, or when they lie in many folders:
 
-1. It builds the chain over every epoch prefix and continues only when the
-   newest epoch is its own. Its first object is then in the listing, so a later
-   owner restores from a base at the same epoch or higher.
-2. A paged cell waits until its local file is complete.
-3. It continues only when the ownership record names this node at this epoch.
-4. It writes `retired.json` with the base and deletes the prefixes below it,
-   keeping its own epoch, the one before, and each epoch younger than the
-   configured time.
+1. It writes the merged package to its disk and compares it, page by page, with what
+   the old ones give. It puts it into its own folder only when both are the same, and
+   reads it back.
+2. It deletes the packages that the cell does not need any more. Merged packages and whole
+   copies stay for 7 days after another took their place, and go only when the whole cell
+   was proven (`cellobjects cell fsck` does the same). The same calculation
+   decides for a restore and for a deletion. A cell that is read page by page waits
+   until its local file is complete.
+3. Before that it reads the ownership record, which must name this node at this epoch.
+4. When a whole older folder goes, it writes `retired.json` first.
 
-The order matters: otherwise a fenced owner could delete its successor's base.
-A late delete is safe because an epoch below the base never rejoins a chain.
-This relies on list-after-write consistency.
+The order matters: a later owner that took the cell before step 3 makes the deletion
+stop, and one that takes it after finds the merged package. This relies on
+list-after-write consistency.
 
-A fenced node can append an unacknowledged tail to an older prefix. After a
-snapshot successor, a later restore can expose that tail; this does not violate
-the contract, because a missing acknowledgement does not prove a write absent.
-After a paged successor, the chain clips the older prefix at the cut, and the
-takeover recovery gate seals the prior node-log session before the successor
-restores, so no write past the cut can be acknowledged.
+A fenced node can append an unacknowledged tail to its folder. Nobody reads it: the
+successor's note names the packages that count.
 
 ### Self-fencing
 

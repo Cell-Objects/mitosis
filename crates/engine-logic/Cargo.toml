@@ -1,0 +1,18 @@
+# Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+# Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+# only: see LICENSE at the top of the repository. The other lines stay under the
+# licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
+[package]
+name = "cellobjects-engine-logic" # SHIELD
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0 AND LicenseRef-PolyForm-Shield-1.0.0" # SHIELD
+
+[lib] # SHIELD
+path = "lib.rs"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ["cfg(cellobjects_internal_tests)"]

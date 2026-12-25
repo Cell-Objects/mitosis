@@ -1,0 +1,72 @@
+# Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+# Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+# only: see LICENSE at the top of the repository. The other lines stay under the
+# licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
+[package]
+name = "cellobjects-engine-runtime" # SHIELD
+version = "0.6.3"
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0 AND LicenseRef-PolyForm-Shield-1.0.0" # SHIELD
+
+
+[lib] # SHIELD
+name = "cellobjects"
+path = "lib.rs"
+
+[lints.clippy]
+disallowed_macros = "forbid"
+
+[features]
+default = ["trim-on-idle"]
+trim-on-idle = []
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+cbc.workspace = true
+ctr.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+cellobjects-engine-logic.workspace = true # SHIELD
+cellobjects-ltx.workspace = true # SHIELD
+encoding_rs.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+lol_html.workspace = true
+hmac.workspace = true
+md-5.workspace = true
+pbkdf2.workspace = true
+p256.workspace = true
+p384.workspace = true
+p521.workspace = true
+pkcs8.workspace = true
+crc.workspace = true
+dsa.workspace = true
+x25519-dalek.workspace = true
+rand.workspace = true
+regex.workspace = true
+rusqlite = { workspace = true, features = ["backup", "bundled", "hooks", "serialize"] }
+sqlite-vec.workspace = true
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tikv-jemalloc-ctl.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-stream.workspace = true
+tracing.workspace = true
+url.workspace = true
+urlpattern.workspace = true
+v8.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+nix.workspace = true

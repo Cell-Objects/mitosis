@@ -1,0 +1,1490 @@
+syntax = "proto3";
+
+package cellobjects.engine.v1;
+
+option go_package = "github.com/Cell-Objects/mitosis-go/go/internal/engine/wire;wire";
+
+message ToEngine {
+  fixed64 seq = 1;
+  string cell = 2;
+  uint64 epoch = 3;
+  uint64 req_id = 4;
+  fixed64 op = 5;
+
+  oneof msg {
+    Init init = 10;
+    LoadGeneration load_generation = 11;
+    AdoptGeneration adopt_generation = 12;
+    Capture capture = 13;
+    SetShedding set_shedding = 14;
+    Census census = 15;
+    Trim trim = 16;
+    FetchWorker fetch_worker = 17;
+    RpcWorker rpc_worker = 18;
+    QueueBatch queue_batch = 19;
+    SetFleetClock set_fleet_clock = 28;
+
+    OpenCapture open_capture = 30;
+    OpenCell open_cell = 31;
+    PublishCell publish_cell = 32;
+    ReleaseCell release_cell = 33;
+    Checkpoint checkpoint = 34;
+    Compare compare = 35;
+    RegisterPaged register_paged = 36;
+    PageRunReply page_run_reply = 37;
+    CloseCapture close_capture = 38;
+    UnregisterPaged unregister_paged = 39;
+
+    FetchCell fetch_cell = 50;
+    RpcCell rpc_cell = 51;
+    FireAlarm fire_alarm = 52;
+    WsOpen ws_open = 53;
+    WsIn ws_in = 54;
+    WsClosed ws_closed = 55;
+    Abort abort = 56;
+    WsAdopt ws_adopt = 57;
+    WsNote ws_note = 58;
+
+    HoldOutputReply hold_output_reply = 70;
+    FetchReply fetch_reply = 71;
+    DoCallReply do_call_reply = 72;
+    SvcCallReply svc_call_reply = 73;
+    SvcRpcReply svc_rpc_reply = 74;
+    AssetCallReply asset_call_reply = 75;
+    QueueDispatchReply queue_dispatch_reply = 76;
+    R2Reply r2_reply = 77;
+    KvBlobReply kv_blob_reply = 78;
+    TcpReply tcp_reply = 79;
+    ContainerReply container_reply = 80;
+    FacetReply facet_reply = 81;
+    WsConnectReply ws_connect_reply = 82;
+
+    StreamFrame stream = 100;
+
+    LaneCredit lane_credit = 101;
+  }
+}
+
+message FromEngine {
+  fixed64 seq = 1;
+  string cell = 2;
+  uint64 epoch = 3;
+  uint64 req_id = 4;
+  fixed64 op = 5;
+
+  oneof msg {
+    InitReply init_reply = 10;
+    LoadGenerationReply load_generation_reply = 11;
+    AdoptGenerationReply adopt_generation_reply = 12;
+    CaptureReply capture_reply = 13;
+    SetSheddingReply set_shedding_reply = 14;
+    CensusReply census_reply = 15;
+    TrimReply trim_reply = 16;
+    FetchWorkerReply fetch_worker_reply = 17;
+    RpcWorkerReply rpc_worker_reply = 18;
+    QueueBatchReply queue_batch_reply = 19;
+    SetFleetClockReply set_fleet_clock_reply = 28;
+
+    OpenCaptureReply open_capture_reply = 30;
+    OpenCellReply open_cell_reply = 31;
+    PublishCellReply publish_cell_reply = 32;
+    ReleaseCellReply release_cell_reply = 33;
+    CheckpointReply checkpoint_reply = 34;
+    CompareReply compare_reply = 35;
+    RegisterPagedReply register_paged_reply = 36;
+    PageRunRequest page_run_request = 37;
+    CloseCaptureReply close_capture_reply = 38;
+    UnregisterPagedReply unregister_paged_reply = 39;
+
+    FetchCellReply fetch_cell_reply = 50;
+    RpcCellReply rpc_cell_reply = 51;
+    FireAlarmReply fire_alarm_reply = 52;
+    WsOpenReply ws_open_reply = 53;
+    WsInReply ws_in_reply = 54;
+    WsClosedReply ws_closed_reply = 55;
+    WsAdoptReply ws_adopt_reply = 57;
+    WsNoteReply ws_note_reply = 58;
+
+    HoldOutput hold_output = 70;
+    Fetch fetch = 71;
+    DoCall do_call = 72;
+    SvcCall svc_call = 73;
+    SvcRpc svc_rpc = 74;
+    AssetCall asset_call = 75;
+    QueueDispatch queue_dispatch = 76;
+    R2Op r2 = 77;
+    KvBlob kv_blob = 78;
+    Tcp tcp = 79;
+    Container container = 80;
+    Facet facet = 81;
+    WsConnect ws_connect = 82;
+    CancelEgress cancel_egress = 83;
+
+    Answered answered = 90;
+    Retired retired = 91;
+    TurnReport turn_report = 92;
+    AlarmMoved alarm_moved = 93;
+    ArmWake arm_wake = 94;
+    WsOut ws_out = 95;
+    WsInStarted ws_in_started = 96;
+    CaptureDone capture_done = 97;
+    GenerationDrained generation_drained = 98;
+    EngineMem engine_mem = 99;
+
+    StreamFrame stream = 100;
+
+    LaneCredit lane_credit = 101;
+
+    PagedFilled paged_filled = 102;
+    WsState ws_state = 103;
+    WsAutoResponse ws_auto_response = 104;
+    ConsoleRecord console_record = 105;
+    CpuLimitHit cpu_limit_hit = 106;
+    WsTaken ws_taken = 107;
+  }
+}
+
+enum ErrorKind {
+  ERROR_KIND_UNSPECIFIED = 0;
+  ERROR_KIND_INTERNAL = 1;
+  ERROR_KIND_INVALID_ARGUMENT = 2;
+  ERROR_KIND_STALE_EPOCH = 3;
+  ERROR_KIND_NOT_FOUND = 4;
+  ERROR_KIND_CANCELLED = 5;
+  ERROR_KIND_HANDLER_FAILED = 6;
+  ERROR_KIND_BUDGET_EXCEEDED = 7;
+  ERROR_KIND_CPU_EXCEEDED = 8;
+  ERROR_KIND_MEMORY_EXCEEDED = 9;
+  ERROR_KIND_CELL_OVERLOADED = 10;
+  ERROR_KIND_NODE_FULL = 11;
+  ERROR_KIND_NODE_PRESSURED = 12;
+  ERROR_KIND_BUILD_FAILED = 13;
+  ERROR_KIND_SQLITE = 14;
+  ERROR_KIND_IO = 15;
+  ERROR_KIND_UNSUPPORTED = 16;
+  ERROR_KIND_GATE_REFUSED = 17;
+  ERROR_KIND_DURABILITY_UNPROVEN = 18;
+  ERROR_KIND_UPSTREAM = 19;
+  ERROR_KIND_EGRESS_DENIED = 20;
+  ERROR_KIND_NODE_UNAVAILABLE = 30;
+  ERROR_KIND_RESOLVE_FAILED = 31;
+  ERROR_KIND_ACQUIRE_FAILED = 32;
+  ERROR_KIND_RESTORE_FAILED = 33;
+  ERROR_KIND_RUNTIME_FAILED = 34;
+  ERROR_KIND_PUBLISH_FAILED = 35;
+  ERROR_KIND_NODE_FENCED = 36;
+  ERROR_KIND_PEER_INCOMPATIBLE = 37;
+  ERROR_KIND_CAPACITY_EXHAUSTED = 38;
+  ERROR_KIND_NOT_OWNER = 39;
+  ERROR_KIND_DISCONNECTED = 40;
+  ERROR_KIND_SHUTTING_DOWN = 41;
+  ERROR_KIND_SUBREQUEST_LIMIT = 42;
+  ERROR_KIND_NOT_BEGUN = 43;
+}
+
+message Error {
+  ErrorKind kind = 1;
+  string message = 2;
+}
+
+enum Channel {
+  CHANNEL_UNSPECIFIED = 0;
+  CHANNEL_RESPONSE = 1;
+  CHANNEL_FETCH = 2;
+  CHANNEL_WS_HIBERNATABLE = 3;
+  CHANNEL_WS_SELF = 4;
+  CHANNEL_SERVICE = 5;
+  CHANNEL_CELL_RPC = 6;
+  CHANNEL_R2 = 7;
+  CHANNEL_TCP = 8;
+  CHANNEL_QUEUE = 9;
+  CHANNEL_SYNC = 10;
+}
+
+message GatePositions {
+  optional uint64 write = 1;
+  optional uint64 observed = 2;
+}
+
+message Ticket {
+  uint64 id = 1;
+  Channel channel = 2;
+  GatePositions positions = 3;
+  optional uint64 sampled_epoch = 4;
+}
+
+message AlarmSnapshot {
+  optional int64 at_ms = 1;
+  AlarmSource source = 2;
+}
+
+message AlarmSource {
+  reserved 1, 2;
+  reserved "publication_epoch", "publication_sequence";
+  uint64 position = 3;
+}
+
+message Header {
+  string name = 1;
+  bytes value = 2;
+}
+
+message HttpRequestHead {
+  string method = 1;
+  string url = 2;
+  repeated Header headers = 3;
+}
+
+message HttpResponseHead {
+  uint32 status = 1;
+  repeated Header headers = 2;
+}
+
+message Body {
+  oneof kind {
+    bytes inline = 1;
+    uint64 stream = 2;
+  }
+}
+
+message SlabRef {
+  uint64 offset = 1;
+  uint32 len = 2;
+}
+
+message TraceContext {
+  bytes trace_id = 1;
+  bytes span_id = 2;
+  bool sampled = 3;
+}
+
+message CallOrder {
+  uint64 caller_req_id = 1;
+  string caller_cell = 2;
+  uint64 seq = 3;
+}
+
+message RpcData {
+  oneof kind {
+    string json = 1;
+    bytes v8 = 2;
+    uint64 v8_stream = 3;
+  }
+}
+
+message WsTarget {
+  uint64 id = 1;
+  string scope = 2;
+  optional uint64 tunnel = 3;
+  bool hibernatable = 4;
+}
+
+message WsUpgrade {
+  oneof kind {
+    WsTarget cell = 1;
+    uint64 worker_ws_id = 2;
+  }
+}
+
+message HttpResponse {
+  HttpResponseHead head = 1;
+  Body body = 2;
+  WsUpgrade websocket = 3;
+}
+
+message Entrypoint {
+  string name = 1;
+  bytes props = 2;
+}
+
+message RpcOperation {
+  repeated string path = 1;
+  oneof kind {
+    bool get = 2;
+    bytes call_args = 3;
+  }
+}
+
+enum QueueContentType {
+  QUEUE_CONTENT_TYPE_UNSPECIFIED = 0;
+  QUEUE_CONTENT_TYPE_TEXT = 1;
+  QUEUE_CONTENT_TYPE_BYTES = 2;
+  QUEUE_CONTENT_TYPE_JSON = 3;
+  QUEUE_CONTENT_TYPE_V8 = 4;
+}
+
+message QueueMessage {
+  string id = 1;
+  int64 timestamp_ms = 2;
+  bytes body = 3;
+  QueueContentType content_type = 4;
+  uint32 attempts = 5;
+}
+
+message QueueMetrics {
+  double backlog_count = 1;
+  double backlog_bytes = 2;
+  optional int64 oldest_message_timestamp_ms = 3;
+}
+
+message QueueMessages {
+  string queue = 1;
+  repeated QueueMessage messages = 2;
+  QueueMetrics metrics = 3;
+}
+
+message QueueLeaseRef {
+  string message_id = 1;
+  int64 seq = 2;
+  uint64 generation = 3;
+}
+
+message QueueRetryMessage {
+  string msg_id = 1;
+  optional int32 delay_seconds = 2;
+}
+
+message QueueDispatchResult {
+  bool exception = 1;
+  optional string exception_message = 2;
+  bool ack_all = 3;
+  bool retry_all = 4;
+  optional int32 retry_all_delay_seconds = 5;
+  repeated string explicit_acks = 6;
+  repeated QueueRetryMessage retry_messages = 7;
+}
+
+enum EngineClass {
+  ENGINE_CLASS_UNSPECIFIED = 0;
+  ENGINE_CLASS_DEDICATED = 1;
+  ENGINE_CLASS_SHARD = 2;
+}
+
+message Init {
+  uint32 protocol_version = 1;
+  string engine_id = 2;
+  EngineClass class = 3;
+  string data_dir = 4;
+  string node = 5;
+  string region = 6;
+  uint32 worker_threads = 7;
+  uint64 v8_heap_limit_bytes = 8;
+  uint64 external_memory_limit_bytes = 9;
+  uint64 sqlite_cache_bytes = 10;
+  uint64 handler_budget_ms = 11;
+  uint64 slab_region_bytes = 12;
+  uint32 slab_bytes = 13;
+  uint32 stream_window_bytes = 14;
+  bool sandboxed = 15;
+  uint64 first_ws_id = 16;
+  uint64 caller_waits_ms = 20;
+  uint64 nobody_waits_ms = 21;
+  repeated Setting settings = 22;
+}
+
+message Setting {
+  string name = 1;
+  string value = 2;
+}
+
+message InitReply {
+  Error error = 1;
+  uint32 protocol_version = 2;
+  string engine_version = 3;
+  uint32 pid = 4;
+}
+
+message Compat {
+  bool delete_all_deletes_alarm = 1;
+  bool js_rpc = 2;
+  bool fetcher_get_put_delete = 3;
+  bool sqlite_vec = 4;
+  bool websocket_standard_binary_type = 5;
+  bool queue_json_messages = 6;
+}
+
+message Binding {
+  string name = 1;
+  string value = 2;
+}
+
+message QueueBinding {
+  string environment = 1;
+  string queue = 2;
+  uint32 delivery_delay = 3;
+}
+
+message QueueConsumer {
+  string queue = 1;
+  uint32 max_batch_size = 2;
+  uint32 max_batch_timeout = 3;
+  uint32 max_retries = 4;
+  optional string dead_letter_queue = 5;
+  optional uint32 max_concurrency = 6;
+  optional uint32 retry_delay = 7;
+}
+
+message WorkflowBinding {
+  string environment = 1;
+  string workflow = 2;
+  string class = 3;
+}
+
+message Module {
+  string name = 1;
+  oneof source {
+    string text = 2;
+    string es_module = 3;
+    bytes wasm = 4;
+    SlabRef wasm_slab = 5;
+    ModuleStream stream = 6;
+  }
+}
+
+enum ModuleKind {
+  MODULE_KIND_UNSPECIFIED = 0;
+  MODULE_KIND_TEXT = 1;
+  MODULE_KIND_ES_MODULE = 2;
+  MODULE_KIND_WASM = 3;
+}
+
+message ModuleStream {
+  uint64 stream = 1;
+  ModuleKind kind = 2;
+}
+
+message Worker {
+  string tenant = 1;
+  string script_name = 2;
+  string src = 3;
+  repeated string do_classes = 4;
+  repeated Binding bindings = 5;
+  repeated Binding r2_bindings = 6;
+  repeated Binding d1_bindings = 7;
+  repeated Binding kv_bindings = 8;
+  repeated QueueBinding queue_bindings = 9;
+  repeated QueueConsumer queue_consumers = 10;
+  repeated WorkflowBinding workflow_bindings = 11;
+  repeated Binding vars = 12;
+  repeated Module modules = 13;
+  Compat compat = 14;
+  uint64 src_stream = 15;
+  repeated ServiceBinding services = 16;
+  string assets_binding = 17;
+  Limits limits = 21;
+  repeated string r2_remote_openers = 23;
+}
+
+message ServiceBinding {
+  string name = 1;
+  string script = 2;
+  optional string entrypoint = 3;
+  string props_json = 4;
+}
+
+message Limits {
+  optional uint64 cpu_ms = 1;
+  optional uint32 subrequests = 2;
+  optional uint64 wait_ms = 3;
+  optional uint64 background_ms = 4;
+  optional uint64 alarm_ms = 5;
+}
+
+message LoadGeneration {
+  uint64 generation = 1;
+  repeated Worker workers = 2;
+  string primary_script = 3;
+  string app = 4;
+}
+
+message LoadGenerationReply {
+  Error error = 1;
+}
+
+message AdoptGeneration {
+  uint64 generation = 1;
+}
+
+message AdoptGenerationReply {
+  Error error = 1;
+}
+
+message CaptureItem {
+  string cell = 1;
+  uint64 epoch = 2;
+  uint64 seq = 3;
+}
+
+message Capture {
+  repeated CaptureItem items = 1;
+}
+
+message LtxPos {
+  uint64 txid = 1;
+  uint64 post_apply_checksum = 2;
+}
+
+message CaptureReply {
+  Error error = 1;
+}
+
+message SetShedding {
+  bool shedding = 1;
+}
+
+message SetSheddingReply {
+  Error error = 1;
+}
+
+message SetFleetClock {
+  double earliest_ms = 1;
+  double earliest_at_boottime_ms = 2;
+  double latest_ms = 3;
+  double latest_at_boottime_ms = 4;
+  double drift_bound = 5;
+}
+
+message SetFleetClockReply {
+  Error error = 1;
+}
+
+message Census {}
+
+message PoolCensus {
+  string tenant = 1;
+  string script = 2;
+  uint64 generation = 3;
+  uint64 live = 4;
+  uint64 live_empty = 5;
+  uint64 retiring = 6;
+  uint64 freed = 7;
+  uint64 cells = 8;
+  uint64 requests = 9;
+  uint64 turns = 10;
+  uint64 heap_bytes = 11;
+  uint64 external_bytes = 12;
+  bool cell_pool = 13;
+}
+
+message CensusReply {
+  Error error = 1;
+  repeated PoolCensus pools = 2;
+}
+
+message Trim {}
+
+message TrimReply {
+  Error error = 1;
+  EngineMem mem = 2;
+}
+
+message FetchWorker {
+  uint64 generation = 1;
+  string tenant = 2;
+  string script = 3;
+  Entrypoint entrypoint = 4;
+  HttpRequestHead head = 5;
+  Body body = 6;
+  TraceContext parent = 7;
+}
+
+message FetchWorkerReply {
+  Error error = 1;
+  HttpResponse response = 2;
+}
+
+message RpcWorker {
+  uint64 generation = 1;
+  string tenant = 2;
+  string script = 3;
+  Entrypoint entrypoint = 4;
+  RpcOperation operation = 5;
+}
+
+message RpcWorkerReply {
+  Error error = 1;
+  bytes result = 2;
+}
+
+message QueueBatch {
+  uint64 generation = 1;
+  string tenant = 2;
+  string script = 3;
+  QueueMessages batch = 4;
+}
+
+message QueueBatchReply {
+  Error error = 1;
+  QueueDispatchResult result = 2;
+}
+
+message Continuation {
+  uint64 txid = 1;
+  uint32 commit = 2;
+  uint64 source_epoch = 3;
+}
+
+message OpenCapture {
+  string path = 1;
+  optional string vfs = 2;
+  optional uint32 truncate_threshold_pages = 3;
+  Continuation continuation = 4;
+}
+
+message OpenCaptureReply {
+  Error error = 1;
+  LtxPos seed_pos = 2;
+  AlarmSnapshot persisted_alarm = 3;
+  bool known = 4;
+}
+
+message CloseCapture {}
+
+message CloseCaptureReply {
+  Error error = 1;
+  LtxPos pos = 2;
+  bool known = 3;
+}
+
+message OpenCell {
+  string path = 1;
+  bool replicated_wake = 2;
+  optional string vfs = 3;
+  bool sqlite_vec = 4;
+  bool fresh = 5;
+  bool unreplicated = 6;
+  string app = 7;
+}
+
+message OpenCellReply {
+  Error error = 1;
+  uint64 heap_id = 2;
+  uint64 generation = 3;
+}
+
+message PublishCell {}
+
+message PublishCellReply {
+  Error error = 1;
+}
+
+enum StopKind {
+  STOP_KIND_UNSPECIFIED = 0;
+  STOP_KIND_EVICT = 1;
+  STOP_KIND_REBASE = 2;
+  STOP_KIND_CLOSE_IN_PLACE = 3;
+  STOP_KIND_DISCARD = 4;
+}
+
+message Stop {
+  StopKind kind = 1;
+  bool preserve_local = 2;
+}
+
+message Swap {}
+
+message ReleaseCell {
+  oneof mode {
+    Stop stop = 1;
+    Swap swap = 2;
+  }
+}
+
+message ReleaseCellReply {
+  Error error = 1;
+  optional uint64 final_position = 2;
+}
+
+enum CheckpointMode {
+  CHECKPOINT_MODE_UNSPECIFIED = 0;
+  CHECKPOINT_MODE_PASSIVE = 1;
+  CHECKPOINT_MODE_FULL = 2;
+  CHECKPOINT_MODE_RESTART = 3;
+  CHECKPOINT_MODE_TRUNCATE = 4;
+}
+
+message Checkpoint {
+  CheckpointMode mode = 1;
+}
+
+message CheckpointReply {
+  Error error = 1;
+  bool busy = 2;
+  uint32 wal_frames = 3;
+  uint32 checkpointed_frames = 4;
+}
+
+message Compare {}
+
+message CompareReply {
+  Error error = 1;
+  LtxPos pos = 2;
+  uint32 pages = 3;
+  bool skipped = 4;
+}
+
+message PageRun {
+  uint32 first_page = 1;
+  uint32 page_count = 2;
+  uint32 object = 3;
+  uint64 offset = 4;
+  uint64 len = 5;
+}
+
+message PagedObject {
+  string presigned_url = 1;
+  int64 expires_at_ms = 2;
+}
+
+message RegisterPaged {
+  string vfs = 1;
+  string path = 2;
+  uint32 page_size = 3;
+  uint32 commit = 4;
+  repeated PagedObject objects = 5;
+  repeated PageRun page_map = 6;
+  uint64 hydrate_bytes_per_second = 7;
+}
+
+message RegisterPagedReply {
+  Error error = 1;
+}
+
+message UnregisterPaged {
+  string vfs = 1;
+}
+
+message UnregisterPagedReply {
+  Error error = 1;
+}
+
+message PagedFilled {
+  string vfs = 1;
+}
+
+message PageRunRequest {
+  string vfs = 1;
+  repeated PageRun runs = 2;
+}
+
+message PageRunData {
+  oneof kind {
+    bytes inline = 1;
+    SlabRef slab = 2;
+  }
+}
+
+message PageRunReply {
+  Error error = 1;
+  repeated PageRunData runs = 2;
+}
+
+message FetchCell {
+  optional string name = 1;
+  HttpRequestHead head = 2;
+  Body body = 3;
+  CallOrder order = 4;
+  TraceContext parent = 5;
+}
+
+message FetchCellReply {
+  Error error = 1;
+  HttpResponse response = 2;
+  GatePositions positions = 3;
+}
+
+message RpcCell {
+  optional string name = 1;
+  string method = 2;
+  RpcData args = 3;
+}
+
+message RpcCellReply {
+  Error error = 1;
+  RpcData data = 2;
+  GatePositions positions = 3;
+}
+
+message FireAlarm {
+  int64 scheduled_ms = 1;
+  uint32 engine_deaths = 2;
+}
+
+message FireAlarmReply {
+  Error error = 1;
+  AlarmSnapshot alarm = 2;
+  GatePositions positions = 3;
+}
+
+message FacetSocketRef {
+  string stream = 1;
+  uint64 opening = 2;
+}
+
+message WsOpen {
+  uint64 ws_id = 1;
+  string protocol = 2;
+  FacetSocketRef facet = 3;
+}
+
+message WsOpenReply {
+  Error error = 1;
+  GatePositions positions = 2;
+}
+
+message WsStream {
+  uint64 stream = 1;
+  bool text = 2;
+}
+
+message WsIn {
+  uint64 ws_id = 1;
+  oneof data {
+    string text = 2;
+    bytes binary = 3;
+    WsStream large = 4;
+  }
+  FacetSocketRef facet = 5;
+  optional int64 auto_response_at_ms = 6;
+}
+
+message WsInReply {
+  Error error = 1;
+  GatePositions positions = 2;
+}
+
+message WsClosed {
+  uint64 ws_id = 1;
+  uint32 code = 2;
+  string reason = 3;
+  bool was_clean = 4;
+  FacetSocketRef facet = 5;
+  optional int64 auto_response_at_ms = 6;
+}
+
+message WsClosedReply {
+  Error error = 1;
+  GatePositions positions = 2;
+}
+
+enum AbortReason {
+  ABORT_REASON_UNSPECIFIED = 0;
+  ABORT_REASON_CALLER_ABORTED = 1;
+  ABORT_REASON_DISCONNECTED = 2;
+  ABORT_REASON_SHUTTING_DOWN = 3;
+}
+
+message Abort {
+  oneof target {
+    uint64 target_req_id = 1;
+    uint64 target_op = 2;
+  }
+  bool deliver_to_handler = 3;
+  AbortReason reason = 4;
+  string end = 5;
+}
+
+message Answered {
+  GatePositions positions = 1;
+}
+
+message Retired {}
+
+message TurnReport {
+  repeated Ticket tickets = 1;
+  repeated AlarmSnapshot alarm_moves = 2;
+  uint64 cpu_micros = 3;
+}
+
+message AlarmMoved {
+  AlarmSnapshot alarm = 1;
+}
+
+message ArmWake {
+  AlarmSnapshot alarm = 1;
+}
+
+message HoldOutput {
+  Ticket ticket = 1;
+}
+
+message HoldOutputReply {
+  Error error = 1;
+}
+
+message WsFrame {
+  uint64 ws_id = 1;
+  oneof kind {
+    string text = 2;
+    bytes binary = 3;
+    WsClose close = 4;
+    WsStream large = 6;
+  }
+  optional uint64 send_seq = 5;
+}
+
+message WsClose {
+  uint32 code = 1;
+  string reason = 2;
+}
+
+message WsOut {
+  repeated WsFrame frames = 1;
+  Ticket ticket = 2;
+  FacetSocketRef facet = 3;
+}
+
+message WsInStarted {}
+
+message WsTaken {
+  uint64 ws_id = 1;
+  uint64 messages = 2;
+}
+
+message WsState {
+  uint64 ws_id = 1;
+  repeated string tags = 2;
+  optional bytes attachment = 3;
+  bool hibernatable = 4;
+  Version version = 5;
+}
+
+message Version {
+  uint64 epoch = 1;
+  uint64 sequence = 2;
+}
+
+message WsAutoResponse {
+  optional string request = 1;
+  optional string response = 2;
+  Version version = 3;
+}
+
+message WsAdoptSocket {
+  uint64 ws_id = 1;
+  repeated string tags = 2;
+  optional bytes attachment = 3;
+  string protocol = 4;
+  optional int64 auto_response_at_ms = 5;
+  FacetSocketRef facet = 6;
+  bool close_sent = 7;
+}
+
+message WsAdopt {
+  repeated WsAdoptSocket sockets = 1;
+  WsAutoResponse auto_response = 2;
+}
+
+message WsAdoptReply {
+  Error error = 1;
+}
+
+message WsNote {
+  uint64 ws_id = 1;
+  optional int64 auto_response_at_ms = 2;
+  bool forget = 3;
+  uint64 version = 4;
+}
+
+message WsNoteReply {
+  Error error = 1;
+}
+
+message CaptureDone {
+  Error error = 1;
+  uint64 seq = 2;
+  LtxPos pos = 3;
+  uint64 min_txid = 4;
+  uint64 max_txid = 5;
+}
+
+message GenerationDrained {
+  uint64 generation = 1;
+}
+
+message EngineMem {
+  uint64 v8_heap_bytes = 1;
+  uint64 v8_external_bytes = 2;
+  uint64 allocated_bytes = 3;
+  uint64 allocator_slack_bytes = 4;
+  uint64 sqlite_cache_bytes = 5;
+  uint64 resident_bytes = 6;
+}
+
+enum ConsoleLevel {
+  CONSOLE_LEVEL_UNSPECIFIED = 0;
+  CONSOLE_LEVEL_DEBUG = 1;
+  CONSOLE_LEVEL_INFO = 2;
+  CONSOLE_LEVEL_WARN = 3;
+  CONSOLE_LEVEL_ERROR = 4;
+}
+
+message ConsoleRecord {
+  ConsoleLevel level = 1;
+  string text = 2;
+  int64 at_ms = 3;
+}
+
+enum InvocationKind {
+  INVOCATION_KIND_UNSPECIFIED = 0;
+  INVOCATION_KIND_FETCH = 1;
+  INVOCATION_KIND_RPC = 2;
+  INVOCATION_KIND_ALARM = 3;
+  INVOCATION_KIND_QUEUE = 4;
+  INVOCATION_KIND_WEBSOCKET = 5;
+  INVOCATION_KIND_BACKGROUND = 6;
+}
+
+message CpuLimitHit {
+  InvocationKind kind = 1;
+  string script = 2;
+  uint64 used_ms = 3;
+  uint64 limit_ms = 4;
+  string cell = 5;
+}
+
+message CancelEgress {
+  uint64 target_op = 1;
+  bool caller_gone = 2;
+}
+
+enum RedirectMode {
+  REDIRECT_MODE_UNSPECIFIED = 0;
+  REDIRECT_MODE_FOLLOW = 1;
+  REDIRECT_MODE_MANUAL = 2;
+  REDIRECT_MODE_ERROR = 3;
+}
+
+message Fetch {
+  Ticket ticket = 1;
+  HttpRequestHead head = 2;
+  Body body = 3;
+  RedirectMode redirect = 4;
+  optional uint32 redirects_left = 5;
+}
+
+message FetchReply {
+  Error error = 1;
+  HttpResponse response = 2;
+  uint32 redirects = 3;
+}
+
+message DoCall {
+  Ticket ticket = 1;
+  string scope = 2;
+  optional string name = 3;
+  oneof call {
+    DoFetch fetch = 4;
+    DoRpc rpc = 5;
+  }
+  bool deliver_abort_to_handler = 6;
+  CallOrder order = 7;
+  TraceContext parent = 8;
+}
+
+message DoFetch {
+  HttpRequestHead head = 1;
+  Body body = 2;
+}
+
+message DoRpc {
+  string method = 1;
+  RpcData args = 2;
+}
+
+message DoCallReply {
+  Error error = 1;
+  oneof result {
+    HttpResponse response = 2;
+    RpcData data = 3;
+  }
+}
+
+message SvcCall {
+  Ticket ticket = 1;
+  uint64 generation = 2;
+  string script = 3;
+  Entrypoint entrypoint = 4;
+  HttpRequestHead head = 5;
+  Body body = 6;
+}
+
+message SvcCallReply {
+  Error error = 1;
+  HttpResponse response = 2;
+}
+
+message SvcRpc {
+  Ticket ticket = 1;
+  uint64 generation = 2;
+  string script = 3;
+  Entrypoint entrypoint = 4;
+  RpcOperation operation = 5;
+}
+
+message SvcRpcReply {
+  Error error = 1;
+  bytes result = 2;
+}
+
+message AssetCall {
+  uint64 generation = 1;
+  string script = 2;
+  HttpRequestHead head = 3;
+}
+
+message AssetCallReply {
+  Error error = 1;
+  HttpResponse response = 2;
+}
+
+message QueueDispatch {
+  Ticket ticket = 1;
+  uint64 generation = 2;
+  string script = 3;
+  string lease_id = 4;
+  repeated QueueLeaseRef leases = 5;
+  QueueMessages batch = 6;
+}
+
+message QueueDispatchReply {
+  Error error = 1;
+}
+
+message R2Op {
+  Ticket ticket = 1;
+  string bucket = 2;
+  oneof op {
+    R2Head head = 3;
+    R2Get get = 4;
+    R2Put put = 5;
+    R2Delete delete = 6;
+    R2List list = 7;
+    R2MultipartBegin mp_begin = 8;
+    R2MultipartResume mp_resume = 9;
+    R2MultipartPart mp_part = 10;
+    R2MultipartComplete mp_complete = 11;
+    R2MultipartAbort mp_abort = 12;
+  }
+  R2RemoteBucket remote = 13;
+}
+
+message R2RemoteBucket {
+  string opener = 1;
+  string binding = 2;
+  string endpoint = 3;
+  string bucket = 4;
+  string region = 5;
+  string access_key_id = 6;
+  string secret_access_key = 7;
+}
+
+message R2Head {
+  string key = 1;
+}
+
+message R2Get {
+  string key = 1;
+  bytes options_json = 2;
+}
+
+message R2Put {
+  string key = 1;
+  Body body = 2;
+  bytes options_json = 3;
+}
+
+message R2Delete {
+  repeated string keys = 1;
+}
+
+message R2List {
+  bytes options_json = 1;
+}
+
+message R2MultipartBegin {
+  string key = 1;
+  bytes options_json = 2;
+}
+
+message R2MultipartResume {
+  string key = 1;
+  string upload_id = 2;
+}
+
+message R2MultipartPart {
+  string upload_id = 1;
+  uint32 part_number = 2;
+  Body body = 3;
+  string key = 4;
+}
+
+message R2MultipartComplete {
+  string upload_id = 1;
+  repeated uint32 part_numbers = 2;
+  string key = 3;
+}
+
+message R2MultipartAbort {
+  string upload_id = 1;
+  string key = 2;
+}
+
+message R2Reply {
+  Error error = 1;
+  bytes result_json = 2;
+  Body body = 3;
+}
+
+enum KvBlobMode {
+  KV_BLOB_MODE_UNSPECIFIED = 0;
+  KV_BLOB_MODE_PREPARE = 1;
+  KV_BLOB_MODE_GET = 2;
+  KV_BLOB_MODE_PUT = 3;
+  KV_BLOB_MODE_SWEEP = 4;
+}
+
+message KvBlob {
+  KvBlobMode mode = 1;
+  bytes request_json = 2;
+  Body value = 3;
+}
+
+message KvBlobReply {
+  Error error = 1;
+  oneof result {
+    Body bytes = 2;
+    bytes json = 3;
+  }
+}
+
+message Tcp {
+  Ticket ticket = 1;
+  oneof op {
+    TcpConnect connect = 2;
+    TcpStartTls start_tls = 3;
+    TcpShutdown shutdown = 4;
+    TcpClose close = 5;
+  }
+}
+
+message TcpConnect {
+  string hostname = 1;
+  uint32 port = 2;
+  bool secure = 3;
+  optional string expected_host = 4;
+  uint64 write_stream = 5;
+}
+
+message TcpStartTls {
+  uint64 socket = 1;
+  string host = 2;
+}
+
+message TcpShutdown {
+  uint64 socket = 1;
+}
+
+message TcpClose {
+  uint64 socket = 1;
+}
+
+message TcpReply {
+  Error error = 1;
+  uint64 socket = 2;
+  uint64 read_stream = 3;
+}
+
+message Container {
+  oneof op {
+    ContainerRunning running = 1;
+    ContainerAddress address = 2;
+    ContainerStart start = 3;
+    ContainerMonitor monitor = 4;
+    ContainerDestroy destroy = 5;
+    ContainerSignal signal = 6;
+    ContainerInactivity inactivity = 7;
+    ContainerExec exec = 8;
+    ContainerExecWait exec_wait = 9;
+    ContainerExecKill exec_kill = 10;
+    ContainerExecDrop exec_drop = 11;
+  }
+}
+
+message ContainerRunning {}
+
+message ContainerAddress {
+  uint32 port = 1;
+}
+
+message ContainerStart {
+  repeated string entrypoint = 1;
+  bool has_entrypoint = 2;
+  repeated Binding env = 3;
+  bool enable_internet = 4;
+  repeated Binding labels = 5;
+}
+
+message ContainerMonitor {}
+
+message ContainerDestroy {}
+
+message ContainerSignal {
+  uint32 signal = 1;
+}
+
+message ContainerInactivity {
+  double duration_ms = 1;
+}
+
+message ContainerExec {
+  repeated string cmd = 1;
+  repeated Binding env = 2;
+  optional string cwd = 3;
+  optional string user = 4;
+  bool combined = 5;
+  uint64 stdin_stream = 6;
+}
+
+message ContainerExecWait {
+  uint64 process = 1;
+}
+
+message ContainerExecKill {
+  uint64 process = 1;
+  uint32 signal = 2;
+}
+
+message ContainerExecDrop {
+  uint64 process = 1;
+}
+
+message ContainerReply {
+  Error error = 1;
+  bool running = 2;
+  string address = 3;
+  uint64 process = 4;
+  uint64 stdout_stream = 5;
+  uint64 stderr_stream = 6;
+  optional int32 exit_code = 7;
+}
+
+message Facet {
+  oneof op {
+    FacetOpen open = 1;
+    FacetDelete delete = 2;
+    FacetProve prove = 3;
+  }
+}
+
+message FacetOpen {
+  repeated string names = 1;
+}
+
+message FacetDelete {
+  repeated string names = 1;
+}
+
+message FacetProve {
+  string stream = 1;
+}
+
+message FacetReply {
+  Error error = 1;
+  string path = 2;
+  bool restored = 3;
+}
+
+message WsConnect {
+  uint64 ws_id = 1;
+  string url = 2;
+  repeated string protocols = 3;
+  repeated Header headers = 4;
+  bool want_response = 5;
+  WsTarget target = 6;
+}
+
+message WsConnectReply {
+  Error error = 1;
+  string protocol = 2;
+  HttpResponseHead response = 3;
+  Body body = 4;
+}
+
+enum StreamCode {
+  STREAM_CODE_UNSPECIFIED = 0;
+  STREAM_CODE_FINISHED = 1;
+  STREAM_CODE_CANCELLED = 2;
+  STREAM_CODE_EXPIRED = 3;
+  STREAM_CODE_CLOSED = 4;
+  STREAM_CODE_LIMIT = 5;
+  STREAM_CODE_UPSTREAM = 6;
+  STREAM_CODE_GATE_REFUSED = 7;
+  STREAM_CODE_REFUSED = 8;
+  STREAM_CODE_NOT_OWNER = 9;
+  STREAM_CODE_DISCONNECTED = 10;
+  STREAM_CODE_SHUTTING_DOWN = 11;
+  STREAM_CODE_LENGTH_MISMATCH = 12;
+}
+
+message StreamFrame {
+  uint64 handle = 1;
+  oneof frame {
+    StreamOpen open = 2;
+    StreamData data = 3;
+    StreamCredit credit = 4;
+    StreamEnd end = 5;
+    StreamReset reset = 6;
+    StreamCancel cancel = 7;
+    StreamTransfer transfer = 8;
+    StreamDone done = 9;
+  }
+}
+
+message StreamOpen {
+  optional uint64 length = 1;
+}
+
+message StreamData {
+  uint64 seq = 1;
+  oneof payload {
+    SlabRef slab = 2;
+    bytes inline = 3;
+  }
+  Ticket ticket = 4;
+}
+
+message StreamCredit {
+  uint32 bytes = 1;
+  optional uint64 reader_waits_at = 2;
+}
+
+message StreamEnd {
+  Ticket ticket = 1;
+}
+
+message StreamReset {
+  StreamCode code = 1;
+  string message = 2;
+}
+
+message StreamCancel {
+  StreamCode code = 1;
+}
+
+message StreamTransfer {
+  string cell = 1;
+  uint64 epoch = 2;
+  uint64 req_id = 3;
+}
+
+message StreamDone {}
+
+message LaneCredit {
+  repeated LaneReturn lanes = 1;
+}
+
+message LaneReturn {
+  string cell = 1;
+  uint64 bytes = 2;
+}

@@ -1,0 +1,247 @@
+package replicator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
+	"github.com/Cell-Objects/mitosis-go/go/internal/testhooks"
+)
+
+const finalBarrierTimeout = 10 * time.Second
+
+type Abandon struct{ requested atomic.Bool }
+
+func (a *Abandon) Request() { a.requested.Store(true) }
+
+func (a *Abandon) isRequested() bool { return a != nil && a.requested.Load() }
+
+var ErrAbandoned = errors.New("the eviction was abandoned: a request arrived before the cell was closed")
+
+func (r *Replicator) Evict(ctx context.Context, cell string, epoch uint64, preserveLocal bool, abandon *Abandon) (err error) {
+	ctx, span := callSpan(ctx, "evict", cell, epoch, func() any { return map[string]any{"preserve_local": preserveLocal} })
+	defer func() { endCall(span, func() any { return nil }, err) }()
+	key := cellKey{cell, epoch}
+	c := r.resident(key)
+	if c == nil {
+		return fmt.Errorf("%s: %w", key, errNotResident)
+	}
+	ctx, cancel := r.bind(ctx)
+	defer cancel()
+	startedMs := r.clock.MonoMs()
+	if abandon.isRequested() {
+		return fmt.Errorf("%s: %w", key, ErrAbandoned)
+	}
+
+	if c.compaction != nil {
+		defer c.compaction.pause()()
+	}
+	testhooks.Pause("evict.publishing", cell, nil)
+	r.compare(ctx, c)
+	if err := r.syncWait(ctx, key, milliseconds(r.config.DurabilityTimeoutMs)); err != nil {
+		return fmt.Errorf("final durability failed for %s: %w", key, err)
+	}
+	if !r.EpochReplicated(ctx, cell, epoch) {
+		return errNothingReplicated(key)
+	}
+	if err := ctx.Err(); err != nil {
+		return context.Cause(ctx)
+	}
+	if abandon.isRequested() {
+		return fmt.Errorf("%s: %w", key, ErrAbandoned)
+	}
+	r.log.Info("final durability barrier passed", "event", "eviction_durability_barrier",
+		"cell", cell, "epoch", epoch, "elapsed_ms", r.clock.MonoMs()-startedMs)
+	r.putHead(ctx, c)
+	r.remove(key, preserveLocal)
+	return nil
+}
+
+func (r *Replicator) Release(ctx context.Context, cell string, epoch uint64) (err error) {
+	ctx, span := callSpan(ctx, "release", cell, epoch, func() any { return nil })
+	defer func() { endCall(span, func() any { return nil }, err) }()
+	if c := r.resident(cellKey{cell, epoch}); c != nil {
+		r.compare(ctx, c)
+	}
+	if err := r.finalBarrier(ctx, cell, epoch); err != nil {
+		return err
+	}
+	if c := r.resident(cellKey{cell, epoch}); c != nil {
+		r.putHead(ctx, c)
+	}
+	r.remove(cellKey{cell, epoch}, true)
+	return nil
+}
+
+func (r *Replicator) compare(ctx context.Context, c *cell) {
+	if c.vfs != "" {
+		return
+	}
+	started := r.clock.MonoMs()
+	compared, err := r.engine.Compare(ctx, c.key.cell, c.key.epoch)
+	switch {
+	case err != nil:
+		r.log.Warn("a cell was not compared with its copy", "event", "copy_not_compared", "cell", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
+	case compared.Pages > 0:
+		r.log.Error("the copy of a cell differed from its database; the pages that differed are copied now",
+			"event", "copy_differed", "cell", c.key.cell, "epoch", c.key.epoch, "pages", compared.Pages)
+	case !compared.Skipped:
+		r.log.Info("a cell is the same as its copy", "event", "copy_compared", "cell", c.key.cell, "epoch", c.key.epoch, "ms", r.clock.MonoMs()-started)
+	}
+}
+
+func (r *Replicator) finalBarrier(ctx context.Context, cell string, epoch uint64) error {
+	key := cellKey{cell, epoch}
+	startedMs := r.clock.MonoMs()
+	if err := r.syncWait(ctx, key, finalBarrierTimeout); err != nil {
+		return fmt.Errorf("final durability failed for %s: %w", key, err)
+	}
+	r.log.Info("final durability barrier passed", "event", "final_durability_barrier",
+		"cell", cell, "epoch", epoch, "elapsed_ms", r.clock.MonoMs()-startedMs)
+	return nil
+}
+
+func (r *Replicator) CloseForReload(ctx context.Context, cell string, epoch uint64) (err error) {
+	ctx, span := callSpan(ctx, "close_for_reload", cell, epoch, func() any { return nil })
+	defer func() { endCall(span, func() any { return nil }, err) }()
+	if err := r.finalBarrier(ctx, cell, epoch); err != nil {
+		return err
+	}
+	key := cellKey{cell, epoch}
+	if c := r.resident(key); c != nil {
+		if err := r.begin(ctx, c); err != nil {
+			return err
+		}
+	}
+	c := r.take(key)
+	if c != nil && c.vfs != "" {
+		r.closeRemoved(c, false)
+		return nil
+	}
+	if c != nil {
+		if _, err := r.closeCapture(r.ctx, c); err != nil {
+			if errors.Is(err, ErrUnanswered) {
+				r.keepStopped(c, true)
+			}
+			return fmt.Errorf("close managed replica for %s: %w", key, err)
+		}
+	}
+	path := r.dbPath(key)
+	present, err := fileAt(path)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return fmt.Errorf("resident database is missing: %s", path)
+	}
+	return nil
+}
+
+func (r *Replicator) CloseInPlace(ctx context.Context, cell string, epoch uint64) (err error) {
+	ctx, span := callSpan(ctx, "close_in_place", cell, epoch, func() any { return nil })
+	defer func() { endCall(span, func() any { return nil }, err) }()
+	key := cellKey{cell, epoch}
+	done := make(chan error, 1)
+	if err := r.startClose(key, done); err != nil {
+		return err
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+func (r *Replicator) startClose(key cellKey, done chan<- error) error {
+	r.closeGate.Lock()
+	defer r.closeGate.Unlock()
+	c := r.take(key)
+	if c == nil {
+		r.stoppedMu.Lock()
+		stopped := r.stopped[key]
+		retry := stopped != nil && stopped.retry
+		r.stoppedMu.Unlock()
+		if stopped == nil {
+			done <- nil
+			return nil
+		}
+		if !retry {
+			return fmt.Errorf("the close of %s is incomplete; wait for it or finish the shutdown", key)
+		}
+		c = stopped.cell
+	}
+	r.keepStopped(c, false)
+	if !r.closeTasks.spawn(func() { done <- r.finishClose(c) }) {
+		r.keepStopped(c, true)
+		return fmt.Errorf("the close of %s was left to the shutdown", key)
+	}
+	return nil
+}
+
+func (r *Replicator) finishClose(c *cell) error {
+	_, err := r.closeCapture(r.ctx, c)
+	if errors.Is(err, ErrUnanswered) {
+		r.log.Warn("a cell's close got no answer", "cell", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
+		r.keepStopped(c, true)
+		return err
+	}
+	if err != nil {
+		r.log.Warn("close managed replica failed during removal", "cell", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
+	}
+	r.stoppedMu.Lock()
+	defer r.stoppedMu.Unlock()
+	if at := r.stopped[c.key]; at != nil && at.cell == c {
+		delete(r.stopped, c.key)
+	}
+	return nil
+}
+
+func (r *Replicator) keepStopped(c *cell, retry bool) {
+	r.stoppedMu.Lock()
+	defer r.stoppedMu.Unlock()
+	r.stopped[c.key] = &stoppedCell{c, retry}
+}
+
+func (r *Replicator) remove(key cellKey, preserve bool) {
+	if c := r.take(key); c != nil {
+		r.closeRemoved(c, preserve)
+	}
+}
+
+func (r *Replicator) closeRemoved(c *cell, preserve bool) (txid uint64, known bool) {
+	r.ledger.noteCovered(c.key, c.percellCoverage())
+	closed, err := r.closeCapture(r.ctx, c)
+	if errors.Is(err, ErrUnanswered) {
+		r.log.Warn("a cell's close got no answer; its files stay", "cell", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
+		r.keepStopped(c, true)
+		return 0, false
+	}
+	if err != nil {
+		r.log.Warn("close managed replica failed; discarding local snapshot", "cell", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
+		preserve = false
+	}
+	r.clearLocal(c, preserve && c.vfs == "" && closed.Known && closed.Sum != 0, closed)
+	return uint64(closed.TXID), closed.Known
+}
+
+func (r *Replicator) closeCapture(ctx context.Context, c *cell) (Closed, error) {
+	if c.compaction != nil {
+		c.compaction.cancel()
+	}
+	if err := c.lock.acquire(ctx); err != nil {
+		return Closed{}, fmt.Errorf("%w: %w", ErrUnanswered, err)
+	}
+	defer c.lock.release()
+	if c.closed {
+		return Closed{}, nil
+	}
+	closed, err := r.engine.Close(ctx, c.key.cell, c.key.epoch)
+	if !errors.Is(err, ErrUnanswered) {
+		c.closed = true
+	}
+	return closed, err
+}

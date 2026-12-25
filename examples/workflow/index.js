@@ -2,7 +2,6 @@ import { WorkflowEntrypoint } from "cloudflare:workers";
 
 export class ReportBuilder extends WorkflowEntrypoint {
   async run(event, step) {
-    // A completed step returns its stored result when the Workflow resumes.
     return await step.do("build report", async () => {
       const response = await fetch(event.payload.url);
       if (!response.ok) throw new Error(`source answered ${response.status}`);

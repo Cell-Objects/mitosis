@@ -1,14 +1,3 @@
-//! Byte-compatible LZ4 block compression for `superfly/ltx` v0.5.2.
-//!
-//! This is a Rust port of `pierrec/lz4` v4.1.23's fast block compressor.
-//! `superfly/ltx` uses that implementation, and valid LZ4 encoders can choose
-//! different matches. The ordinary `lz4_flex` encoder is format-compatible but
-//! does not produce the same bytes, so the LTX writer needs this small pinned
-//! implementation to preserve an exact-file compatibility contract.
-//!
-//! Copyright (c) 2015, Pierre Curto. The source is available under the BSD
-//! 3-Clause license. See `LICENSE.pierrec-lz4` in this crate.
-
 const MIN_MATCH: usize = 4;
 const WINDOW_LOG: usize = 16;
 const WINDOW_SIZE: usize = 1 << WINDOW_LOG;
@@ -17,7 +6,6 @@ const HASH_LOG: usize = 16;
 const HASH_SIZE: usize = 1 << HASH_LOG;
 const MATCH_FIND_LIMIT: usize = 10 + MIN_MATCH;
 
-/// The reusable state for the exact upstream fast compressor.
 pub(crate) struct Compressor {
     table: Vec<u16>,
     in_use: Vec<u32>,
@@ -33,8 +21,6 @@ impl Default for Compressor {
 }
 
 impl Compressor {
-    /// Compresses one independent block with the algorithm used by
-    /// `github.com/pierrec/lz4/v4@v4.1.23`.
     pub(crate) fn compress(&mut self, src: &[u8]) -> Vec<u8> {
         self.in_use.fill(0);
 

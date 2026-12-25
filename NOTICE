@@ -1,19 +1,36 @@
 Mitosis (cellobjects)
-Copyright 2026 Deno Land Inc.
-Modifications Copyright 2026 Reactive Technologies LLC
+Copyright 2026 Reactive Technologies LLC
+Copyright 2026 Deno Land Inc. (celld)
 
-Mitosis is a fork of celld v0.6.3 by Deno Land Inc.
-(https://github.com/denoland/celld). Reactive Technologies LLC renamed
-celld to cellobjects throughout, which changed every file that named it;
-the git history records each change.
+Required Notice: Copyright 2026 Reactive Technologies LLC (https://github.com/Cell-Objects/mitosis)
+
+Mitosis is under the PolyForm Shield License 1.0.0; see LICENSE.
+
+Mitosis began as a fork of celld v0.6.3 by Deno Land Inc.
+(https://github.com/denoland/celld), which is under the Apache License 2.0.
+celld's code is in these folders:
+
+  crates/engine/runtime   the JavaScript runtime on V8
+  crates/engine-logic     the rules that the runtime uses
+  crates/ltx              the copying of SQLite files
+  examples                the example applications
+
+celld's lines in them stay under the Apache License 2.0, of which each folder has
+a copy. Reactive Technologies LLC changed the files. In the first three folders,
+each line that is new or changed since the tag `rust-final` ends in "SHIELD", and what
+is new in it is under LICENSE only. The examples are under the Apache License 2.0
+as a whole. Outside these folders, parts of the Go node, of the command line and
+of the documentation are translated or adapted from celld, and were changed too.
 
 Mitosis includes changes adapted from Cello (https://github.com/ryuzcorp/cello),
-Copyright 2026 Ryuz Corp., also licensed under the Apache License 2.0;
-each such commit names the Cello change it came from.
+Copyright 2026 Ryuz Corp., also licensed under the Apache License 2.0.
 
-cellobjects is licensed under the Apache License 2.0; see LICENSE. Code adapted
-from Tokio is under the MIT License; see the header of
-crates/cellobjects/tokio_select.rs.
+Every version up to the tag `rust-final` is under the Apache License 2.0 as a
+whole.
+
+Code adapted from Tokio is under the MIT License. Its notice and those of other
+people's code are in THIRD-PARTY-NOTICES.txt, or, where that file is absent, at
+the head of the files themselves. third_party has its own licenses.
 
 Third-party software
 --------------------

@@ -1,0 +1,35 @@
+cellobjects r2 — read and write the objects behind an `r2_buckets` binding
+
+USAGE
+  cellobjects r2 get    <bucket-name> <key>    [fleet options]
+  cellobjects r2 head   <bucket-name> <key>    [--json] [fleet options]
+  cellobjects r2 put    <bucket-name> <key>    --path FILE | --pipe [put options]
+  cellobjects r2 delete <bucket-name> <key>... [fleet options]
+  cellobjects r2 list   <bucket-name>          [--prefix P] [listing options]
+
+The bucket name is the `bucket_name` from the project's `r2_buckets` entry,
+not the binding name. `get` writes the object to stdout as bytes, so an
+artifact comes back byte for byte.
+
+This command reads the fleet bucket directly and needs no running node, so
+a release pipeline can publish an object before it deploys the Worker.
+
+PUT OPTIONS
+{flags}
+
+LISTING OPTIONS (list)
+  --prefix P          list only the keys under this prefix
+{listing}
+
+FLEET OPTIONS
+{fleet}
+  --direct            an r2_remote_buckets binding's own bucket: --bucket
+                      and --endpoint on the command line (never from
+                      CELLOBJECTS_BUCKET / S3_ENDPOINT), AWS_* hold its key; keys
+                      at its root or its prefix, not under r2/<name>/. A
+                      bucket that holds a fleet is refused
+
+An object written here carries the same record as one a Worker writes:
+customMetadata, cacheExpiry and the checksums travel in a cellobjects envelope
+beside the five content headers. A copy made with another tool still reads
+through the binding, and its user metadata becomes its customMetadata.

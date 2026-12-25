@@ -1,0 +1,461 @@
+The notices of copyright and licence of this source code, and the files that
+each one is for. The files themselves carry none. A notice is about its author's
+part of a file; the licence of the whole is in LICENSE and NOTICE.
+
+==============================================================================
+
+Byte-compatible LZ4 block compression for `superfly/ltx` v0.5.2.
+
+This is a Rust port of `pierrec/lz4` v4.1.23's fast block compressor.
+`superfly/ltx` uses that implementation, and valid LZ4 encoders can choose
+different matches. The ordinary `lz4_flex` encoder is format-compatible but
+does not produce the same bytes, so the LTX writer needs this small pinned
+implementation to preserve an exact-file compatibility contract.
+
+Copyright (c) 2015, Pierre Curto. The source is available under the BSD
+3-Clause license. See `LICENSE.pierrec-lz4` in this crate.
+
+For:
+  crates/ltx/src/lz4_block.rs
+
+==============================================================================
+
+Copyright (c) 2017-2022 Cloudflare, Inc.
+Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
+    https://opensource.org/licenses/Apache-2.0
+
+Adapted from Deno and Node.js:
+Copyright 2018-2022 the Deno authors. All rights reserved. MIT license.
+
+Adapted from Node.js. Copyright Joyent, Inc. and other Node contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+For:
+  crates/engine/runtime/js/node_util.js
+
+==============================================================================
+
+Copyright (c) 2017-2022 Cloudflare, Inc.
+Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
+    https://opensource.org/licenses/Apache-2.0
+
+Adapted from Deno and Node.js:
+Copyright 2018-2022 the Deno authors. All rights reserved. MIT license.
+
+Adapted from Node.js. Copyright Joyent, Inc. and other Node contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+TODO(someday): Not current implementing parseFileMode
+
+For:
+  crates/engine/runtime/js/node_util.js
+
+==============================================================================
+
+Copyright (c) 2017-2022 Cloudflare, Inc.
+Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
+    https://opensource.org/licenses/Apache-2.0
+
+Adapted from Deno, Node.js and DefinitelyTyped:
+Copyright 2018-2022 the Deno authors. All rights reserved. MIT license.
+
+Adapted from Node.js. Copyright Joyent, Inc. and other Node contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+TODO: the following is adopted code, enabling linting one day
+eslint-disable
+import { ALL_PROPERTIES, ONLY_ENUMERABLE, getOwnNonIndexProperties } from "node-internal:internal_utils";
+Simplified assertions to avoid `Assertions require every name in the call target to be
+declared with an explicit type` TypeScript error
+
+For:
+  crates/engine/runtime/js/node_util.js
+
+==============================================================================
+
+Copyright (c) 2017-2022 Cloudflare, Inc.
+Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
+    https://opensource.org/licenses/Apache-2.0
+
+Adapted from Node.js. Copyright Joyent, Inc. and other Node contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+TODO: the following is adopted code, enabling linting one day
+eslint-disable
+
+For:
+  crates/engine/runtime/js/node_util.js
+
+==============================================================================
+
+Copyright (c) 2017-2023 Cloudflare, Inc.
+Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
+    https://opensource.org/licenses/Apache-2.0
+
+Copyright Joyent, Inc. and other Node contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+TODO: the following is adopted code, enabling linting one day
+eslint-disable
+
+For:
+  crates/engine/runtime/js/node_util.js
+
+==============================================================================
+
+Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
+For:
+  crates/engine-logic/alarm.rs
+  crates/engine-logic/cron.rs
+  crates/engine-logic/gate.rs
+  crates/engine-logic/isolate.rs
+  crates/engine-logic/kv.rs
+  crates/engine-logic/lib.rs
+  crates/engine-logic/peer.rs
+  crates/engine-logic/queue.rs
+  crates/engine-logic/sqlite.rs
+  crates/engine-logic/sweep.rs
+  crates/engine-logic/types.rs
+  crates/engine-logic/wake.rs
+  crates/engine/runtime/asyncrt.rs
+  crates/engine/runtime/cell_runtime.rs
+  crates/engine/runtime/engine_api.rs
+  crates/engine/runtime/env_vars.rs
+  crates/engine/runtime/fleet_clock.rs
+  crates/engine/runtime/generation.rs
+  crates/engine/runtime/host_channels.rs
+  crates/engine/runtime/host_services.rs
+  crates/engine/runtime/http_streams.rs
+  crates/engine/runtime/js.rs
+  crates/engine/runtime/js/app_start.rs
+  crates/engine/runtime/js/bootstrap.rs
+  crates/engine/runtime/js/crypto.rs
+  crates/engine/runtime/js/input_gate_lifecycle.rs
+  crates/engine/runtime/js/modules.rs
+  crates/engine/runtime/js/r2_ops.rs
+  crates/engine/runtime/js/sections.rs
+  crates/engine/runtime/js/services/kv.js
+  crates/engine/runtime/js/storage_ops.rs
+  crates/engine/runtime/js/turn_watch.rs
+  crates/engine/runtime/js/v8_strings.rs
+  crates/engine/runtime/js/websocket.rs
+  crates/engine/runtime/js/zlib.rs
+  crates/engine/runtime/kv_blob.rs
+  crates/engine/runtime/lib.rs
+  crates/engine/runtime/memory.rs
+  crates/engine/runtime/pool.rs
+  crates/engine/runtime/queue_batching.rs
+  crates/engine/runtime/queue_policy.rs
+  crates/engine/runtime/reserved.rs
+  crates/engine/runtime/runtime.rs
+  crates/engine/runtime/runtime_engine.rs
+  crates/engine/runtime/storage.rs
+  crates/engine/runtime/telemetry.rs
+  crates/engine/runtime/wake_entry.rs
+  crates/engine/runtime/ws_registry.rs
+  crates/ltx/src/save_position.rs
+
+==============================================================================
+
+Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
+This file is substantially adapted from Tokio 1.53.1
+tokio/src/macros/select.rs, which carries this license:
+
+MIT License
+
+Copyright (c) Tokio Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+For:
+  crates/engine/runtime/tokio_select.rs
+
+==============================================================================
+
+Entrypoint of a Python Worker bundle built by `cellobjects deploy`.
+
+Adapted from workerd at commit da46ad950c54b19158c5ea5cb997a9727491ca17
+(v1.20260926.1): src/pyodide/python-entrypoint-helper.ts. Copyright (c)
+2026 Cloudflare, Inc. (Apache-2.0). As there, the default export is a
+WorkerEntrypoint class whose constructor creates one instance of the Python
+`Default` class per invocation, `fetch` calls it with the SDK's RPC
+conversions, and a Python awaitable given to waitUntil is kept alive
+until it settles. Changed for cellobjects: the interpreter comes from the
+upstream Pyodide loader, and only `fetch` is dispatched.
+
+cellobjects cannot evaluate an asynchronous module top level, so the interpreter
+starts on the first invocation of the isolate instead of at load. Every
+concurrent first invocation shares that one start. A failed start is kept:
+the interpreter is never started twice in one isolate, so a callback of an
+earlier interpreter can never reach a later one.
+
+For:
+  go/internal/deploy/python/worker.js
+
+==============================================================================
+
+Python side of the cellobjects Python Worker entrypoint.
+
+Adapted from workerd at commit da46ad950c54b19158c5ea5cb997a9727491ca17
+(v1.20260926.1): src/pyodide/internal/setup_python_search_path.py and
+`wrapper_func` in src/pyodide/internal/introspection.py. Copyright (c)
+2017-2026 Cloudflare, Inc. (Apache-2.0). Changed for cellobjects: one module, the
+workerd session paths set up here, and no signal or snapshot handling.
+
+The same application sees the same `sys.path` and the same argument and
+result conversions on both runtimes. The `workers` package is the
+application's vendored SDK.
+
+For:
+  go/internal/deploy/python/worker.py
+
+==============================================================================
+
+Regex used for ansi escape code splitting
+Adopted from https://github.com/chalk/ansi-regex/blob/HEAD/index.js
+License: MIT, authors: @sindresorhus, Qix-, arjunmehta and LitoMore
+Matches all ansi escape code sequences in a string
+
+For:
+  crates/engine/runtime/js/node_util.js
+
+==============================================================================
+
+cellobjects-ltx: in-process SQLite→object-store replication for cellobjects.
+
+Vendored 2026-08-03 from rustyriver (github.com/mikenomitch/rustyriver,
+Apache-2.0), itself a Rust reimplementation of Litestream v0.5
+(github.com/benbjohnson/litestream, Apache-2.0) and the LTX format
+(github.com/superfly/ltx, Apache-2.0). See README.md. cellobjects owns and evolves
+this snapshot; it does not track an upstream branch. It serves cellobjects's RPO=0
+durability goal for every cell write.
+
+For:
+  crates/ltx/Cargo.toml
+
+==============================================================================
+
+node:buffer for Cells.
+
+Compiled lazily: as a LAZY_GLOBALS entry (first read of `Buffer`) and as
+the LAZY_MODULES source for `node:buffer`, so an isolate that never
+touches Buffer pays nothing at boot. The script is self-guarded on
+`__buffer` because both seams can run it; `globalThis.Buffer` itself is
+defined by the lazy-global machinery, never assigned here.
+
+Node's Buffer is part of Cloudflare's nodejs_compat contract and is
+used at module scope by undici/pi-agent. Keep it Uint8Array-backed so
+Web APIs accept it naturally. Encoding, validation, and error-code
+semantics follow Node's lib/buffer.js, with the argument dances
+adapted from Deno's ext/node/polyfills/internal/buffer.mjs (MIT).
+
+For:
+  crates/engine/runtime/js/node_buffer.js
+
+==============================================================================
+
+node:crypto for cellobjects -- a port of Workerd's implementation at commit
+191a27f941300dd8956f2afeb66c10a651108c0b. Copyright (c) 2017-2022
+Cloudflare, Inc. (Apache-2.0), itself adapted from Node.js (Joyent and
+Node.js contributors, MIT). Ported files:
+
+  src/node/crypto.ts                      (module surface, constants)
+  src/node/internal/crypto_hash.ts        (Hash / Hmac / hash())
+  src/node/internal/crypto_keys.ts        (KeyObject family; secret keys)
+  src/node/internal/crypto_pbkdf2.ts
+  src/node/internal/crypto_hkdf.ts
+  src/node/internal/crypto_random.ts
+  src/node/internal/crypto_util.ts
+  src/node/internal/validators.ts, internal_errors.ts (subsets)
+
+Types are stripped; the C++ `node-internal:crypto` builtin maps onto the
+$$digest / $$hmacSign / $$pbkdf2 / $$hkdf / $$randomValues /
+$$timingSafeEqual host ops, with hash state buffered on the JS side (digest
+runs once, at finalization).
+checkPrime/generatePrime are pure-JS BigInt Miller-Rabin, mirroring
+Workerd's src/workerd/api/crypto/prime.c++ semantics (8192-bit cap, the
+{12,11}/{24,23}/{60,59} add/rem allowlist, top-two-bits-set candidates).
+Asymmetric key parsing/generation (PEM/DER/JWK) is not implemented; those
+entry points validate their arguments like Workerd, then throw.
+
+Injected lazily into the generated stub module, so an isolate that never
+imports node:crypto pays nothing.
+
+For:
+  crates/engine/runtime/js/node_crypto.js
+
+==============================================================================
+
+node:events for Cells.
+
+Injected lazily into the generated stub module, so an isolate that never
+imports it pays nothing. Bundles reach for EventEmitter at module scope, so
+a pass-through proxy silently breaks them: `on()` would appear to register
+a handler that never fires.
+
+Ported from Workerd's `src/node/internal/events.ts` (Apache-2.0), itself
+adapted from Node.js (Joyent/Node contributors, MIT) -- including the
+Node-compatible `_events` / `_eventsCount` / `_maxListeners` internals and
+the single-listener (bare function, no array) representation, which real
+bundles poke at.
+
+For:
+  crates/engine/runtime/js/node_events.js
+
+==============================================================================
+
+node:os for cellobjects -- a port of Workerd's deterministic Workers shim.
+Copyright (c) 2017-2022 Cloudflare, Inc. (Apache-2.0).
+
+A Worker cannot observe its host operating system. These values describe
+the stable POSIX-shaped Workers environment instead. `/tmp/` names the
+Cloudflare-compatible temporary directory, but this module does not create
+a filesystem; node:fs remains a separate compatibility boundary.
+
+Injected lazily, so an isolate that never imports node:os pays nothing.
+
+For:
+  crates/engine/runtime/js/node_os.js
+
+==============================================================================
+
+node:path for Cells.
+
+Injected lazily into the generated stub module, so an isolate that never
+imports it pays nothing.
+
+Ported from Workerd's `src/node/internal/internal_path.ts` (Apache-2.0),
+itself adapted from Node.js (Joyent/Node contributors, MIT), with types
+stripped. The `node-internal:constants` / `node-internal:validators`
+imports are inlined below; everything else is verbatim.
+
+For:
+  crates/engine/runtime/js/node_path.js
+
+==============================================================================
+
+node:stream for cellobjects. Copyright Joyent, Inc., Node.js contributors, and
+the Deno authors (MIT) -- readable-stream@4.2.0 (MIT, Node.js contributors),
+via the esbuild bundle Deno ships as ext/node/polyfills/_stream.mjs (MIT,
+the Deno authors). Workerd's node:stream at commit
+191a27f941300dd8956f2afeb66c10a651108c0b is the same Readable/Writable/
+Duplex/Transform/PassThrough port; the bundle form is terser to embed, so
+it is vendored verbatim between the "esm.sh bundle" markers below, with
+the bundle's external imports (process, buffer, events, string_decoder,
+util helpers, node error classes) mapped onto Cells' own seams in the
+header. Comment-only lines were rewrapped to 80 columns; the single code
+change (Duplex.prototype.destroy, matching Workerd) is marked inline.
+
+Also defines stream/promises, stream/web (re-exporting the global web
+stream classes lazily, so importing node:stream alone does not force
+them), and stream/consumers.
+
+Injected lazily into the generated stub module, so an isolate that never
+imports node:stream pays nothing.
+
+For:
+  crates/engine/runtime/js/node_stream.js

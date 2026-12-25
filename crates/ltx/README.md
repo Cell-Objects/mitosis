@@ -1,19 +1,23 @@
 # cellobjects-ltx
 
-`cellobjects-ltx` is cellobjects's in-process SQLite replication library. It captures
-committed WAL data as L0 LTX segments and reports the captured position. The
-crate can write segments to a filesystem or an object store. It can restore a
-database, compact levels, create a snapshot, and read segments from bundle
-objects. It can also open a database by paging: a fault-in SQLite VFS reads
-each page from the segments on first use, through a page map built from the
-segments' own page indexes, and a paged epoch continues the chain it paged
-from.
+`cellobjects-ltx` is the cell engine's side of cellobjects's SQLite
+replication. It captures committed WAL data as L0 LTX segments and reports the
+captured position, and it opens a database by paging: a fault-in SQLite VFS
+reads each page on first use from the frames the engine is handed.
+
+Uploading segments, compacting levels, restoring and snapshotting are the Go
+node's (`go/internal/replica`). The Rust replica, compactor, object-store and
+file clients and bundle reader that did them for the old Rust node were
+deleted in Phase 5 (`docs/phase5-cleanup.md`); they are at the git ref
+`rust-node-final`.
 
 cellobjects uses this library inside a larger durability protocol. The output gate,
 epoch fencing, replicated node log, and takeover recovery enforce the write
 acknowledgement contract.
 
 ## Provenance and attribution
+
+What Litestream has fixed since, and which of it is here, is in `UPSTREAM.md`.
 
 Seeded on 2026-08-03 from a read-only snapshot of rustyriver
 (https://github.com/mikenomitch/rustyriver), a from-scratch Rust
@@ -45,7 +49,7 @@ stamping that epoch into the LTX prefix; a lease file under the replica prefix
 would be a second, competing layer. Upstream's own leaser is unwired for the
 same reason. Recover it from git if a future design needs it.
 
-The full Apache License, Version 2.0 text is in [LICENSE](LICENSE). The full
+The full Apache License, Version 2.0 text is in [LICENSE-APACHE](LICENSE-APACHE). The full
 BSD 3-Clause License text is in
 [LICENSE.pierrec-lz4](LICENSE.pierrec-lz4).
 

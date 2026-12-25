@@ -1,4 +1,7 @@
-//! Streaming LTX v0.5.2 encoder and backward-compatible decoder.
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
 
 use crate::error::{Error, Result};
 use crate::ltx::{
@@ -246,9 +249,6 @@ impl<W: Write> Encoder<W> {
                     return Err(Error::LTXCorrupted);
                 }
                 self.write_hashed(&page.marshal())?;
-                // The pre-v0.5.2 Go encoder uses independent 64 KiB blocks and
-                // writes a content checksum. Litestream's legacy decoder expects
-                // the resulting eight-byte frame trailer (end mark + checksum).
                 let frame_info = lz4_flex::frame::FrameInfo::new()
                     .block_size(lz4_flex::frame::BlockSize::Max64KB)
                     .block_mode(lz4_flex::frame::BlockMode::Independent)
@@ -321,11 +321,6 @@ fn verify_page_index(bytes: &[u8]) -> Result<()> {
     decode_page_index(bytes).map(|_| ())
 }
 
-/// Decodes a page index into its `(pgno, frame_offset, frame_size)` entries.
-/// The index is varint triples terminated by a `pgno == 0` marker; each entry
-/// locates one page's whole frame (header plus LZ4 body) at `frame_offset` in
-/// the file, `frame_size` bytes long. Paged restore builds its page map from
-/// these, so it can range-read one frame without the object.
 pub(crate) fn decode_page_index(bytes: &[u8]) -> Result<Vec<(u32, u64, u64)>> {
     let mut position = 0;
     let mut entries = Vec::new();
@@ -344,14 +339,6 @@ pub(crate) fn decode_page_index(bytes: &[u8]) -> Result<Vec<(u32, u64, u64)>> {
     Ok(entries)
 }
 
-/// Decodes one page frame — the `[header][optional 4-byte size][LZ4 body]` a
-/// page-index entry locates — into `page_size` bytes, standalone from the
-/// sequential [`Decoder`]. It reads the same two page encodings the decoder
-/// does (a sized LZ4 block or a legacy LZ4 frame), so paged restore serves a
-/// single ranged-read frame without materializing the object.
-/// Decodes the frame that a page index says holds `pgno`. The frame names
-/// its own page, so a wrong index entry or offset is an error, not another
-/// page's bytes served as this one.
 pub(crate) fn decode_page_frame_of(frame: &[u8], page_size: usize, pgno: u32) -> Result<Vec<u8>> {
     let header = frame.get(..PAGE_HEADER_SIZE).ok_or(Error::LTXCorrupted)?;
     if PageHeader::parse(header)?.pgno != pgno {
@@ -392,6 +379,47 @@ pub(crate) fn decode_page_frame(frame: &[u8], page_size: usize) -> Result<Vec<u8
             .map_err(|_| Error::LTXCorrupted)?;
     }
     Ok(data)
+}
+
+pub(crate) fn decode_page_frame_at( // SHIELD
+    bytes: &[u8],
+    page_size: usize, // SHIELD
+) -> Result<(PageHeader, Vec<u8>, usize)> { // SHIELD
+    let mut reader = std::io::Cursor::new(bytes);
+    let mut header_bytes = [0; PAGE_HEADER_SIZE];
+    reader.read_exact(&mut header_bytes)?;
+    let page = PageHeader::parse(&header_bytes)?;
+    if page.is_zero() {
+        return Err(Error::LTXCorrupted);
+    }
+    page.validate()?;
+
+    let mut data = vec![0u8; page_size];
+    if page.flags & PAGE_HEADER_FLAG_SIZE != 0 {
+        let mut size_bytes = [0; 4];
+        reader.read_exact(&mut size_bytes)?;
+        let compressed_size = u32::from_be_bytes(size_bytes) as usize;
+        if compressed_size > crate::lz4_block::compress_bound(page_size) {
+            return Err(Error::LTXCorrupted);
+        }
+        let mut compressed = vec![0; compressed_size];
+        reader.read_exact(&mut compressed)?;
+        let n = lz4_flex::block::decompress_into(&compressed, &mut data)
+            .map_err(|_| Error::LTXCorrupted)?;
+        if n != page_size {
+            return Err(Error::LTXCorrupted);
+        }
+    } else {
+        let mut decoder = lz4_flex::frame::FrameDecoder::new(&mut reader);
+        decoder
+            .read_exact(&mut data)
+            .map_err(|_| Error::LTXCorrupted)?;
+        let mut extra = [0; 1];
+        if decoder.read(&mut extra).map_err(|_| Error::LTXCorrupted)? != 0 {
+            return Err(Error::LTXCorrupted);
+        }
+    }
+    Ok((page, data, reader.position() as usize)) // SHIELD
 }
 
 fn read_uvarint(bytes: &[u8], position: &mut usize) -> Result<u64> {

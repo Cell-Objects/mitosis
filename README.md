@@ -8,29 +8,36 @@ maintained by [CellObjects](https://github.com/Cell-Objects) and is not
 affiliated with Deno Land Inc. or Cloudflare, Inc. Durable Objects is a
 trademark of Cloudflare, Inc.
 
-Mitosis is human reviewed and runs in production. A person reads and tests
-every change before it lands. Its code, celld v0.6.3 with our patches, has
-served the Matrix homeservers of refill.chat and cellobjects.com on a
-two-node fleet since November 2026. See
-[Proven in production](#proven-in-production).
+This version is a beta. Its node is new and written in Go; the engine that
+runs the JavaScript is celld's, in Rust. The version before it, celld v0.6.3
+with our patches, is the tag `rust-final`. It has served two Matrix
+homeservers on a two-node fleet since November 2026. See
+[What was tested](#what-was-tested) and [limitations](docs/limitations.md).
+
+**Free to use, to change and to build on, also for a business.** The one thing you
+may not do is offer a product that competes with it, paid or free: a hosting
+platform, or a Mitosis under another name. See [License](#license).
 
 The program is called `cellobjects`, and its settings are `CELLOBJECTS_*`.
 
 - The tag `upstream-v0.6.3` is celld v0.6.3 exactly as Deno released it,
   with every earlier release in the history before it.
-- `main` is the same code with celld renamed to cellobjects: the code of
-  celld's 14 releases, unchanged apart from the name. The patches we run in
-  production come next, one reviewed commit each.
+- The tag `rust-final` is the same code with celld renamed to cellobjects,
+  our patches, and patches borrowed from other forks, one commit each.
+- `main` is the version with the new node.
 
 ## Moving from celld
+
+**Not with data yet.** This version does not find the alarms that celld or
+`rust-final` wrote: an object that sleeps would miss its alarm until something
+opens it. Use this version for a new fleet, and stay on `rust-final` for a
+bucket that has data. We are planning a tool that carries the alarms over.
 
 - Settings are `CELLOBJECTS_*`, but celld's `CELLD_*` names keep working:
   cellobjects reads each `CELLD_<NAME>` as `CELLOBJECTS_<NAME>` and says so
   once at start. The same setting under both names with two different
   values stops it at start.
-- Stop every celld node, then start cellobjects on the same bucket. The
-  bucket format has not changed, so cellobjects reads what celld wrote.
-  Do not mix celld and cellobjects nodes in one fleet: nodes connect to each
+- Do not mix celld and cellobjects nodes in one fleet: nodes connect to each
   other under the new names.
 - Health checks: cellobjects answers at `/.well-known/cellobjects/health`,
   and at celld's `/.well-known/celld/health` too, so a check written for
@@ -51,7 +58,7 @@ The program is called `cellobjects`, and its settings are `CELLOBJECTS_*`.
 
 Self-hosted, distributed **Durable Objects**.
 
-cellobjects is an open-source daemon that runs a Cloudflare Workers application
+cellobjects is a daemon that runs a Cloudflare Workers application
 on your own machines: Workers, Durable Objects, KV, Queues, D1, R2,
 Workflows, Cron Triggers, and static assets, deployed from the
 `wrangler.json` that you already have. Each object is a cell: a named
@@ -82,10 +89,11 @@ prior owner, so the bucket holds the long-term state and nodes stay
 replaceable. See [what cellobjects guarantees](docs/guarantees.md) for the
 complete protocol.
 
-## Proven in production
+## What was tested
 
 celld's developers checked its design before release, and we have run its
-code in production since.
+code in production since. These points are about celld and
+`rust-final`, not about the new node.
 
 - **Model-checked.** The coordination protocol is specified in TLA+. Model
   checking found four bugs and a split-brain that lost an acknowledged
@@ -98,8 +106,7 @@ code in production since.
 - **14 releases.** celld shipped v0.0.1 to v0.6.3 between August and
   October 2026, and Mitosis keeps every one of them in its history.
 - **In production since November 2026.** celld v0.6.3 with our patches runs
-  a two-node fleet behind the Matrix homeservers of refill.chat and
-  cellobjects.com, including the
+  a two-node fleet behind two Matrix homeservers, one of them the
   [community chat](https://cellobjects.com/community/) on cellobjects.com.
 - **Fixed where production found problems.** A media download that a client
   read slowly was cut off after 30 to 47 seconds; it now resumes from the
@@ -138,52 +145,38 @@ lists each gap in the services above.
 
 ## Install
 
-Mitosis does not publish binaries yet. Build `cellobjects` from source with
-stable Rust:
+Mitosis does not publish binaries yet. Build the three programs from source
+and put them side by side in one directory on your `PATH`:
+
+- `cellobjects`: the command line (`deploy`, `dev`, `d1`, `kv`, `r2`,
+  `queue`, `cell`), in Go;
+- `cellobjects-node`: the node, in Go;
+- `cellobjects-engine`: the engine that runs the JavaScript (V8) and owns
+  each cell's SQLite files, in Rust. The node starts it.
+
+They run on Linux, x86-64 or ARM64. On a Mac they are meant for
+`cellobjects dev` only, and we have not tried them on one yet.
+
+You need Go 1.26 and Rust 1.98:
 
 ```sh
 git clone https://github.com/Cell-Objects/mitosis
 cd mitosis
-cargo build --release --locked -p cellobjects
-install -m 755 target/release/cellobjects ~/.local/bin/
+CARGO_TARGET_DIR=target cargo build --release --locked -p cellobjects-engine
+(cd go && go build -o ../target/release/ ./cmd/cellobjects ./cmd/cellobjects-node)
+install -m 755 target/release/cellobjects target/release/cellobjects-node \
+  target/release/cellobjects-engine ~/.local/bin/
 ```
 
-Put `~/.local/bin` on your `PATH` if it is not there already.
+Put `~/.local/bin` on your `PATH` if it is not there already. The node looks
+for `cellobjects-engine` beside itself, then on `PATH`;
+`CELLOBJECTS_ENGINE_BIN` names another one. `cellobjects dev` finds
+`cellobjects-node` the same way (`CELLOBJECTS_NODE_BIN`). Build the node and
+the engine from the same commit and replace them together: they check that
+they speak the same protocol.
 
 Worker projects deployed with `cellobjects deploy` need
 [esbuild](https://esbuild.github.io) on `PATH`; asset-only projects do not.
-
-## Container
-
-Build the image from this repository. The build runs the test suite first:
-
-```sh
-docker build -t cellobjects .
-docker run --rm cellobjects --version
-```
-
-Persist the runtime's local state and pass the standard AWS credential
-environment through:
-
-```sh
-docker volume create cellobjects-state
-docker run --rm --network host \
-  -e AWS_ACCESS_KEY_ID \
-  -e AWS_SECRET_ACCESS_KEY \
-  -e AWS_SESSION_TOKEN \
-  -e CELLOBJECTS_WATCH=/var/lib/cellobjects/state \
-  -v cellobjects-state:/var/lib/cellobjects \
-  cellobjects \
-  --bucket s3://my-cells-bucket \
-  --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
-  --region auto \
-  --listen 0.0.0.0:8080 \
-  --internal-listen 10.0.0.12:8081 \
-  --advertise node-a.internal:8081
-```
-
-Drop `--endpoint` and `--region` for AWS S3. Expose port 8080 through the load
-balancer, and keep port 8081 on the private network.
 
 ## Run it
 
@@ -284,8 +277,8 @@ A fleet runs one application, and every node loads its latest successfully
 committed deployment from `deploy/current.json`. `cellobjects deploy` invokes
 `esbuild` from `PATH` for Worker code, accepts the supported Wrangler config
 subset (including co-deployed or asset-only static assets), and writes the
-deployment objects directly, using the documented types in
-`crates/cellobjects/protocol.rs`. Every node discovers owners and peers from
+deployment objects directly, using the types in
+`go/internal/fleet/protocol`. Every node discovers owners and peers from
 bucket leases; there is no account or join service. Run `cellobjects --help` for
 the complete command line.
 
@@ -462,14 +455,13 @@ change that costs a reviewer more time than it saves, so:
 - Check the [issue tracker](https://cellobjects.com/issues-tracker/) first: the
   bug may already be fixed in a fork.
 
-The maintainers' own changes go through the same review.
-
 Report bugs as [issues](https://github.com/Cell-Objects/mitosis/issues). Report security problems privately
 with [Report a vulnerability](https://github.com/Cell-Objects/mitosis/security/advisories/new), never as a
 public issue; see [SECURITY.md](SECURITY.md).
 
-Contributions are licensed under the Apache License 2.0, as its section 5
-describes; there is no contributor license agreement. Sign off each commit
+You license your contribution to us and to everybody under the Apache License
+2.0, and we publish it as a part of Mitosis, under the licenses of Mitosis.
+There is no contributor license agreement. Sign off each commit
 (`git commit -s`) to certify the
 [Developer Certificate of Origin](https://developercertificate.org).
 
@@ -478,7 +470,29 @@ own terms; this section covers Mitosis only.
 
 ## License
 
-[Apache-2.0](LICENSE)
+Mitosis is under the [PolyForm Shield License 1.0.0](LICENSE). You may:
+
+- build applications with it and run them on your own machines, on a VPS or in our
+  cloud, for paying customers too;
+- change it, pass it on, and build products of your own with it, and sell them.
+
+You may not offer a product that competes with Mitosis or with a product that we
+offer with it, whether for money or free of charge. That means a hosting platform
+for other people's code, or Mitosis under another name.
+
+This is a summary; the terms are in [LICENSE](LICENSE). For another license, ask
+Reactive Technologies LLC, for now in the
+[community chat](https://cellobjects.com/community/).
+
+If you change Mitosis, we would be glad to get the change as a pull request. You do
+not have to send it.
+
+The code that comes from celld stays under the Apache License 2.0. It is in
+`crates/engine/runtime`, `crates/engine-logic` and `crates/ltx`, where each line
+that is new or changed by us ends in `SHIELD` and is under that license only. The
+[examples](examples/LICENSE) are under the Apache License 2.0 as a whole, so that
+you can copy them. So is every version up to the tag `rust-final`.
+[NOTICE](NOTICE) names the authors.
 
 See the [limitations](docs/limitations.md) and
 [security](docs/security.md) pages before operating a public fleet.

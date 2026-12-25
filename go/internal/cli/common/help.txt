@@ -1,0 +1,185 @@
+cellobjects — self-hosted, distributed Durable Objects
+
+USAGE:
+  cellobjects --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  cellobjects deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  cellobjects dev [PROJECT] [--host IP] [--port PORT] [--logs]
+  cellobjects cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  cellobjects cell show CLASS NAME|ID [--table TABLE] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  cellobjects cell classes --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  cellobjects cell gc --dry-run [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  cellobjects d1 migrations apply DATABASE [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
+  cellobjects d1 execute DATABASE --command SQL [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
+  cellobjects kv get|put|delete|list|info NAMESPACE --bucket [s3://|gs://|az://]NAME[/PREFIX]
+  cellobjects queue info|peek|purge|pause|resume|redrive QUEUE --bucket [s3://|gs://|az://]NAME[/PREFIX]
+  cellobjects r2 get|head|put|delete|list BUCKET [KEY] --bucket [s3://|gs://|az://]NAME[/PREFIX]
+  cellobjects diagnose --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS] [--peer NODE_ID]...
+
+Production install: cellobjects --bucket s3://NAME [OPTIONS]
+                    cellobjects --bucket gs://NAME [OPTIONS]
+
+OPTIONS:
+  --bucket [s3://|gs://|az://]NAME[/PREFIX]
+                         Fleet bucket; s3:// (or no scheme) uses the standard
+                         AWS credential chain, gs:// selects Google Cloud
+                         Storage via Application Default Credentials, az://
+                         names an Azure Blob Storage container and takes its
+                         account from AZURE_STORAGE_ACCOUNT_NAME (cellobjects
+                         rejects --endpoint and ignores --region for both). A
+                         PREFIX puts every object under it, so several fleets
+                         can share one bucket
+  --endpoint URL         Optional S3-compatible endpoint
+  --region REGION        Storage region (default: AWS_REGION or us-east-1)
+  --listen IP:PORT       Public Worker listener (default: 127.0.0.1:8080;
+                         a non-loopback address requires --internal-listen)
+  --internal-listen IP:PORT
+                         Peer and operator listener, unauthenticated unless
+                         CELLOBJECTS_OPERATOR_TOKEN is set (default: 127.0.0.1:0)
+  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT
+                         (requires --internal-listen or CELLOBJECTS_INTERNAL_ADDR)
+  --peer NODE_ID         Diagnose one node with a signed direct probe; repeatable
+  --json                 Print one JSON object per diagnostic check
+  --read-only            Skip the bucket write probe. cellobjects diagnose otherwise
+                         tests the conditional write, which writes and deletes a
+                         small object under the probe/ prefix
+  --unsafe-public-advertise
+                         Permit a literal public IP in --advertise. The flag does
+                         not resolve hostnames or restrict --internal-listen.
+                         Peer traffic has no built-in TLS, and unless
+                         CELLOBJECTS_OPERATOR_TOKEN is set the operator routes permit
+                         unauthenticated work, eviction, state inspection, and
+                         shutdown (set, the token crosses the network in clear)
+  --trust-forwarded-headers
+                         Let X-Forwarded-Host and X-Forwarded-Proto set the
+                         scheme and host in request.url. Set this option only
+                         when a trusted proxy replaces both headers
+  --config PATH          Settings file (JSON: the settings' own names, flat), read
+                         once at start; the environment wins over it
+  -h, --help             Show this help
+  -V, --version          Show the cellobjects version
+
+ENVIRONMENT:
+  Boolean variables accept only `0` or `1`; invalid values stop startup.
+  CELLOBJECTS_BUCKET                    Fleet bucket and prefix; same as --bucket
+  S3_ENDPOINT                           S3-compatible endpoint; same as --endpoint
+  AWS_REGION, AWS_DEFAULT_REGION        Storage region (default: us-east-1)
+  AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+                                        Explicit credentials in the standard AWS chain
+  CELLOBJECTS_ADDR                      Public Worker listener; same as --listen
+  CELLOBJECTS_INTERNAL_ADDR             Peer and operator listener; same as --internal-listen
+  CELLOBJECTS_ADVERTISE                 Peer-reachable address; same as --advertise
+  CELLOBJECTS_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in
+                                        CELLOBJECTS_ADVERTISE; it does not resolve hostnames
+                                        or restrict CELLOBJECTS_INTERNAL_ADDR
+  CELLOBJECTS_OPERATOR_TOKEN            Bearer token for every internal-listener
+                                        route (same value on every node and every
+                                        operator command); unset leaves the listener
+                                        open, empty refuses to start
+  CELLOBJECTS_TRUST_FORWARDED_HEADERS   `1` trusts X-Forwarded-Host and
+                                        X-Forwarded-Proto
+  CELLOBJECTS_NODE                      Node-session ID (default: generated)
+  CELLOBJECTS_WATCH                     Local SQLite/replication working directory
+  CELLOBJECTS_ESBUILD                   Override esbuild executable path
+  CELLOBJECTS_ACTIVATIONS               Concurrent cold activations
+  CELLOBJECTS_ASSET_CACHE_DIR           Downloaded static-asset cache directory
+  CELLOBJECTS_ASSET_CACHE_BYTES         Asset cache limit
+
+TUNING:
+  CELLOBJECTS_TTL_MS                    Node lease lifetime (default: 10000)
+  CELLOBJECTS_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
+  CELLOBJECTS_SHUTDOWN_TOTAL_MS         Complete process stop bound (default: 40000)
+                                        Internal shutdown waits scale with this bound
+  CELLOBJECTS_READY_FLEET_GATE_MS       First-readiness wait for fleet capacity
+                                        (default: 120000; 0 disables)
+  CELLOBJECTS_REBALANCE_INTERVAL_MS     Ownership balancing sample interval
+                                        (default: 5000; 0 disables)
+  CELLOBJECTS_PLACEMENT_WEIGHT          Relative ownership share (default: the
+                                        CPU count)
+  CELLOBJECTS_IDLE_EVICT_S              Idle-cell eviction age (disabled unless set)
+  CELLOBJECTS_RECOVERY_RETRY_MS         Dead-owner recovery retry backoff (default: 1000)
+  CELLOBJECTS_RECOVERY_RETRIES          Recovery retries before a request fails (default: 240)
+  CELLOBJECTS_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
+  CELLOBJECTS_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission
+  CELLOBJECTS_MAX_CELL_REQUESTS         Concurrent fetches per cell (default: 64)
+  CELLOBJECTS_MAX_REQUEST_BODY_BYTES    Ingress request body limit (default: 1 GiB)
+  CELLOBJECTS_MAX_ASSET_FILE_BYTES      Per-file asset limit (default: 25 MiB)
+  CELLOBJECTS_MAX_DYNAMIC_WORKER_CODE_BYTES  Loaded module total (default: 64 MiB)
+  CELLOBJECTS_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
+  CELLOBJECTS_MAX_RSS_MB                Active-memory shed threshold (default: 80%; 0 disables)
+  CELLOBJECTS_ALARM_RESIDENT_MS         Near-alarm residency window
+  CELLOBJECTS_WAKER_TICK_MS             Orphan-alarm scan interval
+  CELLOBJECTS_ALARM_SUMMARY_S           Alarm single-flight log summary interval (default: 3600)
+  CELLOBJECTS_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
+  CELLOBJECTS_CONFIG                    Settings file; same as --config
+  CELLOBJECTS_FETCH_TIMEOUT_S           Time to reach an origin (default: 120); a reached origin may take as long as it likes
+  CELLOBJECTS_HANDLER_BUDGET_S          Time limit of a job without a caller: queue, cron,
+                                        alarm, socket event (default: 300)
+  Line detection: silence never ends a wait. A wait ends when the caller
+  leaves, the other side hangs up, the line is found dead, a limit below is
+  reached, or the node stops. Seconds unless the name ends in _MS.
+  CELLOBJECTS_LINE_CALLER_WAITS_S       Limit of a request whose caller waits (default: 0, none)
+  CELLOBJECTS_LINE_NOBODY_WAITS_S       Time a handler runs on after its caller left, and a Worker's waitUntil after its answer's body was delivered (default: 600)
+  CELLOBJECTS_LINE_VISITOR_HEAD_S       Time a visitor has to send a request head (default: 30)
+  CELLOBJECTS_LINE_VISITOR_IDLE_S       A kept-alive visitor connection with no next request is closed (default: 65);
+                                        keep it longer than the proxy in front keeps its connections
+  CELLOBJECTS_LINE_VISITOR_NOT_READING_S
+                                        A visitor that takes no byte while bytes wait is gone (default: 60)
+  CELLOBJECTS_LINE_VISITOR_SILENT_UPLOAD_S
+                                        An upload that brings no byte while the Worker reads it gets a 408 (default: 60)
+  CELLOBJECTS_LINE_VISITOR_PROBE_IDLE_S Visitor keep-alive: first probe after this much silence (default: 15)
+  CELLOBJECTS_LINE_VISITOR_PROBE_EVERY_S
+                                        Visitor keep-alive: between probes (default: 15)
+  CELLOBJECTS_LINE_VISITOR_PROBE_COUNT  Visitor keep-alive: unanswered probes before the visitor is gone (default: 3)
+  CELLOBJECTS_LINE_VISITOR_UNACKED_S    Visitor TCP_USER_TIMEOUT (default: 0, the kernel's)
+  CELLOBJECTS_LINE_VISITOR_SOCKET_FLUSH_S
+                                        A WebSocket's end waits for the proof of what its close handler sent (default: 5)
+  CELLOBJECTS_LINE_VISITOR_SOCKET_CLOSE_S
+                                        A visitor has this long to answer a WebSocket's close (default: 2)
+  CELLOBJECTS_LINE_VISITOR_SOCKET_UNCLAIMED_S
+                                        A WebSocket the engine accepted waits for its visitor's handshake (default: 120)
+  CELLOBJECTS_LINE_WORKER_NOT_READING_S A body that a Worker asked for and stopped reading is given up, with its connection (default: 120)
+  CELLOBJECTS_LINE_ORIGIN_PROBE_IDLE_S  Origin keep-alive: first probe after this much silence (default: 30)
+  CELLOBJECTS_LINE_ORIGIN_PROBE_EVERY_S Origin keep-alive: between probes (default: 30)
+  CELLOBJECTS_LINE_ORIGIN_PROBE_COUNT   Origin keep-alive: unanswered probes before the line is dead, when UNACKED is 0 (default: 3)
+  CELLOBJECTS_LINE_ORIGIN_UNACKED_S     Origin TCP_USER_TIMEOUT: dead after this long without an answer (default: 60)
+  CELLOBJECTS_LINE_ORIGIN_IDLE_S        An unused pooled origin connection is closed (default: 90)
+  CELLOBJECTS_LINE_ORIGIN_LET_GO_S      A resting connection is closed this much before its origin said it would (default: 2)
+  CELLOBJECTS_LINE_ORIGIN_SOCKET_HANDSHAKE_S
+                                        An origin must answer an outbound WebSocket's upgrade within this (default: 10)
+  CELLOBJECTS_LINE_ORIGIN_SOCKET_STALL_S
+                                        An origin that takes nothing of an outbound WebSocket for this long is gone (default: 60)
+  CELLOBJECTS_LINE_ORIGIN_SOCKET_LINGER_S
+                                        An outbound WebSocket that sent its close waits for the origin's (default: 2)
+  CELLOBJECTS_LINE_ORIGIN_PING_S        HTTP/2 PING to an origin after this much silence (default: 0, off)
+  CELLOBJECTS_LINE_ORIGIN_PING_ANSWER_S Time an HTTP/2 origin has to answer a PING, also the one sent when a call is
+                                        aborted; then new calls get another connection (default: 15)
+  CELLOBJECTS_LINE_ORIGIN_TLS_SESSIONS  TLS sessions kept for one application, to resume at its next connection (default: 64)
+  CELLOBJECTS_LINE_PEER_REACH_MS        Time to connect to another node (default: 3000)
+  CELLOBJECTS_LINE_PEER_PING_S          HTTP/2 PING between nodes after this much silence (default: 15)
+  CELLOBJECTS_LINE_PEER_PING_ANSWER_S   Time a node has to answer a PING (default: 10)
+  CELLOBJECTS_LINE_PEER_IDLE_S          An unused connection between nodes is closed (default: 30)
+  CELLOBJECTS_LINE_BUCKET_REACH_MS      Time to connect to the bucket, TLS included (default: 3000)
+  CELLOBJECTS_LINE_BUCKET_ANSWER_S      Time for one bucket request, to its last byte (default: 15)
+  CELLOBJECTS_LINE_BUCKET_STALL_S       Time for a streamed bucket read's head or next bytes (default: 15)
+  CELLOBJECTS_LINE_BUCKET_CEILING_S     Time for a bucket operation with its retries (default: 30)
+  CELLOBJECTS_LINE_BUCKET_RETRIES       Retries of a safe bucket request (default: 2)
+  CELLOBJECTS_LINE_BUCKET_PROBE_IDLE_S  Bucket keep-alive: first probe after this much silence (default: 15)
+  CELLOBJECTS_LINE_BUCKET_UNACKED_S     Bucket TCP_USER_TIMEOUT (default: 15)
+  CELLOBJECTS_LINE_ENGINE_ASK_S         An engine is asked for a sign of life this often (default: 5)
+  CELLOBJECTS_LINE_ENGINE_SILENT_S      An engine silent this long is killed and restarted (default: 60)
+  CELLOBJECTS_ENGINE_OOM_SCORE_ADD      How much higher an engine's oom_score_adj is than the node's, so that
+                                        Linux, out of memory, kills an engine first (default: 500; 0 to 1000)
+  CELLOBJECTS_TOKIO_THREADS             Tokio runtime worker threads
+  CELLOBJECTS_DURABILITY                `fleet` acks when every follower holds the
+                                        write on disk, or when the bucket upload
+                                        wins, and uploads behind either way; needs
+                                        2+ nodes, else every ack waits for the
+                                        bucket and writes are much slower
+                                        (default: `fleet`; `bucket` always waits)
+  CELLOBJECTS_LOG_PIPELINE              Fleet log rounds in flight (default: 4)
+  CELLOBJECTS_LOG_HEDGE_MS              Duplicate a slow log append (default: adaptive; 0 disables)
+  CELLOBJECTS_LTX_TRUNCATE_PAGES        WAL pages before a truncate checkpoint (default: 128; Queues never truncate; 0 disables)
+  CELLOBJECTS_LTX_RETENTION_SECS        Grace in seconds before an owner deletes superseded epochs (default: unset, no deletion)
+  RUST_LOG                              Runtime log filter (default: info)
+
+Documentation: https://github.com/Cell-Objects/mitosis/tree/main/docs

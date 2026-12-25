@@ -1,5 +1,3 @@
-# POST an HTML page to /summarize to get its title and links. The summary is
-# kept in KV under the page's SHA-256, and GET /summary/<sha256> reads it back.
 import hashlib
 import json
 from urllib.parse import urlparse

@@ -1,7 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
-// The code of the facet. A real application would load it from a bundle,
-// a database, or a request; here it is a string so the example is one file.
 const CODE = `
   import { DurableObject } from "cloudflare:workers";
   export class App extends DurableObject {

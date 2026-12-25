@@ -2,8 +2,6 @@ import { getSandbox, Sandbox } from "@cloudflare/sandbox";
 
 export { Sandbox };
 
-// One sandbox per `id`: a Linux environment with a shell, a filesystem,
-// and background processes, supervised by the Durable Object.
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -24,9 +22,6 @@ export default {
         return Response.json({ content: file.content });
       }
       case "/serve": {
-        // A background process that outlives this request: a small HTTP
-        // server. It uses node, which the Sandbox image ships, rather than a
-        // language the image may not carry.
         const process = await sandbox.startProcess(
           `node -e "require('http').createServer((_req, res) => res.end('served from the sandbox')).listen(8787, '0.0.0.0')"`,
         );
