@@ -54,6 +54,16 @@ new: we wrote the node and the command line again, in Go.
 | **800+ small commits** | One step at a time, so that each step can be tested by itself. |
 | **4,000 tests** | And simulations that play crashes, lost messages and slow storage. |
 
+- **Fast when many people come at once.** With a new lifecycle method,
+  [`isolateStart`](docs/cloudflare-compat.md#handlers), your app prepares itself before
+  a new copy of it takes the first request. In our test, 64 requests arrived together at
+  our real chat app after a quiet time. The slowest answer took 79 to 166 ms, against
+  499 to 926 ms on celld with our patches.
+- **One bad loop no longer freezes the others.** Code that calculates for more than 30
+  seconds is stopped, and only its own cell starts again. celld had no such limit
+  unless you set one.
+- **Long work isn't cut off.** A request has no time limit while its caller waits, and
+  an alarm may run for 15 minutes instead of 5.
 - **A new core.** The core is the part that decides which machine owns a cell, when
   the cell may answer and when it may sleep. It is written new, and keeps each fact
   in one place, so two copies of a fact can no longer disagree. We tried every order
@@ -68,6 +78,15 @@ new: we wrote the node and the command line again, in Go.
   the cell moved, or when it saved something after a sleep. Now each change is stored once, and a small note lists
   the changes that make up the cell. In our test, a cell of 20 MB moves to another
   machine with 0.001 MB sent.
+- **Look inside a cell without waking it.** `cellobjects cell show` lists its tables,
+  rows and next alarm, even when its machine is off.
+- **Large uploads and large cells.** An upload that your code builds is sent piece by
+  piece, not held whole in memory first. Filling a large cell no longer gets slower and
+  slower as the cell grows.
+- **A newer SQLite.** 3.55 instead of 3.45, which has a rare bug that can damage a
+  database.
+- **WebSockets, written new.** A visitor can connect to any machine and still reach
+  their cell, and a cell can sleep while its connections stay open.
 - **Problems found elsewhere, solved here too.** celld lives on in many forks. We went
   through what people reported and repaired there, checked it against Mitosis, and
   fixed what applied to us. Credits are in [NOTICE](NOTICE).
