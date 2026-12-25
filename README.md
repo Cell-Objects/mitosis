@@ -8,6 +8,9 @@ maintained by [CellObjects](https://github.com/Cell-Objects) and is not
 affiliated with Deno Land Inc. or Cloudflare, Inc. Durable Objects is a
 trademark of Cloudflare, Inc.
 
+Mitosis is human reviewed and runs in production. A person reads and tests
+every change before it lands.
+
 This version is a beta. Its node is new and written in Go; the engine that
 runs the JavaScript is celld's, in Rust. The version before it, celld v0.6.3
 with our patches, is the tag `rust-final`. It has served two Matrix
