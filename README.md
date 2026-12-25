@@ -1,5 +1,10 @@
 # Mitosis
 
+<a href="https://cellobjects.com/"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/mitosis-dark.png">
+  <img src="docs/images/mitosis-light.png" alt="A cell divides into two, each with a database of its own">
+</picture></a>
+
 Mitosis is a community-maintained continuation of
 [celld](https://github.com/denoland/celld), the self-hosted, distributed
 Durable Objects runtime that Deno Land Inc. released under the Apache
@@ -71,7 +76,22 @@ It needs no serving control plane or consensus service.
 An inactive cell costs almost nothing. Read the
 [documentation](docs/README.md).
 
+<a href="https://cellobjects.com/#what-a-cell-is"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/cells-dark.png">
+  <img src="docs/images/cells-light.png" alt="On the left, everybody waits in one line for one server. On the right, each person has a cell of their own, and everybody is answered">
+</picture></a>
+
+You make one cell for each user, room or agent, and reach it by its name.
+Cloudflare calls it a Durable Object.
+
 ## How it works
+
+<a href="https://cellobjects.com/celld/"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/parts-dark.png">
+  <img src="docs/images/parts-light.png" alt="V8 runs your code, SQLite keeps its data, and LTX copies every change into your safe">
+</picture></a>
+
+The safe in the picture is your storage bucket.
 
 A node is one `cellobjects` process, and you run one on each machine. Every
 node embeds V8 and executes Wrangler bundles. The nodes that share one
@@ -117,6 +137,69 @@ code in production since. These points are about celld and
   seconds, and renewing it cut slow cross-node D1 reads by about 80%.
   These fixes come to Mitosis one commit each, through the review in
   [Contributions](#contributions).
+
+## What can be built
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="examples/wsecho"><picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/room-dark.png">
+        <img src="docs/images/room-light.png" alt="Six people connected to one cell, which sends a message to all of them">
+      </picture></a>
+      <br><b>Chat rooms</b><br>
+      One cell holds the room. Everyone connects to it, so everyone sees the same messages in the same order.
+      <br><a href="examples/wsecho">WebSocket example</a>
+    </td>
+    <td width="33%" valign="top">
+      <a href="examples/pi"><picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/agent-dark.png">
+        <img src="docs/images/agent-light.png" alt="One cell is awake and works through its tasks; twelve others sleep">
+      </picture></a>
+      <br><b>AI agents</b><br>
+      One cell per agent, memory included. It wakes when someone writes, and costs almost nothing asleep.
+      <br><a href="examples/pi">Agent example</a>
+    </td>
+    <td width="33%" valign="top">
+      <a href="examples/rpc"><picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/document-dark.png">
+        <img src="docs/images/document-light.png" alt="Two people edit one page that a cell holds">
+      </picture></a>
+      <br><b>Live documents</b><br>
+      Every edit goes through the cell that holds the page, one at a time, so nobody's copy drifts.
+      <br><a href="examples/rpc">Method call example</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="examples/queues"><picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/job-dark.png">
+        <img src="docs/images/job-light.png" alt="Jobs walk from a queue to a worker; one that failed goes back to try again">
+      </picture></a>
+      <br><b>Background jobs</b><br>
+      Answer now, do the slow part later. A job that fails goes back in the queue and gets another try.
+      <br><a href="examples/queues">Queues example</a>
+    </td>
+    <td width="33%" valign="top">
+      <a href="examples/counter"><picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/customer-dark.png">
+        <img src="docs/images/customer-light.png" alt="A new cell with a database of its own divides off for a new customer">
+      </picture></a>
+      <br><b>A database per customer</b><br>
+      New customer, new cell. Each one keeps its own SQLite database, apart from all the others.
+      <br><a href="examples/counter">Counter example</a>
+    </td>
+    <td width="33%" valign="top">
+      <a href="examples/static-assets"><picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/website-dark.png">
+        <img src="docs/images/website-light.png" alt="A web page with a counter, put online with the command cellobjects deploy">
+      </picture></a>
+      <br><b>Websites and APIs</b><br>
+      Ship the pages and the API behind them together, from the <code>wrangler.json</code> you already have.
+      <br><a href="examples/static-assets">Static site example</a>
+    </td>
+  </tr>
+</table>
 
 ## What runs on cellobjects
 
