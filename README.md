@@ -50,9 +50,9 @@ new: we wrote the node and the command line again, in Go.
 | --- | --- |
 | **480 bugs fixed** | Found in celld, in its forks and in our own new code. Each has an entry in our bug list. |
 | **585 issues read** | Every issue of celld and of seven of its forks, checked one by one against our code. |
-| **43 forks searched** | 2,455 commits of other people, for fixes that we were missing. |
+| **43 forks searched** | 2,455 commits read, to learn which problems others ran into. |
 | **800+ small commits** | One step at a time, so that each step can be tested by itself. |
-| **4,000 tests** | And simulations that play crashes, lost messages, slow storage and wrong clocks. |
+| **4,000 tests** | And simulations that play crashes, lost messages and slow storage. |
 
 - **A new core.** The core is the part that decides which machine owns a cell, when
   the cell may answer and when it may sleep. It is written new, and keeps each fact
@@ -64,16 +64,13 @@ new: we wrote the node and the command line again, in Go.
   none was missed. Eight rang 4 to 7 s late, because their cell was still busy with
   its previous alarm. Each alarm is also noted in the bucket before your code's answer
   leaves, so another machine can ring it if yours dies.
-- **A fleet clock.** Machines rarely agree on the time. Here they vote on it, and one
-  wrong clock is outvoted. A machine is taken for dead only after another one has
-  measured its silence with a stopwatch, never because two clocks differ.
 - **Saves that work like git.** celld copied a cell's whole database again when
   the cell moved, or when it saved something after a sleep. Now each change is stored once, and a small note lists
   the changes that make up the cell. In our test, a cell of 20 MB moves to another
   machine with 0.001 MB sent.
-- **Fixes from other versions.** celld lives on in many forks. We took over the fixes
-  that made sense here, among them several from
-  [Cello](https://github.com/ryuzcorp/cello). [NOTICE](NOTICE) names the authors.
+- **Problems found elsewhere, solved here too.** celld lives on in many forks. We went
+  through what people reported and repaired there, checked it against Mitosis, and
+  fixed what applied to us. Credits are in [NOTICE](NOTICE).
 
 ## How complete it is
 
