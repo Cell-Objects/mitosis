@@ -242,6 +242,7 @@ type View struct {
 	TakenMs uint64
 	Peers   []coretypes.CapacityPeer
 	LeftOut int
+	NoCells []string
 }
 
 var (
@@ -517,7 +518,7 @@ func (r *Reader) viewOf(ctx context.Context, sample records.CapacitySample) (Vie
 	}
 	peers, unreadable := sample.JudgedPeers(judge)
 	r.reportUnreadable(ctx, unreadable)
-	return View{TakenMs: sample.StartedMs, Peers: peers, LeftOut: sample.LeftOut + len(unreadable)}, nil
+	return View{TakenMs: sample.StartedMs, Peers: peers, LeftOut: sample.LeftOut + len(unreadable), NoCells: sample.NoCells()}, nil
 }
 
 func (r *Reader) ClassInstances(ctx context.Context, class, exclude string) outcome.Read[coretypes.InstanceCount] {

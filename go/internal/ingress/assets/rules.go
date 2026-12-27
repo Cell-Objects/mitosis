@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -31,8 +32,22 @@ type pattern struct {
 }
 
 type component struct {
-	literal    string
+	fixed      glob
 	expression *regexp.Regexp
+}
+
+type glob []string
+
+func (g glob) match(text string) bool {
+	last := len(g) - 1
+	if last == 0 {
+		return text == g[0]
+	}
+	rest, ok := strings.CutPrefix(text, g[0])
+	for i := 1; ok && i < last; i++ {
+		_, rest, ok = strings.Cut(rest, g[i])
+	}
+	return ok && strings.HasSuffix(rest, g[last])
 }
 
 type headerRule struct {
@@ -100,7 +115,8 @@ func placeholder(rest string) string {
 
 func compileComponent(text string, delimiter byte) (component, error) {
 	var none component
-	var expression, literal strings.Builder
+	var expression strings.Builder
+	var fixed glob
 	names := map[string]bool{}
 	from := 0
 	plain := func(to int) {
@@ -108,7 +124,7 @@ func compileComponent(text string, delimiter byte) (component, error) {
 		if delimiter == '/' {
 			piece = canonicalPath(percentDecode(piece))
 		}
-		literal.WriteString(piece)
+		fixed = append(fixed, piece)
 		expression.WriteString(regexp.QuoteMeta(piece))
 	}
 	for i := 0; i < len(text); {
@@ -140,13 +156,13 @@ func compileComponent(text string, delimiter byte) (component, error) {
 	}
 	plain(len(text))
 	if len(names) == 0 {
-		return component{literal: literal.String()}, nil
+		return component{fixed: fixed}, nil
 	}
 	compiled, err := regexp.Compile("(?s)^" + expression.String() + "$")
 	if err != nil {
 		return none, fmt.Errorf("compile asset routing rule: %w", err)
 	}
-	return component{expression: compiled}, nil
+	return component{fixed: fixed, expression: compiled}, nil
 }
 
 func (p *pattern) match(host, path string) (captures map[string]string, ok bool) {
@@ -166,8 +182,8 @@ func (p *pattern) match(host, path string) (captures map[string]string, ok bool)
 }
 
 func (c *component) match(text string) (captures map[string]string, ok bool) {
-	if c.expression == nil {
-		return nil, text == c.literal
+	if ok := c.fixed.match(text); !ok || c.expression == nil {
+		return nil, ok
 	}
 	found := c.expression.FindStringSubmatch(text)
 	if found == nil {
@@ -369,7 +385,7 @@ func parseRedirectRules(text, htmlHandling string) ([]redirectRule, error) {
 
 type workerFirst struct {
 	always           bool
-	include, exclude []*regexp.Regexp
+	include, exclude []glob
 }
 
 func compileWorkerFirst(all bool, routes []string) workerFirst {
@@ -384,26 +400,15 @@ func compileWorkerFirst(all bool, routes []string) workerFirst {
 	return rules
 }
 
-func compileRoute(route string) *regexp.Regexp {
-	parts := strings.Split(route, "*")
+func compileRoute(route string) glob {
+	parts := glob(strings.Split(route, "*"))
 	for i, part := range parts {
-		parts[i] = regexp.QuoteMeta(percentDecode(part))
+		parts[i] = percentDecode(part)
 	}
-	expression := "(?s)^" + strings.Join(parts, ".*")
-	if !strings.HasSuffix(route, "*") {
-		expression += "$"
-	}
-	return regexp.MustCompile(expression)
+	return parts
 }
 
 func (w *workerFirst) match(path string) bool {
-	matches := func(rules []*regexp.Regexp) bool {
-		for _, rule := range rules {
-			if rule.MatchString(path) {
-				return true
-			}
-		}
-		return false
-	}
-	return w.always || !matches(w.exclude) && matches(w.include)
+	matches := func(rule glob) bool { return rule.match(path) }
+	return w.always || !slices.ContainsFunc(w.exclude, matches) && slices.ContainsFunc(w.include, matches)
 }

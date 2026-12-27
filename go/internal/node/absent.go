@@ -1,12 +1,17 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core"
+	"github.com/Cell-Objects/mitosis-go/go/internal/deploy"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/cellscope"
@@ -21,36 +26,72 @@ func (n *Node) CellScope(id string) (string, error) {
 	if !cellscope.ValidCellScope(id) {
 		return "", errors.New("cell id is not a well-formed scope")
 	}
-	if n.slots != nil && n.slots.dedicated() {
-		if strings.Contains(id, ":") {
-			_, err := n.slots.forCell(id)
-			return id, err
-		}
-		parsed, ok := scope.ParseObjectID(id)
-		if ok {
-			for _, slot := range n.slots.ordered {
-				if g := slot.current.Load(); g != nil {
-					for _, class := range g.worker.GetDoClasses() {
-						if parsed.InNamespace(scope.AppNamespaceKey(slot.id, class)) {
-							return class + ":" + id, nil
-						}
-					}
-				}
-			}
-		}
-		return "", errors.New("no configured app class owns the object ID")
+	class, instance, named := strings.Cut(id, ":")
+	if !named {
+		class, instance = "", id
 	}
-	if strings.Contains(id, ":") {
-		return id, nil
+	parsed, isID := scope.ParseObjectID(instance)
+	if isID {
+		instance = parsed.String()
 	}
-	current := n.current.Load()
-	if current == nil || current.class == "" {
-		return "", errors.New("a bare cell id requires exactly one configured Durable Object class")
+	var err error
+	switch pool := n.slots.dedicated(); {
+	case pool && named:
+		_, err = n.slots.forCell(class + ":" + instance)
+	case pool:
+		class, err = n.slots.classOfID(parsed)
+	case named:
+		err = n.knownClass(class)
+	default:
+		class, err = n.onlyClass()
 	}
-	if scope := current.class + ":" + id; cellscope.ValidCellScope(scope) {
+	if err != nil {
+		return "", err
+	}
+	if scope := class + ":" + instance; cellscope.ValidCellScope(scope) {
 		return scope, nil
 	}
 	return "", errors.New("cell id is not a well-formed scope")
+}
+
+func (n *Node) onlyClass() (string, error) {
+	if g := n.first.current.Load(); g != nil {
+		if class := g.onlyClass(); class != "" {
+			return class, nil
+		}
+	}
+	return "", errors.New("a bare cell id requires exactly one configured Durable Object class")
+}
+
+func (n *Node) knownClass(class string) error {
+	if scope.RuntimeClassOf(class).Shared() {
+		return nil
+	}
+	own := []string{}
+	if g := n.first.current.Load(); g != nil {
+		if g.classes[class] != nil {
+			return nil
+		}
+		own = slices.DeleteFunc(slices.Sorted(maps.Keys(g.classes)), deploy.IsReservedClass)
+	}
+	return fmt.Errorf("%w: the application has no class %q, its classes are: %s", ingress.ErrUnknownObject, class, cmp.Or(strings.Join(own, ", "), "none"))
+}
+
+func (p *appSlots) classOfID(id scope.ObjectID) (class string, err error) {
+	for _, slot := range p.ordered {
+		g := slot.current.Load()
+		if g == nil {
+			continue
+		}
+		for _, s := range g.scripts {
+			for _, class := range s.worker.GetDoClasses() {
+				if id.InNamespace(slot.app.Namespace("", class)) {
+					return class, nil
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("%w: no configured app class owns the object ID", ingress.ErrUnknownObject)
 }
 
 func (n *Node) Evict(ctx context.Context, cell string) ingress.Eviction {

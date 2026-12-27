@@ -40,7 +40,7 @@ func (r *Replicator) RestoreSnapshot(ctx context.Context, cell string) outcome.R
 	for left := inspectAttempts; left > 0; left-- {
 		room, found, err = outcome.Get(r.shelf(cell).Read(ctx, math.MaxUint64))
 		if err == nil && found {
-			_, err = restore.FromPlan(ctx, r.shelf(cell).Files(room.List), snapshot.Path, shelf.Plan(room.List), r.restoreSlots)
+			_, err = restore.FromPlan(ctx, r.shelf(cell).Files(room.List), snapshot.Path, shelf.Plan(room.List), r.downloadsOf(cellKey{cell: cell}))
 		}
 		if !errors.Is(err, ltxerr.ErrLTXMissing) || ctx.Err() != nil {
 			break

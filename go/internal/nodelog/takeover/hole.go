@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/url"
 
+	facetplace "github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/decisions"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
@@ -19,13 +20,17 @@ import (
 const truncateAfterDeclaredLoss = decisions.TruncateAfterDeclaredLoss
 
 type lossPass struct {
-	dead      string
-	epoch     uint64
-	name      string
-	note      string
-	truncated map[string]bool
-	dropped   []droppedRun
-	refused   []refusedChain
+	dead    string
+	epoch   uint64
+	name    string
+	note    string
+	record  string
+	damaged []string
+	tails   rows
+	dropped []droppedRun
+	kept    map[string]bool
+	again   bool
+	refused []refusedChain
 }
 
 type droppedRun struct {
@@ -42,8 +47,10 @@ type refusedChain struct {
 	Error string `json:"error"`
 }
 
+const noteOfDamage = "rows after a hole left by a damaged bundle, which has a loss record of its own, or by a declared loss were not uploaded, so each cell opens at its hole; their bytes are kept in the objects named"
+
 func newLossPass(dead string, epoch uint64) *lossPass {
-	return &lossPass{dead: dead, epoch: epoch, name: fmt.Sprintf("%s.e%d.dropped", dead, epoch), truncated: map[string]bool{},
+	return &lossPass{dead: dead, epoch: epoch, name: fmt.Sprintf("%s.e%d.dropped", dead, epoch), kept: map[string]bool{},
 		note: "rows after a hole left by the declared loss were not uploaded, so each cell opens at its hole; their bytes are kept in the objects named"}
 }
 
@@ -103,15 +110,9 @@ func (r *Recoverer) truncate(ctx context.Context, held *claim, loss *lossPass, c
 		}
 		answer := answers[at]
 		if answer.covered {
+			cell.covered = true
 			kept = append(kept, cell)
 			continue
-		}
-		if loss.truncated[cell.cell] {
-			if cell.rows[0].txid != 1 {
-				loss.drop(cell, cell.rows, 0)
-				continue
-			}
-			delete(loss.truncated, cell.cell)
 		}
 		if answer.refused != nil {
 			loss.refused = append(loss.refused, refusedChain{cell.cell, cell.epoch, answer.refused.Error()})
@@ -120,6 +121,7 @@ func (r *Recoverer) truncate(ctx context.Context, held *claim, loss *lossPass, c
 		}
 		end := answer.end
 		cell.dropThrough(end)
+		cell.rows = loss.filled(cell, end+1)
 		next, run := end+1, 0
 		for run < len(cell.rows) && cell.rows[run].txid == next {
 			next++
@@ -127,7 +129,6 @@ func (r *Recoverer) truncate(ctx context.Context, held *claim, loss *lossPass, c
 		}
 		if run < len(cell.rows) {
 			loss.drop(cell, cell.rows[run:], end+uint64(run))
-			loss.truncated[cell.cell] = true
 		}
 		if run > 0 {
 			cell.rows = cell.rows[:run]
@@ -135,6 +136,21 @@ func (r *Recoverer) truncate(ctx context.Context, held *claim, loss *lossPass, c
 		}
 	}
 	return kept, nil
+}
+
+func (l *lossPass) filled(cell cellRows, next uint64) []txRow {
+	out := make([]txRow, 0, len(cell.rows))
+	for at, row := range cell.rows {
+		for ; next < row.txid; next++ {
+			data, ok := l.tails[rowKey{cell.cell, cell.epoch, next}]
+			if !ok {
+				return append(out, cell.rows[at:]...)
+			}
+			out = append(out, txRow{next, data})
+		}
+		out, next = append(out, row), row.txid+1
+	}
+	return out
 }
 
 func (l *lossPass) drop(cell cellRows, dropped []txRow, keptThrough uint64) {
@@ -160,6 +176,8 @@ func (r *Recoverer) recordDropped(ctx context.Context, loss *lossPass) error {
 		KeptThrough uint64   `json:"opens_at_txid"`
 		TXIDs       []uint64 `json:"txids"`
 		Bytes       string   `json:"bytes"`
+		Facet       bool     `json:"facet,omitempty"`
+		Note        string   `json:"note,omitempty"`
 	}
 	runs := make([]run, len(loss.dropped))
 	for at, dropped := range loss.dropped {
@@ -179,6 +197,10 @@ func (r *Recoverer) recordDropped(ctx context.Context, loss *lossPass) error {
 		}
 		runs[at] = run{Cell: dropped.Cell, Epoch: dropped.Epoch, From: dropped.From, To: dropped.To,
 			KeptThrough: dropped.KeptThrough, TXIDs: txids, Bytes: key}
+		if facetplace.IsFacet(dropped.Cell) {
+			runs[at].Facet = true
+			runs[at].Note = "a facet of a room: if the room does not list it any more, it was deleted before the loss, and nothing of it is missing"
+		}
 	}
 	body, err := json.Marshal(struct {
 		Leader       string         `json:"leader"`

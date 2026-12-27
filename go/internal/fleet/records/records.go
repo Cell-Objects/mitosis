@@ -177,6 +177,7 @@ type NodeLoad struct {
 	Restoring             uint64             `json:"restoring" decode:"default"`
 	RebalancePaused       option.Opt[bool]   `json:"-"`
 	Draining              option.Opt[bool]   `json:"-"`
+	NoCells               bool               `json:"no_cells,omitempty" decode:"default"`
 	ContainerInstances    map[string]uint64  `json:"container_instances,omitempty" decode:"default"`
 }
 

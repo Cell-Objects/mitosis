@@ -17,12 +17,13 @@ type Job struct {
 func (j Job) Run(ctx context.Context) Completed { return j.run(ctx) }
 
 type Completed struct {
-	Event     core.Event
-	timing    stageTiming
-	published publication
-	started   placement
-	watched   watchRef
-	owed      owedProof
+	Event          core.Event
+	timing         stageTiming
+	published      publication
+	started        placement
+	watched        watchRef
+	owed           owedProof
+	lost, endedRun *lostRun
 }
 
 type placement struct {

@@ -1,7 +1,6 @@
 package deploy
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
@@ -19,48 +18,23 @@ const (
 
 const maxScriptNameBytes = 63
 
-const _ = uint(cellscope.MaxCellScope - (len(WorkflowClass) + 1 + maxScriptNameBytes))
-
-func ReservedClasses() []string { return []string{D1Class, WorkflowClass, KVClass, QueueClass} }
-
-func WorkflowClassFor(scriptName string) string { return WorkflowClass + "." + scriptName }
-
-func IsSharedReservedClass(class string) bool {
-	return class == D1Class || class == KVClass || class == QueueClass
-}
-
-func IsWorkflowClass(class string) bool {
-	rest, found := strings.CutPrefix(class, WorkflowClass)
-	return found && strings.HasPrefix(rest, ".")
-}
+const _ = uint(cellscope.MaxClass - (len(WorkflowClass) + 1 + maxScriptNameBytes))
 
 func IsReservedClass(class string) bool {
-	return slices.Contains(ReservedClasses(), class) || IsWorkflowClass(class)
+	return scope.RuntimeClassOf(class) != scope.NoRuntimeClass
 }
 
-func ReservedClassOf(scope string) (class string, ok bool) {
-	class, _, found := strings.Cut(scope, ":")
-	if !found || !IsReservedClass(class) {
+func ReservedClassOf(cell string) (class string, ok bool) {
+	if scope.RuntimeClassOfCell(cell) == scope.NoRuntimeClass {
 		return "", false
 	}
+	class, _, _ = strings.Cut(cell, ":")
 	return class, true
 }
 
-func IsReservedScope(scope string) bool {
-	_, reserved := ReservedClassOf(scope)
-	return reserved
-}
-
 func OperatorHint(class string) string {
-	switch {
-	case class == D1Class:
-		return "use `cellobjects d1`"
-	case class == KVClass:
-		return "use `cellobjects kv`"
-	case class == QueueClass:
-		return "use `cellobjects queue`"
-	case IsWorkflowClass(class):
-		return "use the workflow binding"
+	if hint := scope.RuntimeClassOf(class).Operator(); hint != "" {
+		return hint
 	}
 	return "reach it through its binding"
 }

@@ -8,10 +8,11 @@ import (
 	"strings"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core"
+	"github.com/Cell-Objects/mitosis-go/go/internal/core/machine/internal/cells"
 )
 
 func (m *Machine) Validate() error {
-	wrong := slices.Concat(m.CheckDerived(), m.tooMany(), m.strangers(), m.neverEnds(), m.numbersTwice())
+	wrong := slices.Concat(m.CheckDerived(), m.tooMany(), m.strangers(), m.neverEnds(), m.passedOver(), m.numbersTwice())
 	if len(wrong) == 0 {
 		return nil
 	}
@@ -69,6 +70,20 @@ func (m *Machine) neverEnds() (wrong []string) {
 		}
 		if room.NeedsProof() && !m.gate.ProvesSaves(id) {
 			wrong = append(wrong, fmt.Sprintf("room %s has saved something, and nobody proves it", id))
+		}
+	}
+	return wrong
+}
+
+func (m *Machine) passedOver() (wrong []string) {
+	s := step{Machine: m}
+	renews := !m.draining && s.mayAct() && m.cells.Renewing() < m.config.MaxReleases
+	for id, room := range m.cells.All() {
+		if room.PassedOver && s.quiet(id) {
+			wrong = append(wrong, fmt.Sprintf("a new version has passed over room %s, which could take it", id))
+		}
+		if _, goesOn := room.Phase.(cells.Resident); goesOn && room.Release.IsNone() && renews && s.doorCloses(id) {
+			wrong = append(wrong, fmt.Sprintf("the last seconds of room %s have begun, and its door is open", id))
 		}
 	}
 	return wrong

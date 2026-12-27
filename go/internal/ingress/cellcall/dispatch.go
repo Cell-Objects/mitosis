@@ -190,33 +190,36 @@ func (d *Dispatcher) unreachable(scope string, route Route, err error) error {
 	d.Log.Warn("peer owner unreachable", "scope", logline.Display(scope), "owner", logline.Display(route.Addr),
 		logline.Error(err), "cause", err, "connect", attemptOf(err) == routing.AttemptNeverConnected,
 		"timeout", errors.As(err, &timeout) && timeout.Timeout(), "body", errors.As(err, new(*BodyError)))
-	return away(scope, route, err)
-}
-
-func away(scope string, route Route, err error) error {
 	return &UnreachableError{Scope: scope, Owner: route.Addr, Err: err}
 }
 
-func checkProtocol(route Route) error {
-	if route.Protocol != peerauth.ProtocolVersion {
-		return fmt.Errorf("peer %s speaks incompatible protocol %d", route.Node, route.Protocol)
+func (d *Dispatcher) checkProtocol(scope string, route Route) error {
+	if route.Protocol == peerauth.ProtocolVersion {
+		return nil
 	}
-	return nil
+	d.Log.Warn("peer owner speaks another protocol", "scope", logline.Display(scope), "node", logline.Display(route.Node),
+		"protocol", route.Protocol, "ours", peerauth.ProtocolVersion)
+	return errors.New("the owner's node speaks an incompatible protocol")
 }
 
 func (d *Dispatcher) remote(ctx context.Context, call *Call, route Route) (response *Response, bodyTaken bool, err error) {
-	if err := checkProtocol(route); err != nil {
+	if err := d.checkProtocol(call.Scope, route); err != nil {
 		return nil, false, err
 	}
 	peer := peertunnel.Peer{Node: route.Node, Addr: route.Addr}
 	abort := d.Aborts.arm(ctx, peer, call.Scope, call.RequestID)
 	answer, bodyTaken, err := d.Remote.Fetch(ctx, peer, &peertunnel.Fetch{
 		Scope: call.Scope, Name: call.Name, RequestID: call.RequestID, CapacityHandoff: route.Epoch == 0,
-		Method: call.Method, URL: call.URL, Header: call.Header, Body: call.Body,
+		Method: call.Method, URL: call.URL, Header: call.Header, Body: call.Body, Visitor: call.Visitor,
 	})
 	if err != nil {
-		if ctx.Err() == nil {
-			abort.disarm()
+		if ctx.Err() != nil {
+			return nil, bodyTaken, err
+		}
+		abort.disarm()
+		var broke *peertunnel.SourceError
+		if errors.As(err, &broke) {
+			return nil, bodyTaken, broke
 		}
 		return nil, bodyTaken, d.unreachable(call.Scope, route, err)
 	}
@@ -327,19 +330,19 @@ func (d *Dispatcher) RPC(ctx context.Context, call *peertunnel.RPC) (peertunnel.
 }
 
 func (d *Dispatcher) remoteRPC(ctx context.Context, call *peertunnel.RPC, route Route) (peertunnel.Body, bool, error) {
-	if err := checkProtocol(route); err != nil {
+	if err := d.checkProtocol(call.Scope, route); err != nil {
 		return peertunnel.Body{}, false, err
 	}
 	answer, taken, err := d.Remote.RPC(ctx, peertunnel.Peer{Node: route.Node, Addr: route.Addr}, call)
 	if err != nil {
-		return peertunnel.Body{}, taken, away(call.Scope, route, err)
+		return peertunnel.Body{}, taken, d.unreachable(call.Scope, route, err)
 	}
 	if answer.Stale() {
 		answer.Close()
-		return peertunnel.Body{}, taken, away(call.Scope, route, refusal(answer))
+		return peertunnel.Body{}, taken, d.unreachable(call.Scope, route, refusal(answer))
 	}
 	taken = call.ArgsStream != nil
-	if answer.Status == http.StatusServiceUnavailable && answer.Header.Get(overloadHeader) == "cell" {
+	if Full(answer.Status, answer.Header) {
 		answer.Close()
 		return peertunnel.Body{}, taken, ErrOverloaded
 	}
@@ -351,7 +354,7 @@ func (d *Dispatcher) remoteRPC(ctx context.Context, call *peertunnel.RPC, route 
 	body := answer.Body.Bytes
 	if answer.Body.Stream != nil {
 		if body, err = io.ReadAll(io.LimitReader(answer.Body.Stream, peertunnel.MaxForwardBody+1)); err != nil {
-			return peertunnel.Body{}, taken, away(call.Scope, route, &BodyError{Err: err})
+			return peertunnel.Body{}, taken, d.unreachable(call.Scope, route, &BodyError{Err: err})
 		}
 		if len(body) > peertunnel.MaxForwardBody {
 			return peertunnel.Body{}, taken, peertunnel.ErrBodyTooLarge

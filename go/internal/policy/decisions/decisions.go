@@ -71,9 +71,8 @@ var Points = []Point{
 	{
 		ID:       "DP-5",
 		Decision: "D45",
-		Value:    "the core has one behaviour; every fix lands in Go and on the branch reference/fixed",
-		FlipSpot: "go/internal/core/retired/norustmode_test.go:TestTheCoreHasNoRustMode",
-		Note:     "D37 built default A (the fixes off in a Rust mode); D45 replaced it, swept in step 1a of the core refactor",
+		Value:    "the core has one behaviour; there is no mode that turns a fix off",
+		Note:     "D37 built default A (the fixes off in a Rust mode); D45 replaced it. The Rust core is gone, and the one it was compared with (D147)",
 	},
 	{
 		ID:       "D20",

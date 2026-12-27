@@ -27,7 +27,7 @@ const (
 
 type Verifier interface {
 	Source() string
-	Verify(method, pathAndQuery string, headers http.Header, body []byte, expectedTarget string) error
+	Open(method, pathAndQuery string, headers http.Header, expectedTarget string, body io.Reader, limit int64) ([]byte, error)
 	VerifyNames(headers http.Header) (peerauth.RequestNames, error)
 	Names() place.Names
 	SignAnswer(request http.Header, method, pathAndQuery string, status int, code peerauth.Code, body []byte) http.Header
@@ -93,29 +93,21 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 		target = r.URL.RequestURI()
 	}
 	path, _, _ := strings.Cut(target, "?")
-	limit := int64(MaxControlBody)
-	if path == AppendPath {
+	upload, limit := io.Reader(r.Body), int64(MaxControlBody)
+	switch path {
+	case AppendPath:
 		limit = MaxAppendBody
-	}
-	var body []byte
-	var err error
-	if path != StreamPath {
-		body, err = readBody(r, limit)
-	} else if r.ProtoMajor < 2 {
-		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
-			respond(w, http.StatusBadRequest, "stream requires a full-duplex connection")
-			return
+	case StreamPath:
+		upload, limit = http.NoBody, 0
+		if r.ProtoMajor < 2 {
+			if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+				respond(w, http.StatusBadRequest, "stream requires a full-duplex connection")
+				return
+			}
 		}
 	}
-	if errors.Is(err, errBodyTooLarge) {
-		respond(w, http.StatusRequestEntityTooLarge, err.Error())
-		return
-	}
+	body, err := h.verifier.Open(r.Method, target, r.Header, h.verifier.Source(), upload, limit)
 	if err != nil {
-		respond(w, http.StatusBadRequest, "invalid log body: "+err.Error())
-		return
-	}
-	if err := h.verifier.Verify(r.Method, target, r.Header, body, h.verifier.Source()); err != nil {
 		status := http.StatusUnauthorized
 		var refusal interface{ Status() int }
 		if errors.As(err, &refusal) {
@@ -199,19 +191,6 @@ func control(body []byte, req any, leader *string) error {
 		return fmt.Errorf("invalid log leader identity: %w", err)
 	}
 	return nil
-}
-
-var errBodyTooLarge = errors.New("request body too large")
-
-func readBody(r *http.Request, limit int64) ([]byte, error) {
-	if r.ContentLength > limit {
-		return nil, errBodyTooLarge
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-	if int64(len(body)) > limit {
-		return nil, errBodyTooLarge
-	}
-	return body, err
 }
 
 const plainText = "text/plain; charset=utf-8"

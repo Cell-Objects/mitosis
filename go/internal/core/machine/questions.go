@@ -42,7 +42,12 @@ func (m *Machine) Shedding() bool { return m.shedding() }
 
 func (m *Machine) MemoryHeadroom() bool { return m.memory.headroom }
 
-func (m *Machine) CurrentGeneration() uint64 { return m.versions.Current }
+func (m *Machine) CurrentGeneration() uint64 {
+	if last := len(m.versions.came) - 1; last >= 0 {
+		return m.versions.came[last].Id
+	}
+	return 0
+}
 
 func (m *Machine) Occupied() uint { return m.cells.InMemory() }
 

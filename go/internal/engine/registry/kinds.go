@@ -26,6 +26,7 @@ type Owner uint8
 const (
 	Anyone Owner = iota
 	OfRequest
+	OfCell
 )
 
 type Use uint8
@@ -101,9 +102,9 @@ var FromEngine = map[Number]Kind{
 	76: {Name: "QueueDispatch", Class: Request, Use: Served, Owner: OfRequest},
 	77: {Name: "R2Op", Class: Request, Use: Served, Owner: OfRequest},
 	78: {Name: "KvBlob", Class: Request, Use: Served, Owner: OfRequest},
-	79: {Name: "Tcp", Class: Request, Use: Refused, Owner: OfRequest},
+	79: {Name: "Tcp", Class: Request, Use: Served, Owner: OfRequest},
 	80: {Name: "Container", Class: Request, Use: Refused, Owner: OfRequest},
-	81: {Name: "Facet", Class: Request, Use: Refused, Owner: OfRequest},
+	81: {Name: "Facet", Class: Request, Use: Served, Owner: OfCell},
 	82: {Name: "WsConnect", Class: Request, Use: Served, Owner: OfRequest},
 
 	83: {Name: "CancelEgress", Class: Event, Use: Own, Invalid: Drop, Waiting: "nobody: the node's answer comes all the same"},
@@ -156,6 +157,10 @@ func Addressed(m *wire.FromEngine) *Problem {
 		return &Problem{Reason: WrongPlace, Field: kind.Name}
 	case kind.Owner == OfRequest && m.GetReqId() == 0:
 		return &Problem{Reason: MissingField, Field: kind.Name + ".req_id"}
+	case kind.Owner == OfCell && m.GetCell() == "":
+		return &Problem{Reason: MissingField, Field: kind.Name + ".cell"}
+	case kind.Owner == OfCell && m.GetReqId() != 0:
+		return &Problem{Reason: WrongPlace, Field: kind.Name + ".req_id"}
 	}
 	return nil
 }

@@ -72,7 +72,7 @@ func (n *Node) retireIdle(s *engineSlot) {
 	s.activeMu.Unlock()
 	for _, app := range apps {
 		app.loading.Lock()
-		app.surface.replaced(0, "", "", false)
+		app.surface.replaced(nil, false)
 		app.current.Store(nil)
 		app.deployed = nil
 		app.failed = nil

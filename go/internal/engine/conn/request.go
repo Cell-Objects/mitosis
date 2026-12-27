@@ -48,7 +48,7 @@ func (r *Request[In]) Own(what string, release func(cause error)) *lifecycle.Own
 	return r.scope.Own(what, release)
 }
 
-func (r *Request[In]) Reply(m proto.Message) error {
+func (r *Request[In]) Reply(m proto.Message, uploads ...*Upload) error {
 	out, ok := m.(message)
 	if !ok || out.ProtoReflect().Type() != r.c.newOut().ProtoReflect().Type() {
 		return errors.New("the reply is not an envelope this side sends")
@@ -57,27 +57,32 @@ func (r *Request[In]) Reply(m proto.Message) error {
 	first := r.life.Answer()
 	r.mu.Unlock()
 	if !first {
-		r.c.giveBack(out, "nobody took the answer")
 		return ErrAnswered
 	}
-	return r.answer(out)
+	return r.answer(out, uploads...)
 }
 
 func (r *Request[In]) Refuse(kind wire.ErrorKind, text string) error {
 	return r.Reply(r.c.refusal(r.m, kind, text))
 }
 
-func (r *Request[In]) answer(m message) error {
-	err := r.c.reply(context.Background(), r.m, m)
-	if err != nil {
-		r.c.giveBack(m, "nobody took the answer")
-		if r.c.failure() == nil && !errors.Is(err, ErrNoRequest) {
-			_ = r.c.reply(context.Background(), r.m,
-				r.c.refusal(r.m, wire.ErrorKind_ERROR_KIND_INTERNAL, "the reply could not be sent: "+err.Error()))
+func (r *Request[In]) answer(m message, uploads ...*Upload) error {
+	ctx := context.Background()
+	if len(uploads) > 0 {
+		ctx = r.in.ctx
+	}
+	err := r.c.reply(ctx, r.m, m, uploads)
+	if err != nil && r.c.failure() == nil && !errors.Is(err, ErrNoRequest) {
+		kind, text := wire.ErrorKind_ERROR_KIND_INTERNAL, "the reply could not be sent: "+err.Error()
+		if r.withdrawn() != nil {
+			kind, text = wire.ErrorKind_ERROR_KIND_CANCELLED, withdrawnText
 		}
+		_ = r.c.reply(context.Background(), r.m, r.c.refusal(r.m, kind, text), nil)
 	}
 	return err
 }
+
+const withdrawnText = "the request was withdrawn"
 
 func (r *Request[In]) run(work func(), unanswered func(In, wire.ErrorKind)) {
 	r.c.ownStreams(&r.scope, r.m, wire.StreamCode_STREAM_CODE_REFUSED)
@@ -96,7 +101,7 @@ func (r *Request[In]) run(work func(), unanswered func(In, wire.ErrorKind)) {
 	}
 	kind, text := wire.ErrorKind_ERROR_KIND_INTERNAL, "the request was not answered"
 	if why == lifecycle.Cancelled {
-		kind, text = wire.ErrorKind_ERROR_KIND_CANCELLED, "the request was withdrawn"
+		kind, text = wire.ErrorKind_ERROR_KIND_CANCELLED, withdrawnText
 	}
 	if unanswered != nil {
 		unanswered(r.Message, kind)
@@ -139,20 +144,17 @@ func (c *core) refuseStreams(m message, code wire.StreamCode) {
 	}
 }
 
-func (c *core) giveBack(m message, text string) {
-	if c.streamsOf != nil {
-		c.resetStreams(c.streamsOf(m), text)
-	}
-}
-
-func (c *core) resetStreams(handles []uint64, text string) {
-	if len(handles) == 0 {
+func (c *core) resetUploads(uploads []*Upload, text string) {
+	if len(uploads) == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, handle := range handles {
-		if s := c.sends[handle]; s != nil && s.bound {
+	for _, u := range uploads {
+		if u.stream == nil {
+			continue
+		}
+		if s := u.stream.s; s.bound {
 			err := &StreamError{Code: wire.StreamCode_STREAM_CODE_CANCELLED, Message: text, BeforeBody: s.sent == 0}
 			s.resetLocked(err.Code, err.Message, err)
 			s.left()

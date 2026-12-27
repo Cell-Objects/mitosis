@@ -103,12 +103,12 @@ func (h *Handler) spawn(f func()) bool {
 	return true
 }
 
-func reply(r *cellhost.Request, m *wire.WsConnectReply) {
-	_ = r.Reply(&wire.ToEngine{Msg: &wire.ToEngine_WsConnectReply{WsConnectReply: m}})
+func reply(r *cellhost.Request, m *wire.WsConnectReply, uploads ...*conn.Upload) error {
+	return r.Reply(&wire.ToEngine{Msg: &wire.ToEngine_WsConnectReply{WsConnectReply: m}}, uploads...)
 }
 
 func refuse(r *cellhost.Request, kind wire.ErrorKind, text string) {
-	reply(r, &wire.WsConnectReply{Error: &wire.Error{Kind: kind, Message: text}})
+	_ = reply(r, &wire.WsConnectReply{Error: &wire.Error{Kind: kind, Message: text}})
 }
 
 func (h *Handler) Serve(ctx context.Context, r *cellhost.Request) {
@@ -164,7 +164,7 @@ func (h *Handler) Serve(ctx context.Context, r *cellhost.Request) {
 		refuse(r, wire.ErrorKind_ERROR_KIND_UPSTREAM, declined.Error())
 		return
 	case err != nil:
-		reply(r, &wire.WsConnectReply{Error: failure(err)})
+		_ = reply(r, &wire.WsConnectReply{Error: failure(err)})
 		return
 	}
 	if node, err := h.Cells.Opened(cell, r.Epoch()); ctx.Err() != nil || err != nil || node != r.Node {
@@ -200,7 +200,7 @@ func (h *Handler) Serve(ctx context.Context, r *cellhost.Request) {
 		return
 	}
 	given = true
-	reply(r, answer)
+	_ = reply(r, answer)
 }
 
 func (h *Handler) dialWorker(ctx context.Context, r *cellhost.Request, call *wire.WsConnect) {
@@ -234,7 +234,7 @@ func (h *Handler) dialWorker(ctx context.Context, r *cellhost.Request, call *wir
 		refuse(r, wire.ErrorKind_ERROR_KIND_UPSTREAM, declined.Error())
 		return
 	case err != nil:
-		reply(r, &wire.WsConnectReply{Error: failure(err)})
+		_ = reply(r, &wire.WsConnectReply{Error: failure(err)})
 		return
 	case ctx.Err() != nil:
 		h.abandon(remote, 1001, "request ended")
@@ -271,7 +271,7 @@ func (h *Handler) dialWorker(ctx context.Context, r *cellhost.Request, call *wir
 		refuse(r, wire.ErrorKind_ERROR_KIND_CANCELLED, "the node stops")
 		return
 	}
-	reply(r, answer)
+	_ = reply(r, answer)
 }
 
 func (h *Handler) holdWorkerSocket(req uint64) (release func(), refusal string) {
@@ -353,7 +353,7 @@ func (h *Handler) bind(ctx context.Context, r *cellhost.Request, call *wire.WsCo
 		return
 	}
 	given = true
-	reply(r, &wire.WsConnectReply{})
+	_ = reply(r, &wire.WsConnectReply{})
 }
 
 func (h *Handler) target(ctx context.Context, r *cellhost.Request, target *wire.WsTarget) (*wsclient.Conn, error) {
@@ -450,15 +450,14 @@ func (discard) Message(context.Context, wsclient.Message) error { return nil }
 func (discard) Closed(uint16, string, bool)                     {}
 
 func (h *Handler) answerDeclined(r *cellhost.Request, declined *wsclient.Declined) {
-	sending, err := body.Open(r, body.Out{Stream: declined.Body, Length: -1})
-	if err != nil {
-		refuse(r, wire.ErrorKind_ERROR_KIND_INTERNAL, err.Error())
-		return
-	}
-	reply(r, &wire.WsConnectReply{
+	sending := body.Prepare(body.Out{Stream: declined.Body, Length: -1})
+	if err := reply(r, &wire.WsConnectReply{
 		Response: &wire.HttpResponseHead{Status: uint32(declined.Status), Headers: headers(declined.Header)},
 		Body:     sending.Body,
-	})
+	}, sending.Uploads...); err != nil {
+		sending.Abandon()
+		return
+	}
 	sending.Pump(h.ctx, nil, func(error) wire.StreamCode { return wire.StreamCode_STREAM_CODE_UPSTREAM })
 }
 

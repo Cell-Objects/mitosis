@@ -69,6 +69,15 @@ func (s CapacitySample) Peers() (peers []coretypes.CapacityPeer, unreadable []er
 	return s.JudgedPeers(nil)
 }
 
+func (s CapacitySample) NoCells() (nodes []string) {
+	for _, raw := range s.Leases {
+		if lease, err := DecodeNodeLease(raw); err == nil && lease.Load.NoCells {
+			nodes = append(nodes, lease.Node)
+		}
+	}
+	return nodes
+}
+
 func (s CapacitySample) JudgedPeers(judge func(NodeLease) uint64) (peers []coretypes.CapacityPeer, unreadable []error) {
 	peers = make([]coretypes.CapacityPeer, 0, len(s.Leases))
 	for _, raw := range s.Leases {

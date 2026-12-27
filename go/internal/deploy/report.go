@@ -7,6 +7,9 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/protocol"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 )
 
 type countingWriter int
@@ -17,7 +20,9 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 }
 
 func (b *Built) Report(out io.Writer, programVersion string) {
-	line := func(format string, args ...any) { _, _ = fmt.Fprintf(out, format+"\n", args...) }
+	line := func(format string, args ...any) {
+		_, _ = fmt.Fprintln(out, shown.Line(fmt.Sprintf(format, args...)))
+	}
 	total := 0
 	var compressed countingWriter
 	encoder := gzip.NewWriter(&compressed)
@@ -57,58 +62,53 @@ func kib(size uint64) string { return fmt.Sprintf("%.2f KiB", float64(size)/1024
 type reportBinding struct{ name, resource string }
 
 func (b *Built) reportBindings() []reportBinding {
-	metadata, err := parseJSON(b.Manifest.RawMetadata)
-	if err != nil {
-		return nil
-	}
-	declared, _ := member(metadata, "bindings")
-	bindings, _ := declared.([]any)
 	var shown []reportBinding
-	for _, binding := range bindings {
-		name, named := textMember(binding, "name")
-		kind, _ := textMember(binding, "type")
+	for _, binding := range protocol.Bindings(b.Manifest.RawMetadata) {
+		name, named := binding.Text("name")
 		if !named {
 			continue
 		}
 		row := func(label, key string) (string, string, bool) {
-			resource, ok := textMember(binding, key)
+			resource, ok := binding.Text(key)
 			return label, resource, ok
 		}
 		var label, resource string
 		ok := true
-		switch kind {
-		case "assets":
+		switch binding.Type() {
+		case protocol.BindingAssets:
 			label, resource = "Assets", "Static Assets"
-		case "durable_object_namespace":
+		case protocol.BindingDurableObject:
 			label, resource, ok = row("", "class_name")
 			label, resource = resource, "Durable Object"
 			if slices.Contains(b.Manifest.SqliteClasses, label) {
 				resource = "Durable Object (SQLite)"
 			}
-		case "service":
+		case protocol.BindingService:
 			label, resource, ok = row("Service", "service")
-			if entrypoint, set := textMember(binding, "entrypoint"); set {
+			if entrypoint, set := binding.Text("entrypoint"); set {
 				resource += "#" + entrypoint
 			}
-		case "d1":
+		case protocol.BindingD1:
 			label, resource, ok = row("D1", "database_name")
-		case "workflow":
+		case protocol.BindingWorkflow:
 			label, resource, ok = row("Workflow", "workflow_name")
-		case "kv":
+		case protocol.BindingKV:
 			label, resource, ok = row("KV", "id")
-		case "queue":
+		case protocol.BindingQueue:
 			label, resource, ok = row("Queue", "queue")
-		case "r2_bucket":
+		case protocol.BindingR2Bucket:
 			label, resource, ok = row("R2", "bucket_name")
-		case "r2_remote_bucket":
+		case protocol.BindingR2RemoteBucket:
 			label, resource, ok = row("R2, own bucket", "bucket")
-		case "worker_loader":
+		case protocol.BindingWorkerLoader:
 			label, resource = "Worker Loader", "Dynamic Workers"
-		case "plain_text":
+		case protocol.BindingPlainText:
 			if strings.HasPrefix(name, r2CredentialPrefix) {
 				continue
 			}
 			label, resource = "Text", "Environment Variable"
+		case protocol.BindingAI, protocol.BindingD1Opener, protocol.BindingR2RemoteOpener:
+			continue
 		default:
 			continue
 		}

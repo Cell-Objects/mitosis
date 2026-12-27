@@ -342,7 +342,11 @@ func (s *sampler) tellShedding(ctx context.Context) {
 	for instance, slot := range s.instances() {
 		shedding := global || slot != nil && slot.pressured.Load() == instance
 		last := s.told[instance.ID]
-		if last != shedding && s.setShedding(ctx, instance, shedding) {
+		log := s.log
+		if slot != nil {
+			log = slot.log
+		}
+		if last != shedding && setShedding(ctx, instance, shedding, log) {
 			last = shedding
 		}
 		current[instance.ID] = last
@@ -350,7 +354,7 @@ func (s *sampler) tellShedding(ctx context.Context) {
 	s.told = current
 }
 
-func (s *sampler) setShedding(ctx context.Context, instance *enginehost.Instance, shedding bool) bool {
+func setShedding(ctx context.Context, instance *enginehost.Instance, shedding bool, log *slog.Logger) bool {
 	ctx, cancel := context.WithTimeout(ctx, engineCallWait)
 	defer cancel()
 	err := instance.SetShedding(ctx, shedding)
@@ -358,7 +362,7 @@ func (s *sampler) setShedding(ctx context.Context, instance *enginehost.Instance
 	var peer *conn.PeerError
 	switch {
 	case errors.As(err, &peer):
-		s.log.Warn("the engine did not take the shedding flag", "event", "engine_shedding_refused", "engine", instance.ID,
+		log.Warn("the engine did not take the shedding flag", "event", "engine_shedding_refused", "engine", instance.ID,
 			"shedding", shedding, logline.Error(err))
 	case err != nil:
 		return false

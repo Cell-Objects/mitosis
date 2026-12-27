@@ -38,7 +38,7 @@ func (r *Refusal) Error() string {
 	case Rejected:
 		return "refusing to send: the output gate refused the ticket (" + r.Detail + ")"
 	case Unpersisted:
-		return "refusing to send: the facet's write did not reach its database (" + r.Detail + ")"
+		return "refusing to send: the facet's write is not proven durable (" + r.Detail + ")"
 	case Dropped:
 		return "output gate dropped"
 	case NoGate:

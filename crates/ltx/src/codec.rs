@@ -20,12 +20,6 @@ enum DecoderState {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PageEncoding {
-    LegacyFrame,
-    SizedBlock,
-}
-
 pub(crate) struct Decoder<R> {
     reader: R,
     state: DecoderState,
@@ -86,7 +80,7 @@ impl<R: Read> Decoder<R> {
             self.reader.read_exact(&mut size_bytes)?;
             self.hash.update(&size_bytes);
             let compressed_size = u32::from_be_bytes(size_bytes) as usize;
-            if compressed_size > crate::lz4_block::compress_bound(data.len()) {
+            if compressed_size > compress_bound(data.len()) {
                 return Err(Error::LTXCorrupted);
             }
             let mut compressed = vec![0; compressed_size];
@@ -167,8 +161,6 @@ pub(crate) struct Encoder<W> {
     pub(crate) trailer: Trailer,
     hash: Crc64,
     index: BTreeMap<u32, (u64, u64)>,
-    compressor: crate::lz4_block::Compressor,
-    page_encoding: PageEncoding,
     bytes_written: u64,
     previous_page_number: u32,
     header_written: bool,
@@ -177,22 +169,12 @@ pub(crate) struct Encoder<W> {
 
 impl<W: Write> Encoder<W> {
     pub(crate) fn new_legacy(writer: W) -> Self {
-        Self::new(writer, PageEncoding::LegacyFrame)
-    }
-
-    pub(crate) fn new_block(writer: W) -> Self {
-        Self::new(writer, PageEncoding::SizedBlock)
-    }
-
-    fn new(writer: W, page_encoding: PageEncoding) -> Self {
         Self {
             writer,
             header: Header::default(),
             trailer: Trailer::default(),
             hash: Crc64::new(),
             index: BTreeMap::new(),
-            compressor: crate::lz4_block::Compressor::default(),
-            page_encoding,
             bytes_written: 0,
             previous_page_number: 0,
             header_written: false,
@@ -212,7 +194,7 @@ impl<W: Write> Encoder<W> {
         Ok(())
     }
 
-    pub(crate) fn encode_page(&mut self, mut page: PageHeader, data: &[u8]) -> Result<()> {
+    pub(crate) fn encode_page(&mut self, page: PageHeader, data: &[u8]) -> Result<()> {
         if !self.header_written
             || self.closed
             || page.pgno > self.header.commit
@@ -243,32 +225,17 @@ impl<W: Write> Encoder<W> {
         }
 
         let offset = self.bytes_written;
-        let compressed = match self.page_encoding {
-            PageEncoding::LegacyFrame => {
-                if page.flags != 0 {
-                    return Err(Error::LTXCorrupted);
-                }
-                self.write_hashed(&page.marshal())?;
-                let frame_info = lz4_flex::frame::FrameInfo::new()
-                    .block_size(lz4_flex::frame::BlockSize::Max64KB)
-                    .block_mode(lz4_flex::frame::BlockMode::Independent)
-                    .content_checksum(true);
-                let mut encoder =
-                    lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, Vec::new());
-                encoder.write_all(data)?;
-                encoder.finish().map_err(|_| Error::LTXCorrupted)?
-            }
-            PageEncoding::SizedBlock => {
-                let compressed = self.compressor.compress(data);
-                page.flags |= PAGE_HEADER_FLAG_SIZE;
-                self.write_hashed(&page.marshal())?;
-                let size = u32::try_from(compressed.len())
-                    .map_err(|_| Error::LTXCorrupted)?
-                    .to_be_bytes();
-                self.write_hashed(&size)?;
-                compressed
-            }
-        };
+        if page.flags != 0 {
+            return Err(Error::LTXCorrupted);
+        }
+        self.write_hashed(&page.marshal())?;
+        let frame_info = lz4_flex::frame::FrameInfo::new()
+            .block_size(lz4_flex::frame::BlockSize::Max64KB)
+            .block_mode(lz4_flex::frame::BlockMode::Independent)
+            .content_checksum(true);
+        let mut encoder = lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, Vec::new());
+        encoder.write_all(data)?;
+        let compressed = encoder.finish().map_err(|_| Error::LTXCorrupted)?; // SHIELD
         self.writer.write_all(&compressed)?;
         self.bytes_written += compressed.len() as u64;
         self.hash.update(data);
@@ -317,68 +284,20 @@ impl<W: Write> Encoder<W> {
     }
 }
 
-fn verify_page_index(bytes: &[u8]) -> Result<()> {
-    decode_page_index(bytes).map(|_| ())
+fn compress_bound(size: usize) -> usize { // SHIELD
+    size + size / 255 + 16 // SHIELD
 }
 
-pub(crate) fn decode_page_index(bytes: &[u8]) -> Result<Vec<(u32, u64, u64)>> {
+fn verify_page_index(bytes: &[u8]) -> Result<()> {
     let mut position = 0;
-    let mut entries = Vec::new();
-    loop {
-        let page_number = read_uvarint(bytes, &mut position)?;
-        if page_number == 0 {
-            break;
-        }
-        let offset = read_uvarint(bytes, &mut position)?;
-        let size = read_uvarint(bytes, &mut position)?;
-        entries.push((page_number as u32, offset, size));
+    while read_uvarint(bytes, &mut position)? != 0 { // SHIELD
+        read_uvarint(bytes, &mut position)?; // SHIELD
+        read_uvarint(bytes, &mut position)?; // SHIELD
     }
     if position != bytes.len() {
         return Err(Error::LTXCorrupted);
     }
-    Ok(entries)
-}
-
-pub(crate) fn decode_page_frame_of(frame: &[u8], page_size: usize, pgno: u32) -> Result<Vec<u8>> {
-    let header = frame.get(..PAGE_HEADER_SIZE).ok_or(Error::LTXCorrupted)?;
-    if PageHeader::parse(header)?.pgno != pgno {
-        return Err(Error::LTXCorrupted);
-    }
-    decode_page_frame(frame, page_size)
-}
-
-pub(crate) fn decode_page_frame(frame: &[u8], page_size: usize) -> Result<Vec<u8>> {
-    let mut reader = std::io::Cursor::new(frame);
-    let mut header_bytes = [0; PAGE_HEADER_SIZE];
-    reader.read_exact(&mut header_bytes)?;
-    let page = PageHeader::parse(&header_bytes)?;
-    if page.is_zero() {
-        return Err(Error::LTXCorrupted);
-    }
-    page.validate()?;
-
-    let mut data = vec![0u8; page_size];
-    if page.flags & PAGE_HEADER_FLAG_SIZE != 0 {
-        let mut size_bytes = [0; 4];
-        reader.read_exact(&mut size_bytes)?;
-        let compressed_size = u32::from_be_bytes(size_bytes) as usize;
-        if compressed_size > crate::lz4_block::compress_bound(page_size) {
-            return Err(Error::LTXCorrupted);
-        }
-        let mut compressed = vec![0; compressed_size];
-        reader.read_exact(&mut compressed)?;
-        let n = lz4_flex::block::decompress_into(&compressed, &mut data)
-            .map_err(|_| Error::LTXCorrupted)?;
-        if n != page_size {
-            return Err(Error::LTXCorrupted);
-        }
-    } else {
-        let mut decoder = lz4_flex::frame::FrameDecoder::new(&mut reader);
-        decoder
-            .read_exact(&mut data)
-            .map_err(|_| Error::LTXCorrupted)?;
-    }
-    Ok(data)
+    Ok(())
 }
 
 pub(crate) fn decode_page_frame_at( // SHIELD
@@ -399,7 +318,7 @@ pub(crate) fn decode_page_frame_at( // SHIELD
         let mut size_bytes = [0; 4];
         reader.read_exact(&mut size_bytes)?;
         let compressed_size = u32::from_be_bytes(size_bytes) as usize;
-        if compressed_size > crate::lz4_block::compress_bound(page_size) {
+        if compressed_size > compress_bound(page_size) {
             return Err(Error::LTXCorrupted);
         }
         let mut compressed = vec![0; compressed_size];

@@ -76,8 +76,8 @@ func Agreement(ranges []Range, need int) (Range, bool) {
 				common.To = min(common.To, other.To)
 			}
 		}
-		narrower := common.To-common.From < best.To-best.From
-		if count > most || (count == most && narrower) {
+		earlier := common.From < best.From
+		if count > most || (count == most && earlier) {
 			best, most = common, count
 		}
 	}

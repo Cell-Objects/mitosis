@@ -29,7 +29,7 @@ func (h *Host) onStarted(_ context.Context, e *cellhost.Event) {
 
 func (h *Host) onState(_ context.Context, e *cellhost.Event) {
 	cell, state := e.Message.GetCell(), e.Message.GetWsState()
-	if cell == "" || state.GetWsId() == 0 {
+	if cell == "" || state.GetWsId() == 0 || state.GetWsId()>>63 != 0 {
 		h.refuse(e, "a WebSocket state names no socket of a cell")
 		return
 	}

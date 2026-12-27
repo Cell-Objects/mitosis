@@ -59,43 +59,21 @@ pub(super) fn op_storage_put(
     let Some(value) = serialize_storage_value(scope, args.get(2)) else {
         return;
     };
+    if !write_queued_first(scope, &s) { // SHIELD
+        return; // SHIELD
+    }
     if let Err(error) = storage::put_serialized(&s, &k, &value) {
         throw_storage_error(scope, "put", error);
     }
 }
-pub(super) fn op_storage_put_many(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(1)) else {
-        throw_storage_error(scope, "put", "entries must be an array");
-        return;
-    };
-    let mut serialized = Vec::with_capacity(entries.length() as usize);
-    for index in 0..entries.length() {
-        let Some(entry) = entries.get_index(scope, index) else {
-            return;
-        };
-        let Ok(entry) = v8::Local::<v8::Array>::try_from(entry) else {
-            throw_storage_error(scope, "put", "entry must be a key/value pair");
-            return;
-        };
-        let Some(key) = entry.get_index(scope, 0) else {
-            return;
-        };
-        let Some(value) = entry.get_index(scope, 1) else {
-            return;
-        };
-        let Some(value) = serialize_storage_value(scope, value) else {
-            return;
-        };
-        serialized.push((key.to_rust_string_lossy(scope), value));
-    }
-    if let Err(error) = storage::put_many_serialized(&cell, &serialized) {
-        throw_storage_error(scope, "put", error);
-    }
+const STUB_ROW: u8 = 2; // SHIELD
+
+fn row_from_js(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Result<Vec<u8>, &'static str> { // SHIELD
+    let bytes = view_bytes(value).ok_or("serialized row must be bytes")?; // SHIELD
+    if bytes.first() == Some(&STUB_ROW) && actor_runtime_state(scope).grants.is_some() { // SHIELD
+        return Err("a dynamically loaded Worker cannot store a stub"); // SHIELD
+    } // SHIELD
+    Ok(bytes) // SHIELD
 }
 
 pub(super) fn op_storage_put_serialized(
@@ -105,27 +83,16 @@ pub(super) fn op_storage_put_serialized(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
-    let Some(bytes) = view_bytes(args.get(2)) else {
-        throw_storage_error(scope, "put", "serialized row must be bytes");
-        return;
-    };
+    let bytes = match row_from_js(scope, args.get(2)) { // SHIELD
+        Ok(bytes) => bytes,
+        Err(why) => return throw_storage_error(scope, "put", why), // SHIELD
+    }; // SHIELD
+    if !write_queued_first(scope, &cell) { // SHIELD
+        return; // SHIELD
+    }
     if let Err(error) = storage::put_serialized(&cell, &key, &bytes) {
         throw_storage_error(scope, "put", error);
     }
-}
-
-pub(super) fn op_storage_queue_put_serialized(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let key = args.get(1).to_rust_string_lossy(scope);
-    let Some(bytes) = view_bytes(args.get(2)) else {
-        throw_storage_error(scope, "put", "serialized row must be bytes");
-        return;
-    };
-    queue_serialized_puts(scope, cell, vec![(key, bytes)]);
 }
 
 pub(super) fn actor_runtime_state(scope: &mut v8::PinScope) -> Arc<ActorRuntimeState> {
@@ -135,14 +102,18 @@ pub(super) fn actor_runtime_state(scope: &mut v8::PinScope) -> Arc<ActorRuntimeS
         .clone()
 }
 
-fn queue_serialized_puts(scope: &mut v8::PinScope, cell: String, entries: Vec<(String, Vec<u8>)>) {
-    actor_runtime_state(scope)
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .entry(cell)
-        .or_default()
-        .extend(entries);
+fn queue_puts(scope: &mut v8::PinScope, cell: &str, rows: Vec<storage::QueuedWrite>) { // SHIELD
+    if let Err(error) = storage::queue_writes(cell, rows) { // SHIELD
+        throw_storage_error(scope, "put", error);
+    }
+}
+
+fn write_queued_first(scope: &mut v8::PinScope, cell: &str) -> bool { // SHIELD
+    let written = storage::flush_writes(cell); // SHIELD
+    if let Err(error) = &written { // SHIELD
+        throw_storage_error(scope, "put", error);
+    }
+    written.is_ok() // SHIELD
 }
 
 pub(super) fn op_storage_queue_put(
@@ -155,7 +126,7 @@ pub(super) fn op_storage_queue_put(
     let Some(value) = serialize_storage_value(scope, args.get(2)) else {
         return;
     };
-    queue_serialized_puts(scope, cell, vec![(key, value)]);
+    queue_puts(scope, &cell, vec![(key, Some(value))]); // SHIELD
 }
 
 pub(super) fn op_storage_queue_put_many(
@@ -168,7 +139,8 @@ pub(super) fn op_storage_queue_put_many(
         throw_storage_error(scope, "put", "entries must be an array");
         return;
     };
-    let mut serialized = Vec::with_capacity(entries.length() as usize);
+    let serialized = args.get(2).is_true(); // SHIELD
+    let mut rows = Vec::with_capacity(entries.length() as usize); // SHIELD
     for index in 0..entries.length() {
         let Some(entry) = entries.get_index(scope, index) else {
             return;
@@ -183,12 +155,35 @@ pub(super) fn op_storage_queue_put_many(
         let Some(value) = entry.get_index(scope, 1) else {
             return;
         };
-        let Some(value) = serialize_storage_value(scope, value) else {
-            return;
+        let row = if serialized { // SHIELD
+            match row_from_js(scope, value) { // SHIELD
+                Ok(row) => row, // SHIELD
+                Err(why) => return throw_storage_error(scope, "put", why), // SHIELD
+            } // SHIELD
+        } else { // SHIELD
+            let Some(row) = serialize_storage_value(scope, value) else { // SHIELD
+                return;
+            };
+            row
         };
-        serialized.push((key.to_rust_string_lossy(scope), value));
+        rows.push((key.to_rust_string_lossy(scope), Some(row))); // SHIELD
+    } // SHIELD
+    queue_puts(scope, &cell, rows); // SHIELD
+} // SHIELD
+
+pub(super) fn op_storage_queue_delete( // SHIELD
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let queued = storage_string_array(scope, args.get(1)) // SHIELD
+        .map_err(anyhow::Error::msg)
+        .and_then(|keys| storage::queue_deletes(&cell, keys)); // SHIELD
+    match queued { // SHIELD
+        Ok(deleted) => rv.set(v8::Number::new(scope, deleted as f64).into()),
+        Err(error) => throw_storage_error(scope, "delete", error),
     }
-    queue_serialized_puts(scope, cell, serialized);
 }
 
 pub(super) fn op_storage_flush_pending_puts(
@@ -197,22 +192,7 @@ pub(super) fn op_storage_flush_pending_puts(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    if let Err(error) = flush_pending_puts(scope, &cell) {
-        throw_storage_error(scope, "put", error);
-    }
-}
-
-fn flush_pending_puts(scope: &mut v8::PinScope, cell: &str) -> Result<(), String> {
-    let entries = actor_runtime_state(scope)
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .remove(cell)
-        .unwrap_or_default();
-    if entries.is_empty() {
-        return Ok(());
-    }
-    storage::put_many_serialized(cell, &entries).map_err(|error| error.to_string())
+    write_queued_first(scope, &cell); // SHIELD
 }
 
 pub(super) fn op_storage_sync(
@@ -260,26 +240,20 @@ pub(super) fn op_storage_sync(
             Some(error) => EgressGate::Unpersisted(error),
             None => EgressGate::Facet(
                 Box::new(EgressGate::Wrote(
-                    root.cell,
+                    AskedSave::new(root.cell, root.epoch, root.heard.saves().position, Default::default()), // SHIELD
                     cellobjects_engine_logic::Channel::Sync, // SHIELD
-                    root.position,
-                    Some(root.epoch),
-                    context.host_request(), // SHIELD
+                    RaisedBy { request: context.host_request(), end: frame.end.clone() }, // SHIELD
                 )),
                 root.stream,
                 root.epoch,
+                frame.end,
             ),
         },
-        None => {
-            storage::proof_asked(&cell); // SHIELD
-            EgressGate::Wrote( // SHIELD
-                cell.clone(),
-                cellobjects_engine_logic::Channel::Sync, // SHIELD
-                sample.position,
-                Some(sample.epoch),
-                context.host_request(), // SHIELD
-            ) // SHIELD
-        } // SHIELD
+        None => EgressGate::Wrote(
+            storage::ask_proof(&cell, sample.position), // SHIELD
+            cellobjects_engine_logic::Channel::Sync, // SHIELD
+            RaisedBy { request: context.host_request(), end: frame.end }, // SHIELD
+        ),
     };
     let id = asyncrt::enqueue(async move {
         egress_gate_verdict(gate)
@@ -296,21 +270,18 @@ pub(super) fn op_storage_cancel_pending_puts(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    actor_runtime_state(scope)
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .remove(&cell);
+    storage::cancel_writes(&cell); // SHIELD
 }
 
 pub(super) fn op_sql_ingest(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let input = args.get(1).to_rust_string_lossy(scope);
-    let out = match storage::sql_ingest(&cell, &input) {
+    let ingested = storage::flush_before_sql(&cell, &input).and_then(|()| storage::sql_ingest(&cell, &input)); // SHIELD
+    let out = match ingested { // SHIELD
         Ok((remainder, rows_written, statement_count)) => serde_json::json!({
             "remainder": remainder,
             "rowsWritten": rows_written,
@@ -318,8 +289,8 @@ pub(super) fn op_sql_ingest(
         }),
         Err(error) => serde_json::json!({ "error": error }),
     };
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
-}
+    v8_strings::answer(scope, rv, &out.to_string()); // SHIELD
+} // SHIELD
 fn cursor_trace_pattern(query: &str) -> Option<usize> { // SHIELD
     static PATTERNS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new(); // SHIELD
     PATTERNS // SHIELD
@@ -343,12 +314,10 @@ pub(super) fn op_sql_cursor_start(
     let cell = args.get(0).to_rust_string_lossy(scope);
     let query = args.get(1).to_rust_string_lossy(scope);
     let timing_started = (tracing::enabled!(target: "queue_timing", tracing::Level::DEBUG)
-        && cell
-            .split_once(':')
-            .is_some_and(|(class, _)| class == crate::reserved::QUEUE_CLASS)) // SHIELD
+        && is_queue(&cell)) // SHIELD
     .then(crate::asyncrt::mono_us);
     let json_binds: Vec<serde_json::Value> =
-        match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
+        match from_js::value(scope, args.get(2)) { // SHIELD
             Ok(binds) => binds,
             Err(error) => {
                 return loader_throw(
@@ -420,7 +389,8 @@ pub(super) fn op_sql_cursor_start(
         }
     }
     let start = crate::pool::trace_turn_scope(&cell).then(std::time::Instant::now); // SHIELD
-    let result = storage::sql_cursor_start_values(&cell, &query, &binds);
+    let result = storage::flush_before_sql(&cell, &query) // SHIELD
+        .and_then(|()| storage::sql_cursor_start_values(&cell, &query, &binds)); // SHIELD
     if let Some(elapsed) = start.map(|t| t.elapsed()) { // SHIELD
         let pattern = cursor_trace_pattern(&query); // SHIELD
         if let Some(pattern) = pattern { // SHIELD
@@ -497,7 +467,7 @@ pub(super) fn op_sql_cursor_next(
 }
 
 fn throw_sql_error(scope: &mut v8::PinScope, error: impl std::fmt::Display) {
-    let message = v8::String::new(scope, &format!("SQL error: {error}")).unwrap();
+    let message = v8_strings::words(scope, &format!("SQL error: {error}")); // SHIELD
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
@@ -526,13 +496,7 @@ fn sql_value_to_v8<'s>(
         },
         storage::SqlValue::Real(f) => v8::Number::new(scope, f).into(),
         storage::SqlValue::Text(text) => v8::String::new(scope, &text).unwrap().into(),
-        storage::SqlValue::Blob(bytes) => {
-            if bytes.is_empty() {
-                return v8::ArrayBuffer::new(scope, 0).into();
-            }
-            let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-            v8::ArrayBuffer::with_backing_store(scope, &store).into()
-        }
+        storage::SqlValue::Blob(bytes) => array_buffer(scope, bytes).into(), // SHIELD
     }
 }
 pub(super) fn op_sql_cursor_close(
@@ -557,7 +521,7 @@ pub(super) fn op_sql_database_size(
 pub(super) fn op_d1_run(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let timing = crate::pool::trace_turn_scope(&cell) // SHIELD
@@ -566,7 +530,7 @@ pub(super) fn op_d1_run(
         .map(|caller| (caller, std::time::Instant::now())); // SHIELD
     let request = args.get(1).to_rust_string_lossy(scope);
     let out = storage::d1_run_json(&cell, &request);
-    rv.set(v8::String::new(scope, &out).unwrap().into());
+    v8_strings::answer(scope, rv, &out); // SHIELD
     if let Some((caller, start)) = timing { // SHIELD
         tracing::info!(target: "cotrace::js", ev = "d1.native", caller = %caller, // SHIELD
             busy_us = start.elapsed().as_micros() as u64); // SHIELD
@@ -591,11 +555,9 @@ pub(super) fn op_storage_transaction_control(
     let nested = args.get(2).boolean_value(scope);
     let savepoint = args.get(3).to_rust_string_lossy(scope);
     let timing_started = (tracing::enabled!(target: "queue_timing", tracing::Level::DEBUG)
-        && cell
-            .split_once(':')
-            .is_some_and(|(class, _)| class == crate::reserved::QUEUE_CLASS)) // SHIELD
+        && is_queue(&cell)) // SHIELD
     .then(crate::asyncrt::mono_us);
-    let result = flush_pending_puts(scope, &cell).and_then(|()| { // SHIELD
+    let result = storage::flush_writes(&cell).and_then(|()| { // SHIELD
         let start = crate::pool::trace_turn_scope(&cell).then(std::time::Instant::now); // SHIELD
         let result = storage::transaction_control(&cell, &action, nested, &savepoint); // SHIELD
         if let Some(elapsed) = start.map(|t| t.elapsed()).filter(|t| t.as_millis() >= 10) { // SHIELD
@@ -634,26 +596,11 @@ pub(super) fn op_storage_delete(
 ) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
+    if !write_queued_first(scope, &s) { // SHIELD
+        return; // SHIELD
+    } // SHIELD
     match storage::delete(&s, &k) {
         Ok(deleted) => rv.set(v8::Boolean::new(scope, deleted).into()),
-        Err(error) => throw_storage_error(scope, "delete", error),
-    }
-}
-pub(super) fn op_storage_delete_many(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
-) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let keys = match storage_string_array(scope, args.get(1)) {
-        Ok(keys) => keys,
-        Err(error) => {
-            throw_storage_error(scope, "delete", error);
-            return;
-        }
-    };
-    match storage::delete_many(&cell, &keys) {
-        Ok(deleted) => rv.set(v8::Number::new(scope, deleted as f64).into()),
         Err(error) => throw_storage_error(scope, "delete", error),
     }
 }
@@ -675,9 +622,7 @@ pub(super) fn op_storage_list(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let options = match serde_json::from_str::<StorageListOptions>(
-        &args.get(1).to_rust_string_lossy(scope),
-    ) {
+    let options = match from_js::value::<StorageListOptions>(scope, args.get(1)) { // SHIELD
         Ok(options) => options,
         Err(error) => {
             throw_storage_error(scope, "list", error);
@@ -713,15 +658,16 @@ pub(super) fn op_storage_sync_list_start(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let options = match serde_json::from_str::<StorageListOptions>(
-        &args.get(1).to_rust_string_lossy(scope),
-    ) {
+    let options = match from_js::value::<StorageListOptions>(scope, args.get(1)) { // SHIELD
         Ok(options) => options,
         Err(error) => {
             throw_storage_error(scope, "kv.list", error);
             return;
         }
     };
+    if !write_queued_first(scope, &cell) { // SHIELD
+        return; // SHIELD
+    } // SHIELD
     match storage::sync_list_start(
         &cell,
         options.start.as_deref(),
@@ -928,7 +874,7 @@ pub(super) fn deserialize_storage_value<'s>(
     }
 }
 
-const STORED_STUB_TAG: u8 = 0x01;
+const STORED_STUB_TAG: u8 = 0x02; // SHIELD
 
 fn wrap_stored<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1089,7 +1035,7 @@ pub(super) fn throw_storage_error(
     operation: &str,
     error: impl std::fmt::Display,
 ) {
-    let message = v8::String::new(scope, &format!("storage.{operation}: {error}")).unwrap();
+    let message = v8_strings::words(scope, &format!("storage.{operation}: {error}")); // SHIELD
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
@@ -1100,8 +1046,12 @@ pub(super) fn op_storage_delete_all(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let delete_alarm = args.get(1).boolean_value(scope);
-    if let Err(error) = storage::delete_all_with_alarm(&cell, delete_alarm) {
-        let message = v8::String::new(scope, &format!("deleteAll: {error}")).unwrap();
+    let (facets, outcome) = storage::delete_all_with_alarm(&cell, delete_alarm); // SHIELD
+    if !facets.is_empty() { // SHIELD
+        super::all_facets_deleted(scope, &cell, facets); // SHIELD
+    } // SHIELD
+    if let Err(error) = outcome { // SHIELD
+        let message = v8_strings::words(scope, &format!("deleteAll: {error}")); // SHIELD
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
     }

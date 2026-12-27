@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::io::Write as _;
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -242,13 +243,29 @@ fn writer(receiver: std::sync::mpsc::Receiver<String>, mut out: Out) {
 
 static SINK: OnceLock<Sink> = OnceLock::new();
 
+struct OneLine<W>(W);
+
+impl<W: Write> Write for OneLine<W> {
+    fn write(&mut self, record: &[u8]) -> std::io::Result<usize> {
+        let text = record.strip_suffix(b"\n").unwrap_or(record);
+        let mut line = text.split(|byte| *byte == b'\n').collect::<Vec<_>>().join(&br"\n"[..]);
+        line.push(b'\n');
+        self.0.write_all(&line)?;
+        Ok(record.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 pub fn init() {
     let log = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info"))
         .add_directive(format!("{TARGET}=off").parse().expect("a valid directive"));
     let fmt = tracing_subscriber::fmt::layer()
         .with_ansi(false)
-        .with_writer(std::io::stderr)
+        .with_writer(|| OneLine(std::io::stderr()))
         .with_filter(log);
     let traced = settings(|name| std::env::var(name).ok()).map(|settings| {
         let mut targets = Targets::new();
@@ -728,6 +745,11 @@ const SECRET_WORDS: &[&str] = &[
     "sessionkey",
     "keyid",
     "peerkey",
+    "fleetkey",
+    "masterkey",
+    "encryptionkey",
+    "clientkey",
+    "peerauth",
 ];
 
 const SECRET_TYPES: &[(&str, &[&str])] = &[("R2RemoteBucket", &["endpoint", "bucket", "region"])];
@@ -824,9 +846,104 @@ fn redact_all(value: &mut J) {
     }
 }
 
+fn sites_only(text: &str) -> Cow<'_, str> {
+    let plain = with_plain_slashes(text);
+    let text = &*plain;
+    if !text.contains("//") && !text.contains(['?', '#']) {
+        return plain;
+    }
+    let bytes = text.as_bytes();
+    let one = !text.contains(char::is_whitespace)
+        && (text.starts_with('/') || text.find([':', '"']).is_some_and(|at| text[at..].starts_with("://")));
+    let ends = |at: usize| match bytes[at] {
+        b'<' | b'>' => !one,
+        b'"' => !one && (at == 0 || bytes[at - 1] != b'\\'),
+        byte => byte.is_ascii_whitespace(),
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while from < text.len() {
+        let end = (from..text.len()).find(|at| ends(*at)).unwrap_or(text.len());
+        site(&text[from..end], &mut out);
+        from = (end + 1).min(text.len());
+        out.push_str(&text[end..from]);
+    }
+    Cow::Owned(out)
+}
+
+fn with_plain_slashes(text: &str) -> Cow<'_, str> {
+    let Some((before, last)) = text.rsplit_once('/').filter(|_| text.contains(":\\")) else {
+        return Cow::Borrowed(text);
+    };
+    let mut out = String::with_capacity(text.len());
+    for part in before.split('/') {
+        out.push_str(part.trim_end_matches('\\'));
+        out.push('/');
+    }
+    out.push_str(last);
+    Cow::Owned(out)
+}
+
+const BEHIND_AN_ADDRESS: &[char] = &[')', '}', '|', ',', '.', ';', ':', '!', '"', '\'', '`', '\\', '…'];
+
+fn site(word: &str, out: &mut String) {
+    let query = word.find('?').unwrap_or(word.len());
+    let path = path_start(word);
+    let slashes = path
+        .filter(|at| word[*at..].starts_with("//"))
+        .or_else(|| word[..query].find("://").map(|at| at + 1));
+    let Some(from) = slashes.map(|at| at + "//".len()) else {
+        return without_site(word, path.is_some(), out);
+    };
+    out.push_str(&word[..from]);
+    if word[..from].ends_with("file://") && word[from..].starts_with('/') {
+        return without_site(&word[from..], true, out);
+    }
+    let address = word[from..].trim_end_matches(BEHIND_AN_ADDRESS);
+    let host = &address[..address.find(['/', '?', '#']).unwrap_or(address.len())];
+    let port_is_number = |at: usize| host[at + 1..].parse::<u16>().is_ok();
+    let (hidden, shown) = match host.rfind('@') {
+        Some(at) => ("[redacted]", &host[at..]),
+        None if host.ends_with(']') || host.rfind(':').is_none_or(port_is_number) => ("", host),
+        None => ("[redacted]", ""),
+    };
+    out.push_str(hidden);
+    out.push_str(shown);
+    out.push_str(&word[from + address.len()..]);
+}
+
+fn path_start(word: &str) -> Option<usize> {
+    let at = word.find(['/', '?', '#']).filter(|at| word[*at..].starts_with('/'))?;
+    let before = ['\'', '"', '`', '(', '[', '{', '=', ',', ':'];
+    (at == 0 || word[..at].ends_with(before)).then_some(at)
+}
+
+fn without_site(word: &str, is_path: bool, out: &mut String) {
+    let from = if is_path {
+        word.find(['?', '#'])
+    } else {
+        word.find('?').filter(|at| word[*at..].contains('=') && !stands_for_a_value(word, *at))
+    };
+    let from = from.map_or(word.len(), |at| at + 1);
+    let mut hidden = word[from..].trim_end_matches(BEHIND_AN_ADDRESS);
+    for _ in 0..2 {
+        let digits = hidden.trim_end_matches(|c: char| c.is_ascii_digit());
+        hidden = digits.strip_suffix(':').filter(|_| digits.len() < hidden.len()).unwrap_or(hidden);
+    }
+    out.push_str(&word[..from]);
+    out.push_str(if hidden.is_empty() { "" } else { "[redacted]" });
+    out.push_str(&word[from + hidden.len()..]);
+}
+
+fn stands_for_a_value(word: &str, at: usize) -> bool {
+    let behind = word[at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
+    word[..at].ends_with('=') && (behind.is_empty() || behind.starts_with([',', ')', ';']))
+}
+
 fn redact_text(text: &str) -> String {
+    let text = &*sites_only(text);
     let flat = normalized(text);
-    if !SECRET_WORDS.iter().any(|word| flat.contains(word)) {
+    if !SECRET_WORDS.iter().chain(&["bearer", "basic"]).any(|word| flat.contains(word)) {
         return text.to_string();
     }
     let s = text.as_bytes();
@@ -843,7 +960,21 @@ fn redact_text(text: &str) -> String {
         while i < s.len() && token(s[i]) {
             i += 1;
         }
-        if !secret_name(&text[start..i]) {
+        let mut name = &text[start..i];
+        if ["bearer", "basic"].iter().any(|scheme| name.eq_ignore_ascii_case(scheme)) {
+            let from = i + s[i..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+            let credential = |c: &&u8| token(**c) || matches!(c, b'~' | b'+' | b'/' | b'=');
+            let end = from + s[from..].iter().take_while(credential).count();
+            if from == i || end == from {
+                continue;
+            }
+            out.push_str(&text[copied..from]);
+            out.push_str("[redacted]");
+            name = &text[from..end];
+            copied = end;
+            i = end;
+        }
+        if !secret_name(name) {
             continue;
         }
         let quoted_name = start > 0 && s[start - 1] == b'"' && s.get(i) == Some(&b'"');
@@ -863,9 +994,8 @@ fn redact_text(text: &str) -> String {
             j += 1;
         }
         let from = j;
-        let scheme = ["bearer ", "basic "]
-            .iter()
-            .find(|scheme| text[from..].to_ascii_lowercase().starts_with(*scheme));
+        let begins = |with: &str| s[from..].get(..with.len()).is_some_and(|it| it.eq_ignore_ascii_case(with.as_bytes()));
+        let scheme = ["bearer ", "basic "].into_iter().find(|scheme| begins(scheme));
         if let Some(scheme) = scheme {
             j += scheme.len();
         }

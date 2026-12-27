@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/arith"
-	"github.com/Cell-Objects/mitosis-go/go/internal/core/coretypes"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/leases/capacity"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/rebalance"
@@ -31,7 +30,7 @@ type Sample interface {
 }
 
 type Node interface {
-	FleetLeasesSampled(issuedMonoMs, receivedMs uint64, peers []coretypes.CapacityPeer)
+	FleetLeasesSampled(issuedMonoMs, receivedMs uint64, sample capacity.View)
 	MayDonate() bool
 	HandoffsInFlight(ctx context.Context) (uint, error)
 	Rebalance(cells uint)
@@ -79,7 +78,7 @@ func (s *Sampler) tick(ctx context.Context) {
 		s.logger().InfoContext(ctx, "", "event", "fleet_sample_failed", logline.ErrorString(logline.Chain(err)))
 		view = capacity.View{TakenMs: now}
 	} else {
-		s.Node.FleetLeasesSampled(issued, s.Clock.WallMs(), view.Peers)
+		s.Node.FleetLeasesSampled(issued, s.Clock.WallMs(), view)
 	}
 	if trace.Fleet.On() {
 		trace.Fleet.Event(ctx, "fleet.fleetloop.sample", slog.Uint64("now_ms", now), slog.Uint64("issued_mono_ms", issued),

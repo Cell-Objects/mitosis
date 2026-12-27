@@ -37,6 +37,7 @@ type Config struct {
 	Followers Followers   `required:"fetches the copies the followers hold"`
 	Cells     Cells       `required:"says what the bucket holds of a cell, and uploads the rest"`
 	Bundles   BundleIndex `required:"knows which saves a bundle in the bucket holds"`
+	Facets    NewFacets   `required:"knows the rooms whose list of facets may be lost with a bundle, so that no sweep deletes what the list named"`
 	Clock     Clock       `required:"judges how long a follower has been silent"`
 
 	Former func(place.Run) bool `required:"a claim left by this node's own former run would wait 30 s to go stale, and look like another node's"`
@@ -60,6 +61,7 @@ type Recoverer struct {
 
 	swept     latch
 	declared  latch
+	lostOf    map[string][]string
 	truncates bool
 
 	silences map[string]silence
@@ -83,7 +85,7 @@ func New(config Config) *Recoverer {
 	if config.Log == nil {
 		config.Log = slog.Default()
 	}
-	return &Recoverer{Config: config, self: self, flights: map[string]*flight{}, gcTurn: make(turn, 1),
+	return &Recoverer{Config: config, self: self, flights: map[string]*flight{}, lostOf: map[string][]string{}, gcTurn: make(turn, 1),
 		truncates: truncateAfterDeclaredLoss}
 }
 
@@ -133,12 +135,6 @@ func (l *latch) add(key string) bool {
 	}
 	l.set[key] = true
 	return true
-}
-
-func (l *latch) drop(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.set, key)
 }
 
 type flight struct {
@@ -252,6 +248,10 @@ func (r *Recoverer) recoverClaimed(ctx context.Context, dead string, pass int, h
 			}
 			return false, refused
 		}
+		var again bool
+		if again, err = r.declaredBefore(ctx, held, evidence.rows, current.Log.Epoch); err != nil {
+			return false, err
+		}
 		if err := held.check(ctx); err != nil {
 			return false, err
 		}
@@ -269,20 +269,23 @@ func (r *Recoverer) recoverClaimed(ctx context.Context, dead string, pass int, h
 			return false, err
 		}
 		loss = newLossPass(dead, current.Log.Epoch)
+		loss.record, loss.again = lossKey(dead, current.Log.Epoch), again
 		defer func() {
 			if errors.Is(err, errTakenOver) {
 				r.disownLoss(ctx, dead, current.Log.Epoch, now)
 			}
 		}()
 	}
-	folded, err := r.foldSession(ctx, held, evidence.rows, loss)
+	folded, err := r.foldSession(ctx, held, current.Log.Epoch, evidence.rows, loss)
 	if err != nil {
 		return false, err
 	}
 	testhooks.Pause("recover.folded", "", func() string { return fmt.Sprintf("dead=%s rows=%d", dead, folded.rows) })
-	if loss == nil && r.truncates {
+	if loss == nil && r.truncates && folded.dropped == 0 {
 		r.supersedeDropped(ctx, dead, current.Log.Epoch)
-		r.supersedeLoss(ctx, dead, current.Log.Epoch)
+		if folded.damaged == 0 {
+			r.supersedeLoss(ctx, dead, current.Log.Epoch)
+		}
 	}
 	var gone []silentMember
 	if loss != nil {
@@ -290,9 +293,12 @@ func (r *Recoverer) recoverClaimed(ctx context.Context, dead string, pass int, h
 	}
 	sealed, err := r.seal(ctx, held, current.Log.Tiered, gone)
 	decided(ctx, "nodelog.takeover.seal", "seal after the fold", slog.String("dead", dead), slog.String("standing", sealed.String()),
-		slog.Int("rows", folded.rows), slog.Int("bundles", folded.bundles), trace.Err(err))
+		slog.Int("rows", folded.rows), slog.Int("bundles", folded.bundles), slog.Int("damaged", folded.damaged), trace.Err(err))
 	if err != nil || sealed == moved {
 		return false, err
+	}
+	if sealed == settled && loss != nil {
+		r.disownLoss(ctx, dead, current.Log.Epoch, now)
 	}
 	if sealed == claimed {
 		r.overTurn(dead)
@@ -300,7 +306,7 @@ func (r *Recoverer) recoverClaimed(ctx context.Context, dead string, pass int, h
 		r.Log.Info("node log recovered and sealed",
 			"dead", dead, "entries", folded.rows, "pass", pass,
 			"members_ms", membersTook.Milliseconds(),
-			"bundles_read", folded.bundles, "windows", folded.windows, "gathered_bytes", folded.bytes,
+			"bundles_read", folded.bundles, "bundles_damaged", folded.damaged, "windows", folded.windows, "gathered_bytes", folded.bytes,
 			"bundles_ms", folded.read.Milliseconds(), "upload_ms", folded.upload.Milliseconds(),
 			"total_ms", (r.Clock.Now() - started).Milliseconds())
 	}
@@ -354,6 +360,8 @@ func (r *Recoverer) seal(ctx context.Context, held *claim, tiered uint64, gone [
 
 type foldStats struct {
 	rows, bundles, windows int
+	damaged                int
+	dropped                int
 	bytes                  uint64
 	read, upload           time.Duration
 }

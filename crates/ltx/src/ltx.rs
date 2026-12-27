@@ -1,6 +1,10 @@
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
 use crate::error::{Error, Result};
-use crate::{Checksum, Pos, CHECKSUM_FLAG, TXID};
-use std::time::SystemTime;
+use crate::{Checksum, CHECKSUM_FLAG, TXID}; // SHIELD
 
 pub const MAGIC: &[u8; 4] = b"LTX1";
 pub const VERSION: i32 = 3;
@@ -272,10 +276,6 @@ pub fn is_valid_page_size(sz: u32) -> bool {
     false
 }
 
-pub fn format_filename(min_txid: TXID, max_txid: TXID) -> String {
-    format!("{}-{}.ltx", min_txid, max_txid)
-}
-
 pub fn parse_filename(name: &str) -> Result<(TXID, TXID)> {
     let stem = name
         .strip_suffix(".ltx")
@@ -291,30 +291,6 @@ pub fn parse_filename(name: &str) -> Result<(TXID, TXID)> {
     Ok((TXID(min), TXID(max)))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FileInfo {
-    pub level: i32,
-    pub min_txid: TXID,
-    pub max_txid: TXID,
-    pub pre_apply_checksum: Checksum,
-    pub post_apply_checksum: Checksum,
-    pub size: i64,
-    pub created_at: Option<SystemTime>,
-}
-
-impl FileInfo {
-    pub fn pos(&self) -> Pos {
-        Pos::new(self.max_txid, self.post_apply_checksum)
-    }
-
-    pub fn pre_apply_pos(&self) -> Pos {
-        Pos::new(
-            TXID(self.min_txid.0.saturating_sub(1)),
-            self.pre_apply_checksum,
-        )
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DecodedFile {
     pub header: Header,
@@ -326,10 +302,6 @@ type DecodedPages = Vec<(u32, Vec<u8>)>;
 
 pub fn decode_file(bytes: &[u8]) -> Result<DecodedFile> {
     decode_file_inner(bytes, false).map(|(file, _)| file)
-}
-
-pub(crate) fn decode_file_with_pages(bytes: &[u8]) -> Result<(DecodedFile, DecodedPages)> {
-    decode_file_inner(bytes, true)
 }
 
 fn decode_file_inner(bytes: &[u8], retain_pages: bool) -> Result<(DecodedFile, DecodedPages)> {
@@ -359,37 +331,7 @@ fn decode_file_inner(bytes: &[u8], retain_pages: bool) -> Result<(DecodedFile, D
 }
 
 pub fn decode_file_pages(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
-    decode_file_with_pages(bytes).map(|(_, pages)| pages)
-}
-
-pub fn decode_database_image(bytes: &[u8]) -> Result<Vec<u8>> {
-    let (decoded, pages) = decode_file_with_pages(bytes)?;
-    let header = decoded.header;
-    if !header.is_snapshot() {
-        return Err(corrupt(
-            "cannot decode non-snapshot LTX file to SQLite database",
-        ));
-    }
-    let page_size = header.page_size as usize;
-    let lock = lock_pgno(header.page_size);
-
-    let mut by_pgno: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
-    for (pgno, data) in pages {
-        by_pgno.insert(pgno, data);
-    }
-
-    let mut image = Vec::with_capacity(header.commit as usize * page_size);
-    for pgno in 1..=header.commit {
-        if pgno == lock {
-            image.extend(std::iter::repeat_n(0u8, page_size));
-            continue;
-        }
-        let data = by_pgno
-            .get(&pgno)
-            .ok_or_else(|| corrupt("missing page in snapshot"))?;
-        image.extend_from_slice(data);
-    }
-    Ok(image)
+    decode_file_inner(bytes, true).map(|(_, pages)| pages) // SHIELD
 }
 
 pub fn encode_file(
@@ -397,28 +339,7 @@ pub fn encode_file(
     pages: &[(u32, Vec<u8>)],
     post_apply_checksum: Checksum,
 ) -> Result<Vec<u8>> {
-    encode_file_with_mode(header, pages, post_apply_checksum, false)
-}
-
-pub fn encode_file_v0_5_2(
-    header: &Header,
-    pages: &[(u32, Vec<u8>)],
-    post_apply_checksum: Checksum,
-) -> Result<Vec<u8>> {
-    encode_file_with_mode(header, pages, post_apply_checksum, true)
-}
-
-fn encode_file_with_mode(
-    header: &Header,
-    pages: &[(u32, Vec<u8>)],
-    post_apply_checksum: Checksum,
-    use_v0_5_2: bool,
-) -> Result<Vec<u8>> {
-    let mut encoder = if use_v0_5_2 {
-        crate::codec::Encoder::new_block(Vec::new())
-    } else {
-        crate::codec::Encoder::new_legacy(Vec::new())
-    };
+    let mut encoder = crate::codec::Encoder::new_legacy(Vec::new());
     encoder.encode_header(*header)?;
     for (page_number, data) in pages {
         encoder.encode_page(

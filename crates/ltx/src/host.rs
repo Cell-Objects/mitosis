@@ -1,17 +1,16 @@
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
 use std::ffi::OsString;
-use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-type HostFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-type BlockingJob = Box<dyn FnOnce() + Send>;
 type NowUnixMillis = dyn Fn() -> i64 + Send + Sync;
 type FileAge = dyn Fn(&Path) -> io::Result<Duration> + Send + Sync;
-type ReadFile = dyn Fn(PathBuf) -> HostFuture<io::Result<Vec<u8>>> + Send + Sync;
-type RunBlocking = dyn Fn(BlockingJob) -> HostFuture<Result<(), HostTaskError>> + Send + Sync;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostMetadata {
@@ -64,12 +63,6 @@ impl HostFile {
 }
 
 pub trait FileSystem: Send + Sync {
-    fn temporary_file(&self, _directory: Option<&Path>) -> io::Result<HostFile> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the filesystem does not support scratch files",
-        ))
-    }
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
     fn read_dir(&self, path: &Path) -> io::Result<Vec<HostDirEntry>>;
     fn metadata(&self, path: &Path) -> io::Result<HostMetadata>;
@@ -125,13 +118,6 @@ impl HostFileIo for DirectFile {
 
 #[allow(clippy::disallowed_methods)]
 impl FileSystem for DirectFileSystem {
-    fn temporary_file(&self, directory: Option<&Path>) -> io::Result<HostFile> {
-        let file = match directory {
-            Some(directory) => tempfile::tempfile_in(directory)?,
-            None => tempfile::tempfile()?,
-        };
-        Ok(HostFile::from_io(DirectFile { file }))
-    }
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(path)
     }
@@ -203,32 +189,9 @@ impl FileSystem for DirectFileSystem {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostTaskError {
-    message: String,
-}
-
-impl HostTaskError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for HostTaskError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for HostTaskError {}
-
 struct Inner {
     now_unix_millis: Arc<NowUnixMillis>,
     file_age: Arc<FileAge>,
-    read_file: Arc<ReadFile>,
-    run_blocking: Arc<RunBlocking>,
     filesystem: Arc<dyn FileSystem>,
 }
 
@@ -238,21 +201,15 @@ pub struct LtxHost {
 }
 
 impl LtxHost {
-    pub fn new<N, A, R, RF, B, BF>(now: N, age: A, read: R, blocking: B) -> Self
+    pub fn new<N, A>(now: N, age: A) -> Self // SHIELD
     where
         N: Fn() -> i64 + Send + Sync + 'static,
         A: Fn(&Path) -> io::Result<Duration> + Send + Sync + 'static,
-        R: Fn(PathBuf) -> RF + Send + Sync + 'static,
-        RF: Future<Output = io::Result<Vec<u8>>> + Send + 'static,
-        B: Fn(BlockingJob) -> BF + Send + Sync + 'static,
-        BF: Future<Output = Result<(), HostTaskError>> + Send + 'static,
     {
         Self {
             inner: Arc::new(Inner {
                 now_unix_millis: Arc::new(now),
                 file_age: Arc::new(age),
-                read_file: Arc::new(move |path| Box::pin(read(path))),
-                run_blocking: Arc::new(move |job| Box::pin(blocking(job))),
                 filesystem: Arc::new(DirectFileSystem),
             }),
         }
@@ -320,27 +277,6 @@ impl LtxHost {
     pub fn file_age(&self, path: &Path) -> io::Result<Duration> {
         (self.inner.file_age)(path)
     }
-
-    pub async fn read_file(&self, path: impl Into<PathBuf>) -> io::Result<Vec<u8>> {
-        (self.inner.read_file)(path.into()).await
-    }
-
-    pub async fn run_blocking<T, F>(&self, operation: F) -> Result<T, HostTaskError>
-    where
-        T: Send + 'static,
-        F: FnOnce() -> T + Send + 'static,
-    {
-        let (send, receive) = tokio::sync::oneshot::channel();
-        let job = Box::new(move || {
-            let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
-                .map_err(|_| HostTaskError::new("the host blocking job panicked"));
-            let _ = send.send(output);
-        });
-        (self.inner.run_blocking)(job).await?;
-        receive
-            .await
-            .map_err(|_| HostTaskError::new("the host blocking job stopped without a result"))?
-    }
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -358,12 +294,6 @@ impl Default for LtxHost {
                 Ok(SystemTime::now()
                     .duration_since(modified)
                     .unwrap_or(Duration::ZERO))
-            },
-            |path| async move { tokio::fs::read(path).await },
-            |job| async move {
-                tokio::task::spawn_blocking(job)
-                    .await
-                    .map_err(|error| HostTaskError::new(error.to_string()))
             },
         )
     }

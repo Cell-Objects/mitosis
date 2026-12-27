@@ -38,7 +38,7 @@ func bulkPut(ctx context.Context, env *common.Env, n namespace, path string) err
 			return fmt.Errorf("write %s: %w", common.DebugString(name), err)
 		}
 	}
-	env.Note("wrote %d key(s)", len(entries))
+	env.Note("wrote %d key(s) to %s", len(entries), n.place)
 	return nil
 }
 
@@ -89,7 +89,7 @@ func bulkDelete(ctx context.Context, env *common.Env, n namespace, path string) 
 			return err
 		}
 	}
-	env.Note("deleted %d key(s)", len(keys))
+	env.Note("deleted %d key(s) from %s", len(keys), n.place)
 	return nil
 }
 

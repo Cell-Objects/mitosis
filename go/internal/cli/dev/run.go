@@ -2,6 +2,7 @@ package devcmd
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -71,18 +72,19 @@ func (s *supervisor) run(ctx context.Context, args []string) error {
 	if !ok {
 		return common.NewOutput(s.env, common.Text).Help(helpText)
 	}
-	named, err := s.project.ResolveConfig(options.project)
+	configs, err := s.configs(options.projects)
 	if err != nil {
 		return err
 	}
-	config, err := canonicalPath(named)
+	project := filepath.Dir(configs[0])
+	state, err := openState(project)
 	if err != nil {
-		return fmt.Errorf("resolve Wrangler config %s: %w", named, err)
+		return err
 	}
-	project := filepath.Dir(config)
-	state := stateOf(project)
 	s.console.header()
-	s.console.detail("Project", config)
+	for _, config := range configs {
+		s.console.detail("Project", config)
+	}
 	s.console.detail("State", state.path)
 	if options.clean {
 		discarded, err := state.discard()
@@ -98,6 +100,9 @@ func (s *supervisor) run(ctx context.Context, args []string) error {
 	if err := state.prepare(); err != nil {
 		return err
 	}
+	if err := s.closeOperatorListener(); err != nil {
+		return err
+	}
 	if !options.stack.logs {
 		s.console.detail("Logs", "hidden (use --logs)")
 	}
@@ -109,7 +114,7 @@ func (s *supervisor) run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return s.serve(ctx, config, options.stack, nodePlan{
+	return s.serve(ctx, configs, options.stack, nodePlan{
 		listener: options.stack.listener,
 		logs:     options.stack.logs,
 		database: database,
@@ -118,22 +123,56 @@ func (s *supervisor) run(ctx context.Context, args []string) error {
 	})
 }
 
-func (s *supervisor) serve(ctx context.Context, config string, options stackOptions, plan nodePlan) error {
+func (s *supervisor) closeOperatorListener() error {
+	if _, set := s.env.Raw(common.OperatorTokenVar); set {
+		return nil
+	}
+	return s.env.Setenv(common.OperatorTokenVar, rand.Text())
+}
+
+func (s *supervisor) configs(projects []string) ([]string, error) {
+	given := []*string{nil}
+	if len(projects) > 0 {
+		given = nil
+		for _, project := range projects {
+			given = append(given, &project)
+		}
+	}
+	var configs []string
+	for _, project := range given {
+		named, err := s.project.ResolveConfig(project)
+		if err != nil {
+			return nil, err
+		}
+		config, err := canonicalPath(named)
+		if err != nil {
+			return nil, fmt.Errorf("resolve Wrangler config %s: %w", named, err)
+		}
+		configs = append(configs, config)
+	}
+	return configs, nil
+}
+
+func (s *supervisor) serve(ctx context.Context, configs []string, options stackOptions, plan nodePlan) error {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(stop)
 
-	var watcher *projectWatcher
+	var watcher *projectWatchers
 	if options.watch {
+		var projects []string
+		for _, config := range configs {
+			projects = append(projects, filepath.Dir(config))
+		}
 		var err error
-		if watcher, err = watchProject(filepath.Dir(config), options.watchIgnores); err != nil {
+		if watcher, err = watchProjects(projects, options.watchIgnores); err != nil {
 			return err
 		}
 		defer watcher.Close()
 	}
 
 	s.console.progress("building the application")
-	if err := s.deploy(ctx, config, plan); err != nil {
+	if err := s.deploy(ctx, configs, plan); err != nil {
 		return err
 	}
 	node, err := s.startNode(plan)
@@ -159,7 +198,7 @@ func (s *supervisor) serve(ctx context.Context, config string, options stackOpti
 			return nil
 		case projectChanged:
 			s.console.progress("change detected; rebuilding the application")
-			if err := s.deploy(ctx, config, plan); err != nil {
+			if err := s.deploy(ctx, configs, plan); err != nil {
 				s.console.failure("reload failed: " + err.Error())
 				continue
 			}
@@ -174,11 +213,11 @@ func (s *supervisor) serve(ctx context.Context, config string, options stackOpti
 	}
 }
 
-func (s *supervisor) deploy(ctx context.Context, config string, plan nodePlan) (err error) {
+func (s *supervisor) deploy(ctx context.Context, configs []string, plan nodePlan) (err error) {
 	if trace.CLI.On() {
 		began := time.Now()
 		defer func() {
-			trace.CLI.Event(ctx, "dev.deploy", slog.String("config", config), slog.String("store", plan.database),
+			trace.CLI.Event(ctx, "dev.deploy", slog.Any("configs", configs), slog.String("store", plan.database),
 				trace.Dur(time.Since(began)), trace.Err(err))
 		}()
 	}
@@ -191,7 +230,7 @@ func (s *supervisor) deploy(ctx context.Context, config string, plan nodePlan) (
 			err = closed
 		}
 	}()
-	return s.project.Deploy(context.WithoutCancel(ctx), store, config, plan.logs)
+	return s.project.Deploy(context.WithoutCancel(ctx), store, configs, plan.logs)
 }
 
 type nodeEvent uint8
@@ -202,7 +241,7 @@ const (
 	projectChanged
 )
 
-func (s *supervisor) nextEvent(ctx context.Context, node *process, stop <-chan os.Signal, watcher *projectWatcher) (nodeEvent, error) {
+func (s *supervisor) nextEvent(ctx context.Context, node *process, stop <-chan os.Signal, watcher *projectWatchers) (nodeEvent, error) {
 	var changes <-chan struct{}
 	var failed <-chan error
 	if watcher != nil {

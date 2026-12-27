@@ -104,6 +104,45 @@ func (r *Resolver) Ingress(encodedPath, query string, head bool, header http.Hea
 		r.assetOnly || r.index.Config.RunWorkerFirst.ByRoute || r.navigates(header))
 }
 
+func (r *Resolver) Visit(method, encodedPath, query string, header http.Header) outcome.Read[*Response] {
+	reads := method == http.MethodGet || method == http.MethodHead
+	if !r.assetOnly {
+		if !reads || r.WorkerFirst(encodedPath) {
+			return outcome.Absent[*Response]{}
+		}
+		return r.Ingress(encodedPath, query, method == http.MethodHead, header)
+	}
+	response, err := outcome.Pointer(r.Ingress(encodedPath, query, method != http.MethodGet, header))
+	switch {
+	case err != nil:
+		return outcome.Failed[*Response]{Err: err}
+	case response == nil, !reads && response.Status == http.StatusNotFound:
+		response = textResponse(http.StatusNotFound, "Not found")
+	case !reads && len(response.Header["Location"]) == 0:
+		response = textResponse(http.StatusMethodNotAllowed, "Method not allowed")
+		response.Header["Allow"] = []string{"GET, HEAD"}
+	}
+	if method == http.MethodHead && response.Body != nil {
+		response.Header["Content-Length"] = []string{strconv.FormatInt(response.Length, 10)}
+		response.Body, response.Length = nil, 0
+	}
+	return outcome.Found[*Response]{Value: response}
+}
+
+func (r *Resolver) Page(method, url string, header http.Header) outcome.Read[*Response] {
+	parsed, err := parseURL(url)
+	if err != nil {
+		return outcome.Failed[*Response]{Err: fmt.Errorf("invalid URL of a service binding: %w", err)}
+	}
+	withHost := http.Header{"Host": {parsed.Host}}
+	for name, values := range header {
+		if !strings.EqualFold(name, "Host") {
+			withHost[name] = values
+		}
+	}
+	return r.Visit(method, parsed.Path, parsed.Query, withHost)
+}
+
 func (r *Resolver) Binding(url, method string, header http.Header) (*Response, error) {
 	if method != http.MethodGet && method != http.MethodHead {
 		return textResponse(http.StatusMethodNotAllowed, "Method not allowed"), nil

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/cellcall"
+	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/stall"
 	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 	policyline "github.com/Cell-Objects/mitosis-go/go/internal/policy/line"
 )
@@ -22,6 +23,17 @@ type conn struct {
 	kicked   bool
 	dead     bool
 	readErr  error
+
+	visitors *visitors
+	closed   sync.Once
+}
+
+func (c *conn) Close() error {
+	err := c.Conn.Close()
+	if c.visitors != nil {
+		c.closed.Do(func() { c.visitors.open.Add(-1) })
+	}
+	return err
 }
 
 func (c *conn) departure() error {
@@ -93,6 +105,13 @@ func (c *conn) Read(p []byte) (int, error) {
 			return n, err
 		}
 	}
+}
+
+func (c *conn) Resting() time.Duration {
+	if watched, ok := c.Conn.(*stall.Conn); ok {
+		return watched.Resting()
+	}
+	return 0
 }
 
 func (c *conn) CloseWrite() error {

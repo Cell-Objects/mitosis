@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"syscall"
 	"unicode"
@@ -14,11 +15,26 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/oserror"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 )
 
 type Record interface {
-	Text() string
+	Lines() []string
 	JSON() any
+}
+
+type Clean string
+
+func Indented(text, indent string) Clean {
+	return Clean(strings.Join(eachShown(strings.Split(text, "\n")), "\n"+indent))
+}
+
+func eachShown(texts []string) []string {
+	texts = slices.Clone(texts)
+	for i, text := range texts {
+		texts[i] = shown.Line(text)
+	}
+	return texts
 }
 
 type Resumable interface {
@@ -71,7 +87,7 @@ func (o *Output) Row(record Record) error {
 		return nil
 	}
 	if o.format == Text {
-		return o.write(record.Text() + "\n")
+		return o.write(strings.Join(eachShown(record.Lines()), "\n") + "\n")
 	}
 	var line bytes.Buffer
 	encoder := json.NewEncoder(&line)
@@ -129,7 +145,7 @@ func (o *Output) Header(line string) error {
 	if o.format == JSON {
 		return nil
 	}
-	return o.write(line + "\n")
+	return o.write(shown.Line(line) + "\n")
 }
 
 func (o *Output) Finish() error {
@@ -140,6 +156,11 @@ func (o *Output) Finish() error {
 }
 
 func Align(columns []string, rows [][]string) (header, rule string, lines []string) {
+	columns = eachShown(columns)
+	rows = slices.Clone(rows)
+	for i, row := range rows {
+		rows[i] = eachShown(row)
+	}
 	widths := make([]int, len(columns))
 	rules := make([]string, len(columns))
 	for i, column := range columns {

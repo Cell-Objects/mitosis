@@ -25,8 +25,6 @@ disallowed_macros = "forbid"
 [dependencies]
 rusqlite = { workspace = true, features = ["bundled", "hooks"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "fs", "sync"] } # SHIELD
-tempfile.workspace = true
 tracing.workspace = true
 lz4_flex.workspace = true
 crc-fast.workspace = true

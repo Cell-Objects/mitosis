@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/alarm/fleetclock"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 )
 
 const timeLayout = "2006-01-02T15:04:05.000000Z"
@@ -69,7 +70,7 @@ func (h *Handler) Handle(_ context.Context, record slog.Record) error {
 		return true
 	})
 	if cause != "" && !ownCause {
-		fields = append(fields, "cause="+cause)
+		fields = append(fields, "cause="+onOneLine(cause))
 	}
 	name := fixed
 	if name == "" {
@@ -104,7 +105,9 @@ func (h *Handler) Handle(_ context.Context, record slog.Record) error {
 	return h.write(line.String())
 }
 
-func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
+func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler { return h.Of(attrs...) }
+
+func (h *Handler) Of(attrs ...slog.Attr) *Handler {
 	next := *h
 	next.fields = append([]string(nil), h.fields...)
 	next.keys = append([]string(nil), h.keys...)
@@ -141,25 +144,57 @@ func causeOf(a slog.Attr) string {
 
 func (h *Handler) WithGroup(string) slog.Handler { return h }
 
-func (h *Handler) Console(prefix, text string) {
-	h.ConsoleAt(fleetclock.Now(), prefix, text)
+func (h *Handler) whose() string {
+	if len(h.fields) == 0 {
+		return ""
+	}
+	return strings.Join(h.fields, " ") + " "
 }
 
-func (h *Handler) ConsoleAt(emitted time.Time, prefix, text string) {
+func (h *Handler) Console(prefix, text string, fields ...slog.Attr) {
+	h.ConsoleAt(fleetclock.Now(), prefix, text, fields...)
+}
+
+func (h *Handler) ConsoleAt(emitted time.Time, prefix, text string, fields ...slog.Attr) {
 	if !h.filter.enabled(ConsoleTarget, slog.LevelInfo, nil) {
 		return
+	}
+	if len(fields)+len(h.fields) > 0 {
+		text = oneLine.Replace(text)
+	} else {
+		text = continued.Replace(text)
 	}
 	var line strings.Builder
 	line.WriteString(emitted.UTC().Format(timeLayout))
 	line.WriteString("  INFO " + ConsoleTarget + ": ")
-	writeMessage(&line, prefix+text)
+	writeMessage(&line, h.whose()+prefix+text)
+	for _, field := range fields {
+		for _, written := range appendAttr(nil, "", field) {
+			line.WriteString(" " + written)
+		}
+	}
 	line.WriteByte('\n')
 	_ = h.write(line.String())
 }
 
+var oneLine = strings.NewReplacer("\n", `\n`, "\r", `\r`, "\u2028", `\u{2028}`, "\u2029", `\u{2029}`)
+
+var continued = strings.NewReplacer("\r\n", "\n\t", "\n", "\n\t", "\r", `\r`)
+
 const ConsoleTarget = "cell_console"
 
-func (h *Handler) WriteLine(line string) { _ = h.write(line + "\n") }
+func (h *Handler) WriteLine(line string) {
+	head, rest, record := strings.Cut(shown.Addresses(line), ": ")
+	switch whose := h.whose(); {
+	case whose != "" && record && !strings.Contains(head, "="):
+		line = head + ": " + whose + rest
+	case record:
+		line = whose + head + ": " + rest
+	default:
+		line = whose + head
+	}
+	_ = h.write(line + "\n")
+}
 
 func (h *Handler) write(text string) error {
 	h.mu.Lock()
@@ -196,10 +231,25 @@ func appendAttr(fields []string, prefix string, a slog.Attr) []string {
 		}
 		return fields
 	}
-	var field strings.Builder
-	field.WriteString(prefix + a.Key + "=")
-	writeValue(&field, a.Value)
-	return append(fields, field.String())
+	var value strings.Builder
+	writeValue(&value, a.Value)
+	return append(fields, prefix+a.Key+"="+onOneLine(value.String()))
+}
+
+func onOneLine(value string) string {
+	value = shown.Addresses(value)
+	if strings.IndexFunc(value, shown.Commands) < 0 {
+		return value
+	}
+	var out strings.Builder
+	for _, r := range value {
+		if shown.Commands(r) {
+			escape(&out, r)
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
 }
 
 func writeValue(out *strings.Builder, value slog.Value) {
@@ -227,28 +277,32 @@ func writeValue(out *strings.Builder, value slog.Value) {
 func quote(out *strings.Builder, s string) {
 	out.WriteByte('"')
 	for _, r := range s {
-		switch r {
-		case '\t':
-			out.WriteString(`\t`)
-		case '\r':
-			out.WriteString(`\r`)
-		case '\n':
-			out.WriteString(`\n`)
-		case '\\':
-			out.WriteString(`\\`)
-		case '"':
-			out.WriteString(`\"`)
-		case 0:
-			out.WriteString(`\0`)
+		switch {
+		case r == '\\' || r == '"':
+			out.WriteByte('\\')
+			out.WriteRune(r)
+		case unicode.IsPrint(r):
+			out.WriteRune(r)
 		default:
-			if unicode.IsPrint(r) {
-				out.WriteRune(r)
-			} else {
-				out.WriteString(`\u{` + strconv.FormatInt(int64(r), 16) + `}`)
-			}
+			escape(out, r)
 		}
 	}
 	out.WriteByte('"')
+}
+
+func escape(out *strings.Builder, r rune) {
+	switch r {
+	case '\t':
+		out.WriteString(`\t`)
+	case '\r':
+		out.WriteString(`\r`)
+	case '\n':
+		out.WriteString(`\n`)
+	case 0:
+		out.WriteString(`\0`)
+	default:
+		out.WriteString(`\u{` + strconv.FormatInt(int64(r), 16) + `}`)
+	}
 }
 
 func writeMessage(out *strings.Builder, text string) {

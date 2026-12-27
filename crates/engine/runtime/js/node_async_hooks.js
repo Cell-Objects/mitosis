@@ -1,6 +1,12 @@
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
 (() => {
   const getFrame = __als_get;
   const setFrame = __als_set;
+  const frameHere = __cellobjects.__frameHere; // SHIELD
 
   const call = (frame, fn, thisArg, args) => {
     const prior = getFrame();
@@ -45,14 +51,14 @@
     }
     static bind(fn) {
       const frame = getFrame();
-      return (...args) => call(frame, fn, globalThis, args);
+      return (...args) => call(frameHere(frame), fn, globalThis, args); // SHIELD
     }
     static snapshot() {
       const frame = getFrame();
       return (fn, ...args) => {
         if (typeof fn !== "function")
           throw new TypeError("The first argument must be a function");
-        return call(frame, fn, globalThis, args);
+        return call(frameHere(frame), fn, globalThis, args); // SHIELD
       };
     }
   }
@@ -65,11 +71,11 @@
       this.#frame = getFrame();
     }
     runInAsyncScope(fn, thisArg, ...args) {
-      return call(this.#frame, fn, thisArg ?? globalThis, args);
+      return call(frameHere(this.#frame), fn, thisArg ?? globalThis, args); // SHIELD
     }
     bind(fn, thisArg) {
       const frame = this.#frame;
-      const bound = (...args) => call(frame, fn, thisArg ?? globalThis, args);
+      const bound = (...args) => call(frameHere(frame), fn, thisArg ?? globalThis, args); // SHIELD
       bound.asyncResource = this;
       return bound;
     }

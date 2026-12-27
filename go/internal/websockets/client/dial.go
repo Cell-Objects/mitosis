@@ -10,7 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -113,7 +113,7 @@ var ownHeaders = map[string]bool{
 }
 
 func (c *Client) dial(ctx context.Context, r Request) (*Conn, error) {
-	u, err := url.Parse(r.URL)
+	u, err := dial.ParseURL(r.URL)
 	if err != nil {
 		return nil, &Error{Text: "parse WebSocket URL", Err: err}
 	}
@@ -137,7 +137,7 @@ func (c *Client) dial(ctx context.Context, r Request) (*Conn, error) {
 	header := http.Header{"User-Agent": nil}
 	for name, values := range r.Header {
 		name = http.CanonicalHeaderKey(name)
-		if ownHeaders[name] || !httpguts.ValidHeaderFieldName(name) {
+		if ownHeaders[name] || slices.Contains(dial.VisitorAddress, name) || !httpguts.ValidHeaderFieldName(name) {
 			continue
 		}
 		for _, value := range values {
@@ -213,6 +213,7 @@ type handshake struct {
 
 func (h *handshake) RoundTrip(r *http.Request) (*http.Response, error) {
 	transport := line.Transport(0)
+	transport.MaxResponseHeaderBytes = line.MaxAnswerHead
 	transport.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) { return h.connect(ctx, addr) }
 	transport.DialTLSContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
 		conn, err := h.connect(ctx, addr)

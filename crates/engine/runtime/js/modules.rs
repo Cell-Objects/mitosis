@@ -17,6 +17,7 @@ static_source!(NODE_TIMERS_SOURCE, "node_timers.js");
 static_source!(NODE_TEST_SOURCE, "node_test.js");
 static_source!(NODE_UTIL_SOURCE, "node_util.js");
 static_source!(NODE_EVENTS_SOURCE, "node_events.js");
+static_source!(NODE_NET_SOURCE, "node_net.js"); // SHIELD
 static_source!(NODE_OS_SOURCE, "node_os.js");
 static_source!(NODE_PATH_SOURCE, "node_path.js");
 static_source!(NODE_BUFFER_SOURCE, "node_buffer.js");
@@ -136,6 +137,7 @@ pub(super) struct ModuleRegistry {
     source_names: Mutex<Vec<(v8::Global<v8::Module>, String)>>,
     trusted: Mutex<Vec<v8::Global<v8::Module>>>,
     internals: Mutex<Option<v8::Global<v8::Module>>>,
+    values: Mutex<Vec<(v8::Global<v8::Module>, v8::Global<v8::Value>)>>, // SHIELD
 }
 
 impl ModuleRegistry {
@@ -328,6 +330,11 @@ const LAZY_MODULES: &[LazyModule] = &[
         source: &NODE_EVENTS_SOURCE,
     },
     LazyModule {
+        specs: &["net", "node:net"], // SHIELD
+        global: "__netModule", // SHIELD
+        source: &NODE_NET_SOURCE, // SHIELD
+    },
+    LazyModule {
         specs: &["os", "node:os"],
         global: "__osModule",
         source: &NODE_OS_SOURCE,
@@ -427,21 +434,30 @@ fn lazy_global_getter(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let index = args.data().integer_value(scope).unwrap();
-    let group = &LAZY_GLOBALS[index as usize];
+    if let Some(value) = install_lazy_global(scope, name, &LAZY_GLOBALS[index as usize]) { // SHIELD
+        rv.set(value);
+    }
+}
+
+fn install_lazy_global<'s>( // SHIELD
+    scope: &mut v8::PinScope<'s, '_>,
+    name: v8::Local<v8::Name>,
+    group: &LazyGlobal, // SHIELD
+) -> Option<v8::Local<'s, v8::Value>> {
     let code = v8_strings::source(scope, group.source);
     let arguments = internal_arguments(scope);
-    let exports = super::bootstrap::run_internal_script(scope, None, code, &arguments).unwrap();
-    let exports: v8::Local<v8::Object> = exports.try_into().unwrap();
+    let exports = super::bootstrap::run_internal_script(scope, None, code, &arguments).ok()?;
+    let exports: v8::Local<v8::Object> = exports.try_into().ok()?; // SHIELD
     let global = scope.get_current_context().global(scope);
     for other in group.names {
         let key = v8::String::new(scope, other).unwrap();
         if name.strict_equals(key.into()) {
             continue;
         }
-        let value = exports.get(scope, key.into()).unwrap();
+        let value = exports.get(scope, key.into())?;
         global.create_data_property(scope, key.into(), value);
     }
-    rv.set(exports.get(scope, name.into()).unwrap());
+    exports.get(scope, name.into())
 }
 
 pub(super) fn install_lazy_globals(scope: &mut v8::PinScope) -> Result<()> {
@@ -512,13 +528,16 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
         )
     };
     let mut out = internals_import();
-    for n in names {
+    for (i, n) in names.iter().enumerate() { // SHIELD
         if n == "*" {
             continue;
         } else if n == "default" {
             out.push_str(&format!("export default {base};\n"));
         } else {
-            out.push_str(&format!("export const {n} = {base}.{n};\n"));
+            let n = serde_json::to_string(n).unwrap(); // SHIELD
+            out.push_str(&format!( // SHIELD
+                "const __e{i} = {base}[{n}]; export {{ __e{i} as {n} }};\n" // SHIELD
+            ));
         }
     }
     out
@@ -532,7 +551,7 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
     let registry = modreg(scope);
     registry.modules.lock().unwrap().clear();
     registry.trusted.lock().unwrap().clear();
-    for (spec, names) in &config.main_imports {
+    for (spec, names) in &config.imports { // SHIELD
         install_lazy_module(scope, spec);
         let s = if names.contains("*") {
             full_surface_source(scope, spec, names).unwrap_or_else(|| stub_source(spec, names))
@@ -541,70 +560,47 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
         };
         register_internal_stub(scope, spec, &s);
     }
-    for (spec, source) in &config.modules {
-        let ModuleSource::Text(content) = source else {
-            continue;
-        };
-        let s = format!(
-            "export default {};",
-            serde_json::to_string(content).unwrap()
-        );
-        match compile_module(scope, spec, &s) {
-            Some(m) => modreg(scope).register(scope, [spec.clone()], m, false, None),
-            None => tracing::warn!(%spec, "text module failed to compile"),
-        }
-    }
     tracing::debug!(
         mods = modreg(scope).modules.lock().unwrap().len(),
-        "registered import stubs + text modules"
+        "registered import stubs" // SHIELD
     );
 }
 
-fn register_sibling_module(scope: &mut v8::PinScope, name: &str, source: &str, trusted: bool) {
+fn register_sibling_module(scope: &mut v8::PinScope, name: &str, source: &str) { // SHIELD
     let module = compile_module(scope, name, source); // SHIELD
-    register_compiled_sibling(scope, name, module, trusted); // SHIELD
+    register_compiled_sibling(scope, name, module); // SHIELD
 } // SHIELD
 
-fn register_compiled_sibling( // SHIELD
-    scope: &mut v8::PinScope,
-    name: &str,
-    module: Option<v8::Local<v8::Module>>, // SHIELD
-    trusted: bool,
-) {
+fn register_compiled_sibling(scope: &mut v8::PinScope, name: &str, module: Option<v8::Local<v8::Module>>) { // SHIELD
     let Some(m) = module else { // SHIELD
         tracing::warn!(%name, "sibling module failed to compile");
         return;
     };
-    register_named_module(scope, name, m, trusted);
+    register_named_module(scope, name, m);
 }
 
-fn register_named_module(
-    scope: &mut v8::PinScope,
-    name: &str,
-    module: v8::Local<v8::Module>,
-    trusted: bool,
-) {
+fn register_named_module(scope: &mut v8::PinScope, name: &str, module: v8::Local<v8::Module>) {
     let specs = [name.to_string(), format!("./{name}")]
         .into_iter()
         .flat_map(|spec| [format!("dyn:{spec}"), spec]);
-    modreg(scope).register(scope, specs, module, trusted, Some(name));
+    modreg(scope).register(scope, specs, module, false, Some(name)); // SHIELD
 }
 
 #[derive(Default)]
 struct CompiledWasmCache {
-    entries: HashMap<[u8; 32], (v8::CompiledWasmModule, u64)>,
+    entries: HashMap<[u8; 32], (Arc<v8::CompiledWasmModule>, u64)>, // SHIELD
     tick: u64,
 }
 
 const MAX_COMPILED_WASM_MODULES: usize = 32;
 
 impl CompiledWasmCache {
-    fn get(&mut self, hash: &[u8; 32]) -> Option<&v8::CompiledWasmModule> {
+    fn get(&mut self, hash: &[u8; 32]) -> Option<Arc<v8::CompiledWasmModule>> { // SHIELD
         self.tick += 1;
         let tick = self.tick;
         self.entries.get_mut(hash).map(|(module, used)| {
             *used = tick;
-            &*module
+            module.clone() // SHIELD
         })
     }
 
@@ -620,7 +616,7 @@ impl CompiledWasmCache {
             }
         }
         self.tick += 1;
-        self.entries.insert(hash, (module, self.tick));
+        self.entries.insert(hash, (Arc::new(module), self.tick)); // SHIELD
     }
 }
 
@@ -647,56 +643,90 @@ fn compile_wasm<'s>(
     compiled.map(|module| v8::Local::new(scope, &module))
 }
 
-pub(super) fn register_wasm_modules(scope: &mut v8::PinScope, modules: &[(String, ModuleSource)]) {
+fn wasm_module<'s>( // SHIELD
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> Result<v8::Local<'s, v8::WasmModuleObject>, String> {
     static COMPILED: OnceLock<Mutex<CompiledWasmCache>> = OnceLock::new();
-    let wasm = modules.iter().filter_map(|(name, source)| match source {
-        ModuleSource::Wasm(bytes) => Some((name, bytes)),
-        _ => None,
-    });
-    let mut table = None;
     let cache = COMPILED.get_or_init(Default::default);
-    for (name, bytes) in wasm {
-        let table = *table.get_or_insert_with(|| {
-            let internals = internals(scope);
-            let table = v8::Object::new(scope);
-            let table_key = v8::String::new(scope, "__wasmModules").unwrap();
-            internals.set(scope, table_key.into(), table.into());
-            table
-        });
-        use sha2::Digest;
-        let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
-        let cached = {
-            let mut cache = cache.lock().unwrap();
-            cache
-                .get(&hash)
-                .and_then(|compiled| v8::WasmModuleObject::from_compiled_module(scope, compiled))
+    use sha2::Digest;
+    let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    let compiled = cache.lock().unwrap().get(&hash); // SHIELD
+    let cached = compiled.and_then(|compiled| v8::WasmModuleObject::from_compiled_module(scope, &compiled)); // SHIELD
+    cached.map_or_else(|| compile_wasm(scope, bytes, hash, cache), Ok) // SHIELD
+} // SHIELD
+
+fn json_value<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> Result<v8::Local<'s, v8::Value>, String> { // SHIELD
+    let text = v8::String::new(scope, text).ok_or("the text is too long")?; // SHIELD
+    let value = { // SHIELD
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let tcs = &mut tc.init();
+        let mut found: v8::Local<v8::Value> = tcs.get_current_context().global(tcs).into(); // SHIELD
+        for name in ["JSON", "parse"] { // SHIELD
+            let name = v8::String::new(tcs, name).unwrap(); // SHIELD
+            found = found.to_object(tcs).and_then(|object| object.get(tcs, name.into())).expect("the harness ran"); // SHIELD
+        } // SHIELD
+        let parse = v8::Local::<v8::Function>::try_from(found).expect("the harness ran"); // SHIELD
+        let nothing = v8::undefined(tcs).into(); // SHIELD
+        match parse.call(tcs, nothing, &[text.into()]) { // SHIELD
+            Some(value) => v8::Global::new(tcs, value), // SHIELD
+            None => return Err(exc!(tcs)), // SHIELD
+        }
+    };
+    Ok(v8::Local::new(scope, &value)) // SHIELD
+} // SHIELD
+
+pub(super) fn register_value_modules(scope: &mut v8::PinScope, modules: &[(String, ModuleSource)]) -> Result<()> { // SHIELD
+    for (name, source) in modules { // SHIELD
+        let value = match source { // SHIELD
+            ModuleSource::EsModule(_) => continue, // SHIELD
+            ModuleSource::Text(text) => { // SHIELD
+                v8::String::new(scope, text).map(Into::into).ok_or_else(|| "the text is too long".to_string()) // SHIELD
+            } // SHIELD
+            ModuleSource::Json(text) => json_value(scope, text), // SHIELD
+            ModuleSource::Data(bytes) => Ok(array_buffer(scope, bytes.to_vec()).into()), // SHIELD
+            ModuleSource::Wasm(bytes) => wasm_module(scope, bytes).map(Into::into), // SHIELD
         };
-        let module = match cached {
-            Some(module) => Ok(module),
-            None => compile_wasm(scope, bytes, hash, cache),
-        };
-        let quoted = serde_json::to_string(name).unwrap();
-        let source = match module {
-            Ok(module) => {
-                let key = v8::String::new(scope, name).unwrap();
-                table.set(scope, key.into(), module.into());
-                let mut source = internals_import();
-                source.push_str(&format!(
-                    "const m = __cellobjects.__wasmModules[{quoted}];\n\
-                     delete __cellobjects.__wasmModules[{quoted}];\n\
-                     export default m;"
-                ));
-                source
-            }
+        if let Some(error) = take_execution_termination(scope) {
+            return Err(error);
+        }
+        match value {
+            Ok(value) => register_value_module(scope, name, value), // SHIELD
             Err(error) => {
-                tracing::warn!(%name, %error, "wasm module failed to compile");
-                let message =
-                    serde_json::to_string(&format!("{name} failed to compile: {error}")).unwrap();
-                format!("throw new WebAssembly.CompileError({message});")
+                tracing::warn!(%name, %error, "a module without code failed to load"); // SHIELD
+                let class = if matches!(source, ModuleSource::Wasm(_)) { "WebAssembly.CompileError" } else { "Error" }; // SHIELD
+                let message = serde_json::to_string(&format!("{name} failed to compile: {error}")).unwrap();
+                register_sibling_module(scope, name, &format!("throw new {class}({message}); export default undefined;")); // SHIELD
             }
-        };
-        register_sibling_module(scope, name, &source, true);
+        }
     }
+    Ok(())
+}
+
+fn register_value_module(scope: &mut v8::PinScope, name: &str, value: v8::Local<v8::Value>) { // SHIELD
+    let shown = v8::String::new(scope, name).unwrap(); // SHIELD
+    let default = v8::String::new(scope, "default").unwrap();
+    let module = v8::Module::create_synthetic_module(scope, shown, &[default], export_the_value); // SHIELD
+    let entry = (v8::Global::new(scope, module), v8::Global::new(scope, value)); // SHIELD
+    modreg(scope).values.lock().unwrap().push(entry); // SHIELD
+    register_named_module(scope, name, module); // SHIELD
+} // SHIELD
+
+fn export_the_value<'s>( // SHIELD
+    context: v8::Local<'s, v8::Context>,
+    module: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    v8::callback_scope!(unsafe scope, context);
+    let registry = modreg(scope);
+    let value = {
+        let mut values = registry.values.lock().unwrap(); // SHIELD
+        let at = values.iter().position(|(registered, _)| v8::Local::new(scope, registered) == module); // SHIELD
+        values.swap_remove(at.expect("every module without code has a value")).1 // SHIELD
+    }; // SHIELD
+    let value = v8::Local::new(scope, value); // SHIELD
+    let default = v8::String::new(scope, "default").unwrap();
+    module.set_synthetic_module_export(scope, default, value)?; // SHIELD
+    Some(v8::undefined(scope).into())
 }
 
 pub(super) fn register_loader_modules(
@@ -704,24 +734,10 @@ pub(super) fn register_loader_modules(
     config: &WorkerConfig,
     main: v8::Local<v8::Module>,
 ) {
-    for (_name, _source, imports) in config.es_modules() {
-        for (spec, names) in imports {
-            if modreg(scope).modules.lock().unwrap().contains_key(spec) {
-                continue;
-            }
-            install_lazy_module(scope, spec);
-            let s = if names.contains("*") {
-                full_surface_source(scope, spec, names).unwrap_or_else(|| stub_source(spec, names))
-            } else {
-                stub_source(spec, names)
-            };
-            register_internal_stub(scope, spec, &s);
-        }
-    }
-    register_named_module(scope, &config.main_module_name, main, false);
-    for ((name, source, _imports), shared) in config.es_modules().zip(&config.module_bytecode) { // SHIELD
+    register_named_module(scope, &config.main_module_name, main); // SHIELD
+    for ((name, source), shared) in es_module_sources(&config.modules).zip(&config.module_bytecode) { // SHIELD
         let module = shared.compile(scope, name, source); // SHIELD
-        register_compiled_sibling(scope, name, module, false); // SHIELD
+        register_compiled_sibling(scope, name, module); // SHIELD
     }
 }
 
@@ -902,8 +918,7 @@ fn evaluate_dynamic_module<'s>(
     spec: &str,
 ) -> Result<v8::Local<'s, v8::Promise>> {
     let module = dynamic_module(scope, spec)?;
-    let evaluated = module
-        .evaluate(scope)
+    let evaluated = tcp::at_top_level(|| module.evaluate(scope)) // SHIELD
         .ok_or_else(|| anyhow!("dynamic module for {spec} threw"))?
         .try_cast::<v8::Promise>()
         .map_err(|_| anyhow!("dynamic module for {spec} returned no promise"))?;
@@ -938,7 +953,7 @@ pub(super) fn host_import_module_dynamically<'s>(
             let caught = tc.exception();
             tc.reset();
             let exception = caught.unwrap_or_else(|| {
-                let message = v8::String::new(tc, &error.to_string()).unwrap();
+                let message = v8_strings::words(tc, &error.to_string()); // SHIELD
                 v8::Exception::error(tc, message)
             });
             resolver.reject(tc, exception);

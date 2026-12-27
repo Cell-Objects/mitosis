@@ -432,10 +432,6 @@ impl Registry {
         lock(&self.registered).remove(&registration.vfs);
         unregister(&registration.vfs);
     }
-
-    pub fn complete(&self, registration: &Registration) -> bool {
-        paged_vfs::hydration(&registration.vfs).is_some_and(|hydration| hydration.complete())
-    }
 }
 
 fn unregister(vfs: &str) {

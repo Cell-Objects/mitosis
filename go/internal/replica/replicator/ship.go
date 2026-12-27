@@ -2,6 +2,7 @@ package replicator
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -108,7 +109,7 @@ func (l *shipLoop) step() bool {
 			applied := l.apply(front)
 			front.release()
 			if !applied {
-				l.discard()
+				l.discard(front)
 			}
 			if dirty {
 				r.dirtyShip.notify()
@@ -171,7 +172,7 @@ func (l *shipLoop) submit() {
 	recording := testhooks.Recording()
 	var batch []ShipEntry
 	for i, c := range work {
-		if errs[i] != nil {
+		if errs[i] != nil || !c.mayGo(round.credits, (*line).ahead) {
 			continue
 		}
 		for _, row := range captures[i].rows {
@@ -251,7 +252,7 @@ func (s *shipRound) cells() []string {
 	return cells
 }
 
-func (l *shipLoop) discard() {
+func (l *shipLoop) discard(failed ...*shipRound) {
 	if len(l.inflight) == 0 && l.current == nil {
 		return
 	}
@@ -259,9 +260,18 @@ func (l *shipLoop) discard() {
 		l.ledger.settle(round.booked, 0, false)
 		round.release()
 	}
+	for _, round := range slices.Concat(failed, l.inflight) {
+		for _, credit := range round.credits {
+			credit.cell.unsubmit()
+		}
+	}
 	l.inflight = nil
 	for _, c := range l.r.active(everyCell) {
-		c.submittedTXID.Store(c.shippedTXID.Load())
-		c.submittedSeq.Store(c.shippedSeq.Load())
+		c.unsubmit()
 	}
+}
+
+func (c *cell) unsubmit() {
+	c.submittedTXID.Store(c.shippedTXID.Load())
+	c.submittedSeq.Store(c.shippedSeq.Load())
 }

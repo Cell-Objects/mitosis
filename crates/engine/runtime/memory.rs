@@ -1,3 +1,8 @@
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::disallowed_methods)]
 pub fn resident_bytes() -> u64 {
@@ -12,6 +17,25 @@ pub fn resident_bytes() -> u64 {
 fn page_size() -> u64 {
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     u64::try_from(size).ok().filter(|s| *s > 0).unwrap_or(4_096)
+}
+
+#[allow(clippy::disallowed_methods)]
+pub fn left_bytes() -> Option<usize> { // SHIELD
+    fn number(path: &str, name: &str) -> Option<usize> { // SHIELD
+        let text = std::fs::read_to_string(path).ok()?; // SHIELD
+        text.lines().find_map(|line| line.strip_prefix(name))?.split_whitespace().next()?.parse().ok() // SHIELD
+    } // SHIELD
+    let mut left = number("/proc/meminfo", "MemAvailable:")?.saturating_mul(1024); // SHIELD
+    let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(); // SHIELD
+    let own = groups.lines().find_map(|line| line.strip_prefix("0::")).unwrap_or("/"); // SHIELD
+    for group in std::path::Path::new(own).ancestors() { // SHIELD
+        let file = |name: &str, line: &str| number(&format!("/sys/fs/cgroup{}/{name}", group.display()), line); // SHIELD
+        if let (Some(most), Some(holds)) = (file("memory.max", ""), file("memory.current", "")) { // SHIELD
+            let files = file("memory.stat", "inactive_file ").unwrap_or(0); // SHIELD
+            left = left.min(most.saturating_sub(holds.saturating_sub(files))); // SHIELD
+        } // SHIELD
+    } // SHIELD
+    Some(left) // SHIELD
 }
 
 #[cfg(target_os = "macos")]

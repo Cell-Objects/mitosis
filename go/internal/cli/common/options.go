@@ -7,11 +7,16 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 )
 
 const defaultRegion = "us-east-1"
 
-const FleetHelp = `  --bucket NAME       Fleet bucket (or CELLOBJECTS_BUCKET)
+const AppHelp = `  --app APP           An application of a shared node (--dedicated-apps), such as
+                      shop, or anna.shop for a customer's
+`
+
+const FleetHelp = AppHelp + `  --bucket NAME       Fleet bucket (or CELLOBJECTS_BUCKET)
   --endpoint URL      Optional S3-compatible endpoint (or S3_ENDPOINT)
   --region REGION     Storage region (default: AWS_REGION or us-east-1)`
 
@@ -38,10 +43,35 @@ type FleetFlags struct {
 	Bucket, Endpoint, Region option.Opt[string]
 }
 
+type AppFlags struct {
+	FleetFlags
+	App scope.App
+}
+
+func (f *AppFlags) Consume(arg string, value func(flag string) (string, error)) (bool, error) {
+	if arg != "--app" {
+		return f.FleetFlags.Consume(arg, value)
+	}
+	key, err := value(arg)
+	if err == nil {
+		if f.App, err = scope.AppOf(key); err != nil {
+			err = &AppError{Text: err.Error()}
+		}
+	}
+	return true, err
+}
+
+func (f AppFlags) Resolve(env *Env, command string) (Storage, error) {
+	storage, err := f.FleetFlags.Resolve(env, command)
+	storage.App = f.App
+	return storage, err
+}
+
 type Storage struct {
 	Bucket                string
 	Endpoint              option.Opt[string]
 	Region                string
+	App                   scope.App
 	UnsafePublicAdvertise bool
 	Timeouts              bucket.Timeouts
 }

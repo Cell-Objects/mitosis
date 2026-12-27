@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/protocol"
 )
 
 type D1Declaration struct {
@@ -76,13 +79,13 @@ func readD1Declaration(entry any, name, root string) (D1Declaration, error) {
 	if !isIdentifier(table) {
 		return refused("has a `migrations_table` that is not a plain identifier: %s", quoted(table))
 	}
-	identity := name
+	var id option.Opt[string]
 	if value, found := member(entry, "database_id"); found {
 		text, _ := value.(string)
 		if text == "" {
 			return refused("has an invalid `database_id`")
 		}
-		identity = text
+		id = option.Some(text)
 	}
 	directory := "migrations"
 	if value, found := member(entry, "migrations_dir"); found {
@@ -98,7 +101,7 @@ func readD1Declaration(entry any, name, root string) (D1Declaration, error) {
 	}
 	return D1Declaration{
 		DatabaseName:     name,
-		DatabaseIdentity: identity,
+		DatabaseIdentity: protocol.D1Identity(name, id),
 		MigrationsDir:    joinPath(root, directory),
 		MigrationsTable:  table,
 	}, nil

@@ -13,6 +13,8 @@ const rowFixed = 32
 
 func malformed(what string) error { return errors.New("bundle: " + what) }
 
+var ErrOtherVersion = malformed("bad magic")
+
 type Row struct {
 	Cell                         string
 	CellEpoch, TXID, Offset, Len uint64
@@ -52,6 +54,9 @@ func split(object []byte) (data, footer []byte, err error) {
 	}
 	rest, tail := object[:len(object)-8], object[len(object)-8:]
 	if string(tail[4:]) != magic {
+		if string(tail[4:7]) == magic[:3] && '0' <= tail[7] && tail[7] <= '9' {
+			return nil, nil, ErrOtherVersion
+		}
 		return nil, nil, malformed("bad magic")
 	}
 	size := uint64(binary.LittleEndian.Uint32(tail))
@@ -92,6 +97,24 @@ func DecodeRows(object []byte) ([]Row, error) {
 		footer = footer[rowFixed:]
 	}
 	return rows, nil
+}
+
+func NamesAll(object []byte, rows []Row) error {
+	data, _, err := split(object)
+	if err != nil {
+		return err
+	}
+	next := uint64(0)
+	for _, row := range rows {
+		if row.Offset != next {
+			return malformed("its list has a gap")
+		}
+		next += row.Len
+	}
+	if next != uint64(len(data)) {
+		return malformed("its list does not name all of its data")
+	}
+	return nil
 }
 
 func Slice(object []byte, row Row) ([]byte, error) {

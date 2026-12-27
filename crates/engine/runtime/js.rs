@@ -6,19 +6,31 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use crate::asyncrt;
+use crate::holder::Application; // SHIELD
+use crate::holder::Handle; // SHIELD
+use crate::holder::Holder; // SHIELD
+use crate::holder::IsolateId; // SHIELD
 use crate::storage;
 use anyhow::{anyhow, Context as _, Result};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak}; // SHIELD
 use std::time::{Duration, Instant};
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
+pub(crate) mod from_js; // SHIELD
 pub(crate) mod input_gate_lifecycle;
+mod json_cut; // SHIELD
+pub(crate) mod facet_proofs; // SHIELD
+mod facet_runs; // SHIELD
 mod sections; // SHIELD
+mod shared_classes; // SHIELD
 pub(crate) mod turn_watch; // SHIELD
 pub(crate) use turn_watch::platform_thread_cpu_nanos; // SHIELD
+pub use turn_watch::every_object_stops; // SHIELD
+pub use turn_watch::object_is_closed; // SHIELD
+pub use turn_watch::object_stops; // SHIELD
 pub use turn_watch::Instance; // SHIELD
 pub use turn_watch::IsolateTurns; // SHIELD
 pub(crate) use sections::transaction_runs; // SHIELD
@@ -29,6 +41,10 @@ pub fn turn_is_cut() -> bool { // SHIELD
     turn_watch::is_cut() // SHIELD
 } // SHIELD
 use input_gate_lifecycle::{CrossEntryGateClaim, CrossEntryGateClaims};
+use loader::{ // SHIELD
+    loaded_worker_slot, loaded_worker_state, loader_props_bytes, take_loader_owner, Grants, // SHIELD
+    LoaderOwner, LoaderState, // SHIELD
+}; // SHIELD
 
 pub(crate) use crate::engine_api::decode_durable_object_id;
 pub(crate) use crate::engine_api::durable_object_id_for_name;
@@ -65,22 +81,25 @@ pub use crate::engine_api::WorkerConfigOptions;
 pub use crate::engine_api::WorkflowBinding;
 pub use crate::engine_api::WsTarget;
 pub(crate) use crate::engine_api::BARE_NODE_BUILTINS;
+use crate::host_channels::ask_facets; // SHIELD
 pub(crate) use crate::host_channels::outbound_ws_tx;
+use crate::host_channels::AskedSave; // SHIELD
 pub use crate::host_channels::AssetCallReq;
 pub use crate::host_channels::FacetReq;
 pub use crate::host_channels::QueueDispatchReq;
 pub use crate::host_channels::RpcCallReq;
+pub use crate::host_channels::ServiceTarget; // SHIELD
 pub use crate::host_channels::SvcCallReq;
 pub use crate::host_channels::SvcRpcReq;
 pub use crate::host_channels::Withdrawal; // SHIELD
 pub(crate) use crate::host_channels::ASSET_CALL_TX;
 pub(crate) use crate::host_channels::FACET_TX;
 pub(crate) use crate::host_channels::GATE_TX;
+use crate::host_channels::NO_FACETS; // SHIELD
 pub(crate) use crate::host_channels::QUEUE_DISPATCH_TX;
 pub(crate) use crate::host_channels::RPC_CALL_TX;
 pub(crate) use crate::host_channels::SVC_CALL_TX;
 pub(crate) use crate::host_channels::SVC_RPC_TX;
-pub(crate) use crate::http_streams::claim_http_stream;
 pub(crate) use crate::http_streams::encode_http_response;
 pub(crate) use crate::http_streams::http_stream_read;
 pub(crate) use crate::http_streams::http_stream_service;
@@ -90,12 +109,16 @@ pub(crate) use crate::http_streams::response_stream_close;
 pub(crate) use crate::http_streams::response_stream_write;
 pub(crate) use crate::http_streams::retain_first_http_cleanup_panic;
 pub(crate) use crate::http_streams::AnswerBodies; // SHIELD
+pub(crate) use crate::http_streams::BodyEnd; // SHIELD
+pub(crate) use crate::http_streams::BodyRef; // SHIELD
+pub(crate) use crate::http_streams::HttpStreamActivityError;
 pub(crate) use crate::http_streams::HttpStreamClaim;
 pub(crate) use crate::http_streams::HttpStreamHold; // SHIELD
 pub(crate) use crate::http_streams::HttpStreamService;
 pub(crate) use crate::http_streams::HttpStreamSource;
 pub(crate) use crate::http_streams::HttpTransferredStream;
 pub(crate) use crate::http_streams::ReadLately; // SHIELD
+pub(crate) use crate::http_streams::RequestAnswers; // SHIELD
 pub use crate::http_streams::RequestBodyGuard;
 pub(crate) use crate::http_streams::ResponseStreamWriter;
 pub(crate) use crate::http_streams::HTTP_STREAM_DONE;
@@ -111,7 +134,6 @@ macro_rules! exc {
 
 pub struct DoCallReq {
     pub caller: Option<RequestId>, // SHIELD
-    pub request_id: Option<RequestId>,
     pub cancel: Option<tokio::sync::oneshot::Receiver<Withdrawal>>, // SHIELD
     pub deliver_abort_to_handler: bool,
     pub scope: String,
@@ -127,30 +149,99 @@ pub struct DoCallReq {
 static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = OnceLock::new();
 
 pub struct CallOrder {
-    ahead: Option<tokio::sync::oneshot::Receiver<Place>>,
-    release: Option<tokio::sync::oneshot::Sender<Place>>,
-    caller: Arc<IoContext>,
+    calls: Arc<Mutex<CallsMade>>, // SHIELD
     cell: String,
     seq: u64,
-    delivered: bool,
+    wake: Arc<tokio::sync::Notify>, // SHIELD
 }
 
+#[derive(Default)]
 #[doc(hidden)]
-pub struct Place(Option<Box<tokio::sync::oneshot::Receiver<Place>>>);
+pub struct CallsMade { // SHIELD
+    last_seq: u64, // SHIELD
+    to: HashMap<String, BTreeMap<u64, CallMade>>, // SHIELD
+} // SHIELD
+
+impl CallsMade { // SHIELD
+    fn of_object(id: u64) -> Self { // SHIELD
+        Self { last_seq: id << 32, to: HashMap::new() } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+struct CallMade { // SHIELD
+    way: Way, // SHIELD
+    wake: Arc<tokio::sync::Notify>, // SHIELD
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Way {
+    Made,
+    Left,
+    Here,
+}
+
+const COMES_WITHIN: Duration = Duration::from_secs(5); // SHIELD
 
 impl CallOrder {
-    pub async fn wait(&mut self) {
-        while let Some(place) = self.ahead.as_mut() { // SHIELD
-            self.ahead = match place.await { // SHIELD
-                Ok(Place(forward)) => forward.map(|boxed| *boxed),
-                Err(_) => None,
-            };
+    fn before(&self) -> Option<Way> { // SHIELD
+        let calls = self.calls.lock().unwrap(); // SHIELD
+        let to = calls.to.get(&self.cell)?; // SHIELD
+        to.get(&self.seq)?; // SHIELD
+        let (_, before) = to.range(..self.seq).next_back()?; // SHIELD
+        Some(before.way) // SHIELD
+    } // SHIELD
+
+    pub async fn wait_to_leave(&self) { // SHIELD
+        while self.before() == Some(Way::Made) { // SHIELD
+            self.wake.notified().await; // SHIELD
         }
     }
 
-    pub fn delivered(&mut self) {
-        self.delivered = true;
-    }
+    pub async fn wait(&self) { // SHIELD
+        let turn = async { // SHIELD
+            while self.before().is_some() { // SHIELD
+                self.wake.notified().await; // SHIELD
+            } // SHIELD
+        }; // SHIELD
+        let mut turn = std::pin::pin!(turn); // SHIELD
+        loop { // SHIELD
+            asyncrt::select_biased! {
+                "a call whose turn came goes before the others are given up"; // SHIELD
+                () = turn.as_mut() => return, // SHIELD
+                () = asyncrt::sleep(COMES_WITHIN) => self.give_up_the_absent(), // SHIELD
+            } // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    fn give_up_the_absent(&self) { // SHIELD
+        let mut calls = self.calls.lock().unwrap(); // SHIELD
+        let Some(to) = calls.to.get_mut(&self.cell) else { return }; // SHIELD
+        let made = to.len(); // SHIELD
+        to.retain(|seq, call| *seq >= self.seq || call.way != Way::Left); // SHIELD
+        let given_up = made - to.len(); // SHIELD
+        if given_up == 0 { // SHIELD
+            return; // SHIELD
+        } // SHIELD
+        tracing::warn!(
+            event = "call_order_given_up", // SHIELD
+            cell = %self.cell, // SHIELD
+            seq = self.seq, // SHIELD
+            given_up, // SHIELD
+            "calls that were made earlier have not come, and later ones go before them" // SHIELD
+        ); // SHIELD
+        for (_, call) in to.range(..=self.seq) { // SHIELD
+            call.wake.notify_one(); // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    pub fn is(&self, way: Way) { // SHIELD
+        let mut calls = self.calls.lock().unwrap(); // SHIELD
+        let Some(to) = calls.to.get_mut(&self.cell) else { return }; // SHIELD
+        let Some(call) = to.get_mut(&self.seq) else { return }; // SHIELD
+        if std::mem::replace(&mut call.way, way) == Way::Made { // SHIELD
+            wake_next(to, self.seq); // SHIELD
+        } // SHIELD
+    } // SHIELD
 
     pub fn seq(&self) -> u64 { // SHIELD
         self.seq // SHIELD
@@ -159,50 +250,33 @@ impl CallOrder {
 
 impl Drop for CallOrder {
     fn drop(&mut self) {
-        let mut chains = self.caller.call_chains.lock().unwrap();
-        if chains
-            .tails
-            .get(&self.cell)
-            .is_some_and(|(seq, _)| *seq == self.seq)
-        {
-            chains.tails.remove(&self.cell);
-        }
-        drop(chains);
-        if let Some(release) = self.release.take() {
-            let forward = (!self.delivered).then(|| self.ahead.take()).flatten();
-            let _ = release.send(Place(forward.map(Box::new)));
-        }
+        let mut calls = self.calls.lock().unwrap(); // SHIELD
+        let Some(to) = calls.to.get_mut(&self.cell) else { return }; // SHIELD
+        to.remove(&self.seq); // SHIELD
+        wake_next(to, self.seq); // SHIELD
+        if to.is_empty() { // SHIELD
+            calls.to.remove(&self.cell); // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn wake_next(to: &BTreeMap<u64, CallMade>, seq: u64) { // SHIELD
+    if let Some((_, next)) = to.range(seq + 1..).next() { // SHIELD
+        next.wake.notify_one(); // SHIELD
     }
 }
 
-#[derive(Default)]
 #[doc(hidden)]
-pub struct CallChains {
-    next_seq: u64,
-    pub tails: HashMap<String, (u64, tokio::sync::oneshot::Receiver<Place>)>,
-}
-
-#[doc(hidden)]
-pub fn enter_call_order(caller: Arc<IoContext>, cell: &str) -> CallOrder {
-    let (release, next) = tokio::sync::oneshot::channel();
-    let (seq, ahead) = {
-        let mut chains = caller.call_chains.lock().unwrap();
-        chains.next_seq += 1;
-        let seq = chains.next_seq;
-        let ahead = chains
-            .tails
-            .insert(cell.to_string(), (seq, next))
-            .map(|(_, ahead)| ahead);
-        (seq, ahead)
-    };
-    CallOrder {
-        ahead,
-        release: Some(release),
-        caller,
-        cell: cell.to_string(),
-        seq,
-        delivered: false,
-    }
+pub fn enter_call_order(caller: &IoContext, cell: &str) -> CallOrder { // SHIELD
+    let calls = caller.calls_made.clone(); // SHIELD
+    let wake = Arc::new(tokio::sync::Notify::new()); // SHIELD
+    let mut made = calls.lock().unwrap(); // SHIELD
+    made.last_seq += 1; // SHIELD
+    let seq = made.last_seq; // SHIELD
+    let call = CallMade { way: Way::Made, wake: wake.clone() }; // SHIELD
+    made.to.entry(cell.to_string()).or_default().insert(seq, call); // SHIELD
+    drop(made); // SHIELD
+    CallOrder { calls, cell: cell.to_string(), seq, wake } // SHIELD
 }
 
 pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) {
@@ -232,39 +306,137 @@ fn announce_deferred_alarm(scope: &str) -> Result<()> { // SHIELD
 fn announce_arm(cell: &str, at_ms: i64, context: Option<Arc<IoContext>>) { // SHIELD
     let request = context.as_ref().and_then(|context| context.host_request()); // SHIELD
     crate::wake_entry::arm_through_host(cell, observe_alarm(cell, Some(at_ms)), request); // SHIELD
-}
+} // SHIELD
 
-static DO_CALL_CANCELS: OnceLock<
-    std::sync::Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<Withdrawal>>>, // SHIELD
-> = OnceLock::new();
-fn do_call_cancels(
-) -> &'static std::sync::Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<Withdrawal>>> { // SHIELD
+type CancelId = Handle<RequestId>; // SHIELD
+type CallCancels = std::sync::Mutex<HashMap<CancelId, tokio::sync::oneshot::Sender<Withdrawal>>>; // SHIELD
+
+static DO_CALL_CANCELS: OnceLock<CallCancels> = OnceLock::new(); // SHIELD
+fn do_call_cancels() -> &'static CallCancels { // SHIELD
     DO_CALL_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+fn cancellable_call( // SHIELD
+    scope: &mut v8::PinScope,
+) -> (
+    RequestId,
+    tokio::sync::oneshot::Receiver<Withdrawal>, // SHIELD
+    DoCallCancelGuard, // SHIELD
+) { // SHIELD
+    let request = next_do_request_id(); // SHIELD
+    let id = CancelId::new(isolate_holder(scope), request); // SHIELD
+    let (cancel, cancelled) = tokio::sync::oneshot::channel(); // SHIELD
+    do_call_cancels().lock().unwrap().insert(id, cancel); // SHIELD
+    (request, cancelled, DoCallCancelGuard(Some(id))) // SHIELD
+} // SHIELD
+
+type SignalId = (Application, RequestId); // SHIELD
+
+struct RpcSignal { // SHIELD
+    source: Holder, // SHIELD
+    state: RpcSignalState, // SHIELD
+} // SHIELD
+
 enum RpcSignalState {
-    Live(HashMap<RequestId, tokio::sync::oneshot::Sender<Option<Vec<u8>>>>),
-    Aborted(Vec<u8>),
+    Live(LiveSignal), // SHIELD
+    Aborted(SignalAbort), // SHIELD
+} // SHIELD
+
+#[derive(Default)]
+struct LiveSignal { // SHIELD
+    subscribers: HashMap<RequestId, tokio::sync::oneshot::Sender<Option<SignalAbort>>>, // SHIELD
+    aborting: bool, // SHIELD
+    released: bool, // SHIELD
+} // SHIELD
+
+#[derive(Clone)]
+struct SignalAbort { // SHIELD
+    reason: Vec<u8>, // SHIELD
+    by: Option<(String, Option<storage::RootSaves>)>, // SHIELD
+} // SHIELD
+
+type SignalHearer = Option<(String, Arc<storage::Heard>)>; // SHIELD
+
+impl SignalAbort { // SHIELD
+    fn tell(self, hearer: &SignalHearer) -> Vec<u8> { // SHIELD
+        if let (Some((room, saves)), Some((its_room, heard))) = (self.by, hearer) { // SHIELD
+            if room == *its_room { // SHIELD
+                let Some(saves) = saves else { return Vec::new() }; // SHIELD
+                heard.hear(saves); // SHIELD
+            } // SHIELD
+        } // SHIELD
+        self.reason // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn signal_hearer(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments) -> SignalHearer { // SHIELD
+    let owner = storage::place_of(&args.get(1).to_rust_string_lossy(scope))?; // SHIELD
+    Some((owner.root_scope, owner.heard?)) // SHIELD
+} // SHIELD
+
+fn settle_signal(signal: &SignalId, abort: Option<SignalAbort>) { // SHIELD
+    let live = { // SHIELD
+        let mut signals = rpc_signals().lock().unwrap();
+        let Some(state) = signals.get_mut(signal).map(|signal| &mut signal.state) else { // SHIELD
+            return; // SHIELD
+        }; // SHIELD
+        let RpcSignalState::Live(live) = state else { // SHIELD
+            return; // SHIELD
+        }; // SHIELD
+        let live = std::mem::take(live); // SHIELD
+        match &abort { // SHIELD
+            _ if live.released => drop(signals.remove(signal)), // SHIELD
+            Some(abort) => *state = RpcSignalState::Aborted(abort.clone()), // SHIELD
+            None => { // SHIELD
+                let subscribers = live.subscribers; // SHIELD
+                *state = RpcSignalState::Live(LiveSignal { subscribers, ..Default::default() }); // SHIELD
+                return; // SHIELD
+            } // SHIELD
+        } // SHIELD
+        live // SHIELD
+    }; // SHIELD
+    for subscriber in live.subscribers.into_values() { // SHIELD
+        let _ = subscriber.send(abort.clone()); // SHIELD
+    } // SHIELD
 }
 
-static RPC_SIGNALS: OnceLock<std::sync::Mutex<HashMap<RequestId, RpcSignalState>>> =
-    OnceLock::new();
+static RPC_SIGNALS: OnceLock<std::sync::Mutex<HashMap<SignalId, RpcSignal>>> = OnceLock::new(); // SHIELD
 
-fn rpc_signals() -> &'static std::sync::Mutex<HashMap<RequestId, RpcSignalState>> {
+fn rpc_signals() -> &'static std::sync::Mutex<HashMap<SignalId, RpcSignal>> { // SHIELD
     RPC_SIGNALS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+fn own_live_signal<'a>( // SHIELD
+    signals: &'a mut HashMap<SignalId, RpcSignal>, // SHIELD
+    signal: &SignalId, // SHIELD
+    source: &Holder, // SHIELD
+) -> Option<&'a mut LiveSignal> { // SHIELD
+    match signals.get_mut(signal).filter(|signal| signal.source == *source) { // SHIELD
+        Some(RpcSignal { state: RpcSignalState::Live(live), .. }) => Some(live), // SHIELD
+        _ => None, // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn rpc_signal(scope: &mut v8::PinScope, id: v8::Local<v8::Value>) -> Option<SignalId> { // SHIELD
+    let id = parse_request_id(&id.to_rust_string_lossy(scope))?; // SHIELD
+    Some((application(scope), id)) // SHIELD
+} // SHIELD
+
 struct RpcSignalSubscriptionGuard {
-    signal: RequestId,
+    signal: SignalId, // SHIELD
     subscription: RequestId,
 }
 
 impl Drop for RpcSignalSubscriptionGuard {
     fn drop(&mut self) {
-        let mut signals = rpc_signals().lock().unwrap();
-        if let Some(RpcSignalState::Live(subscribers)) = signals.get_mut(&self.signal) {
-            subscribers.remove(&self.subscription);
-        }
+        unsubscribe_rpc_signal(&self.signal, self.subscription); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn unsubscribe_rpc_signal(signal: &SignalId, subscription: RequestId) { // SHIELD
+    let mut signals = rpc_signals().lock().unwrap();
+    if let Some(RpcSignalState::Live(live)) = signals.get_mut(signal).map(|signal| &mut signal.state) { // SHIELD
+        live.subscribers.remove(&subscription); // SHIELD
     }
 }
 
@@ -281,13 +453,9 @@ fn attach_cancel_id(
     object.set(scope, key.into(), value.into());
 }
 
-struct DoCallCancelGuard(Option<RequestId>);
+struct DoCallCancelGuard(Option<CancelId>); // SHIELD
 
 impl DoCallCancelGuard {
-    fn new(request: RequestId) -> Self {
-        Self(Some(request))
-    }
-
     fn disarm(&mut self) {
         if let Some(request) = self.0.take() {
             do_call_cancels().lock().unwrap().remove(&request);
@@ -299,7 +467,7 @@ impl DoCallCancelGuard {
     } // SHIELD
 } // SHIELD
 
-struct DoCallAbortKept(RequestId); // SHIELD
+struct DoCallAbortKept(CancelId); // SHIELD
 
 impl Drop for DoCallAbortKept { // SHIELD
     fn drop(&mut self) {
@@ -319,15 +487,27 @@ impl Drop for DoCallCancelGuard {
 }
 
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
-static TIMER_CANCELS: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>> =
-    OnceLock::new();
-fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>> {
+type TimerCancels = std::sync::Mutex<HashMap<Handle, tokio::sync::oneshot::Sender<()>>>; // SHIELD
+static TIMER_CANCELS: OnceLock<TimerCancels> = OnceLock::new(); // SHIELD
+fn timer_cancels() -> &'static TimerCancels { // SHIELD
     TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
+
+struct TimerEntry(Handle); // SHIELD
+
+impl Drop for TimerEntry { // SHIELD
+    fn drop(&mut self) {
+        timer_cancels().lock().unwrap().remove(&self.0); // SHIELD
+    } // SHIELD
+} // SHIELD
 
 pub enum AlarmDispatch {
     Due,
 }
+
+type AlarmReply = tokio::sync::oneshot::Sender< // SHIELD
+    Result<(cellobjects_engine_logic::wake::AlarmSnapshot, Option<AskedSave>)>, // SHIELD
+>; // SHIELD
 
 pub enum CellJob {
     Fetch {
@@ -340,13 +520,25 @@ pub enum CellJob {
         headers: Vec<(String, String)>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
         order: Option<CallOrder>,
+        facet: Option<FacetCall>, // SHIELD
     },
     Rpc {
         request_id: Option<RequestId>,
+        facet: Option<FacetCall>, // SHIELD
+        order: Option<CallOrder>,
         scope: String,
         name: Option<String>,
         method: String,
         args: RpcData,
+        reply: tokio::sync::oneshot::Sender<Result<RpcOutcome>>,
+    },
+    Stub {
+        scope: String,
+        call: String, // SHIELD
+        section: Option<cellobjects_engine_logic::gate::EventId>, // SHIELD
+        calling: Calling, // SHIELD
+        facet: Option<Arc<facet_runs::Run>>, // SHIELD
+        order: Option<CallOrder>,
         reply: tokio::sync::oneshot::Sender<Result<RpcOutcome>>,
     },
     WsOpen {
@@ -355,7 +547,7 @@ pub enum CellJob {
         facet_opening: Option<u64>,
         request_id: Option<RequestId>,
         protocol: String,
-        reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
+        reply: tokio::sync::oneshot::Sender<Result<Option<AskedSave>>>, // SHIELD
     },
     WsMessage {
         scope: String,
@@ -374,7 +566,7 @@ pub enum CellJob {
         code: u16,
         reason: String,
         was_clean: bool,
-        reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
+        reply: tokio::sync::oneshot::Sender<Result<Option<AskedSave>>>, // SHIELD
     },
     Alarm {
         request_id: Option<RequestId>,
@@ -383,9 +575,7 @@ pub enum CellJob {
         claim: AlarmDispatch,
         engine_deaths: u32, // SHIELD
         time: Option<Duration>, // SHIELD
-        reply: tokio::sync::oneshot::Sender<
-            Result<(cellobjects_engine_logic::wake::AlarmSnapshot, Option<u64>)>, // SHIELD
-        >,
+        reply: AlarmReply, // SHIELD
     },
 }
 
@@ -394,6 +584,7 @@ impl CellJob {
         match self {
             CellJob::Fetch { scope, .. }
             | CellJob::Rpc { scope, .. }
+            | CellJob::Stub { scope, .. } // SHIELD
             | CellJob::WsOpen { scope, .. }
             | CellJob::WsMessage { scope, .. }
             | CellJob::WsClosed { scope, .. }
@@ -410,13 +601,40 @@ impl CellJob {
 
     pub(crate) fn is_queue_producer(&self) -> bool {
         matches!(self, CellJob::Rpc { scope, method, .. }
-            if scope.split_once(':').is_some_and(|(class, _)|
-                class == crate::reserved::QUEUE_CLASS) && method == "__queueSend") // SHIELD
+            if is_queue(scope) && method == "__queueSend") // SHIELD
+    } // SHIELD
+
+    fn facet(&self) -> Option<&Arc<facet_runs::Run>> { // SHIELD
+        match self { // SHIELD
+            CellJob::Fetch { facet, .. } | CellJob::Rpc { facet, .. } => { // SHIELD
+                facet.as_ref().map(|call| &call.run) // SHIELD
+            } // SHIELD
+            CellJob::Stub { facet, .. } => facet.as_ref(), // SHIELD
+            _ => None,
+        }
+    }
+
+    pub(crate) fn visitor(&self) -> Visitor { // SHIELD
+        let calling = match self { // SHIELD
+            CellJob::Fetch { facet, .. } | CellJob::Rpc { facet, .. } => facet.as_ref().map(|call| &call.calling), // SHIELD
+            CellJob::Stub { calling, .. } => Some(calling), // SHIELD
+            _ => None, // SHIELD
+        }; // SHIELD
+        Visitor(calling.map(|calling| calling.open.clone()).unwrap_or_default()) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn section(&self) -> Option<cellobjects_engine_logic::gate::EventId> { // SHIELD
+        match self { // SHIELD
+            CellJob::Stub { section, .. } => *section, // SHIELD
+            _ => None, // SHIELD
+        } // SHIELD
     }
 
     pub fn take_order(&mut self) -> Option<CallOrder> {
         match self {
-            CellJob::Fetch { order, .. } => order.take(),
+            CellJob::Fetch { order, .. }
+            | CellJob::Rpc { order, .. } // SHIELD
+            | CellJob::Stub { order, .. } => order.take(), // SHIELD
             _ => None,
         }
     }
@@ -424,7 +642,7 @@ impl CellJob {
     pub fn fail(self, error: anyhow::Error) {
         match self {
             CellJob::Fetch { reply, .. } => drop(reply.send(Err(error))),
-            CellJob::Rpc { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::Rpc { reply, .. } | CellJob::Stub { reply, .. } => drop(reply.send(Err(error))), // SHIELD
             CellJob::WsOpen { reply, .. } => drop(reply.send(Err(error))),
             CellJob::WsMessage { reply, .. } => drop(reply.send(Err(error))),
             CellJob::WsClosed { reply, .. } => drop(reply.send(Err(error))),
@@ -436,31 +654,32 @@ impl CellJob {
 #[doc(hidden)]
 pub mod websocket;
 use crate::host_channels::GateRefusal;
+use crate::reserved::RuntimeClass; // SHIELD
 pub(crate) use websocket::WebSocketService;
 pub use websocket::*;
 use websocket::{
-    ws_capture_begin, ws_capture_discard, ws_capture_flush_touched, ws_capture_set_promise,
+    ws_capture_begin, ws_capture_discard, ws_capture_flush_touched, ws_capture_release, ws_capture_set_promise, // SHIELD
     ws_capture_take, ws_close_request_sockets,
 };
 
 enum EgressGate {
     NoCell,
-    Wrote(
-        String,
-        cellobjects_engine_logic::Channel, // SHIELD
-        u64, // SHIELD
-        Option<u64>, // SHIELD
-        Option<RequestId>, // SHIELD
-    ), // SHIELD
+    Wrote(AskedSave, cellobjects_engine_logic::Channel, RaisedBy), // SHIELD
     ReadOnly( // SHIELD
         String, // SHIELD
         cellobjects_engine_logic::Channel, // SHIELD
         Option<u64>,
         Option<u64>, // SHIELD
-        Option<RequestId>, // SHIELD
-    ),
+        RaisedBy, // SHIELD
+    ), // SHIELD
     Unpersisted(String),
-    Facet(Box<EgressGate>, String, u64),
+    AfterWrites(String, tokio::sync::oneshot::Receiver<EgressGate>), // SHIELD
+    Facet(Box<EgressGate>, String, u64, turn_watch::EventEnd), // SHIELD
+} // SHIELD
+
+struct RaisedBy { // SHIELD
+    request: Option<RequestId>, // SHIELD
+    end: turn_watch::EventEnd, // SHIELD
 }
 
 impl EgressGate {
@@ -471,7 +690,9 @@ impl EgressGate {
     fn cell_scope(&self) -> Option<&str> {
         match self {
             EgressGate::NoCell | EgressGate::Unpersisted(_) => None,
-            EgressGate::Wrote(cell, ..) | EgressGate::ReadOnly(cell, ..) => Some(cell),
+            EgressGate::Wrote(save, ..) => Some(save.cell()), // SHIELD
+            EgressGate::ReadOnly(cell, ..) // SHIELD
+            | EgressGate::AfterWrites(cell, ..) => Some(cell), // SHIELD
             EgressGate::Facet(root, ..) => root.cell_scope(),
         }
     }
@@ -481,19 +702,63 @@ fn event_context(scope: &mut v8::PinScope) -> Arc<IoContext> {
     current_reaction_io_context(scope).unwrap_or_else(current_context)
 }
 
-fn answer_bodies(scope: &mut v8::PinScope) -> AnswerBodies { // SHIELD
-    AnswerBodies::of(http_stream_service(), event_context(scope).id) // SHIELD
+fn holder(scope: &mut v8::PinScope) -> Holder { // SHIELD
+    let isolate = Holder::isolate(actor_runtime_state(scope).isolate); // SHIELD
+    let holder = event_context(scope).holder; // SHIELD
+    if holder.shares_isolate(isolate) { // SHIELD
+        holder // SHIELD
+    } else { // SHIELD
+        isolate // SHIELD
+    } // SHIELD
 } // SHIELD
 
-fn body_to_hand_on( // SHIELD
+fn handle(scope: &mut v8::PinScope, number: v8::Local<v8::Value>) -> Handle { // SHIELD
+    let number = number.integer_value(scope).unwrap_or(0).max(0) as u64; // SHIELD
+    Handle::new(holder(scope), number) // SHIELD
+} // SHIELD
+
+fn isolate_handle(scope: &mut v8::PinScope, number: v8::Local<v8::Value>) -> Handle { // SHIELD
+    let number = number.integer_value(scope).unwrap_or(0).max(0) as u64; // SHIELD
+    Handle::new(isolate_holder(scope), number) // SHIELD
+} // SHIELD
+
+fn isolate_holder(scope: &mut v8::PinScope) -> Holder { // SHIELD
+    Holder::isolate(actor_runtime_state(scope).isolate) // SHIELD
+} // SHIELD
+
+fn running_instance(scope: &mut v8::PinScope) -> Option<Arc<Instance>> { // SHIELD
+    let instance = event_context(scope).instance.clone()?; // SHIELD
+    (instance.cut().is_none() && !instance.ended()).then_some(instance) // SHIELD
+} // SHIELD
+
+fn own_cell(scope: &mut v8::PinScope, named: v8::Local<v8::Value>) -> Option<String> { // SHIELD
+    let named = named.to_rust_string_lossy(scope); // SHIELD
+    running_instance(scope).is_some_and(|own| own.scope == named).then_some(named) // SHIELD
+} // SHIELD
+
+fn application(scope: &mut v8::PinScope) -> Application { // SHIELD
+    actor_runtime_state(scope).application.clone() // SHIELD
+} // SHIELD
+
+fn body_named( // SHIELD
     scope: &mut v8::PinScope,
-    stream_id: u64,
-) -> Result<RequestBodyGuard, String> { // SHIELD
-    if let Some(guard) = current_context().transfer_body_stream(stream_id) { // SHIELD
-        return Ok(guard); // SHIELD
-    } // SHIELD
+    number: v8::Local<v8::Value>, // SHIELD
+    end: BodyEnd, // SHIELD
+) -> Result<BodyRef, String> { // SHIELD
+    let number = number.integer_value(scope).unwrap_or(0).max(0) as u64; // SHIELD
+    http_stream_service().named(number, holder(scope), end) // SHIELD
+} // SHIELD
+
+fn answer_bodies(scope: &mut v8::PinScope) -> AnswerBodies { // SHIELD
+    let context = event_context(scope);
+    let request = context.instance.is_none().then(|| context.answers.clone()); // SHIELD
+    AnswerBodies::of(http_stream_service(), holder(scope), request) // SHIELD
+} // SHIELD
+
+fn hand_on(scope: &mut v8::PinScope, body: BodyRef) -> Result<RequestBodyGuard, String> { // SHIELD
+    let claim = event_context(scope).take_body_claim(body); // SHIELD
     http_stream_service()
-        .claim_answer(stream_id, event_context(scope).id) // SHIELD
+        .hand_on(body, claim) // SHIELD
         .map(RequestBodyGuard::transferred) // SHIELD
 }
 
@@ -502,6 +767,7 @@ struct EgressFrame {
     storage: String,
     before: u64,
     root: Option<storage::RootGate>,
+    end: turn_watch::EventEnd, // SHIELD
 }
 
 fn current_cell_event(context: &IoContext) -> Option<EgressFrame> {
@@ -512,114 +778,146 @@ fn egress_gate_request(
     context: &IoContext,
     channel: cellobjects_engine_logic::Channel, // SHIELD
 ) -> EgressGate {
+    let (gate, mut sampled) = tokio::sync::oneshot::channel(); // SHIELD
+    with_egress_gate(context, channel, move |sample| { // SHIELD
+        let _ = gate.send(sample); // SHIELD
+    }); // SHIELD
+    if let Ok(sample) = sampled.try_recv() { // SHIELD
+        return sample;
+    }
+    let frame = current_cell_event(context).expect("only an object has writes to wait for"); // SHIELD
+    let cell = frame.root.map_or(frame.storage, |root| root.cell); // SHIELD
+    EgressGate::AfterWrites(cell, sampled) // SHIELD
+} // SHIELD
+
+fn with_egress_gate( // SHIELD
+    context: &IoContext,
+    channel: cellobjects_engine_logic::Channel, // SHIELD
+    send: impl FnOnce(EgressGate) + Send + 'static, // SHIELD
+) { // SHIELD
     let Some(frame) = current_cell_event(context) else {
-        return EgressGate::NoCell;
-    };
+        return send(EgressGate::NoCell); // SHIELD
+    }; // SHIELD
+    let request = context.host_request(); // SHIELD
+    if !storage::has_writes_to_commit(&frame.storage) { // SHIELD
+        return send(sample_egress_gate(frame, channel, request)); // SHIELD
+    } // SHIELD
+    let cell = frame.storage.clone(); // SHIELD
+    let after = move || send(sample_egress_gate(frame, channel, request)); // SHIELD
+    storage::after_writes(&cell, Box::new(after)); // SHIELD
+} // SHIELD
+
+fn sample_egress_gate( // SHIELD
+    frame: EgressFrame, // SHIELD
+    channel: cellobjects_engine_logic::Channel, // SHIELD
+    request: Option<RequestId>, // SHIELD
+) -> EgressGate {
     let (cell, before) = (frame.storage, frame.before);
+    let by = RaisedBy { request, end: frame.end }; // SHIELD
     let sample = match storage::write_position(&cell) {
         Ok(sample) => sample,
         Err(error) => return EgressGate::Unpersisted(error.to_string()),
     };
-    let request = context.host_request(); // SHIELD
     if let Some(root) = frame.root {
-        return facet_egress_gate(&cell, root, channel, request); // SHIELD
+        return facet_egress_gate(&cell, root, channel, by); // SHIELD
     }
     let epoch = storage::activation_epoch(&cell);
     match sample.filter(|position| *position > before) {
-        Some(position) => { // SHIELD
-            storage::proof_asked(&cell); // SHIELD
-            EgressGate::Wrote(cell, channel, position, epoch, request) // SHIELD
-        } // SHIELD
-        None if GATE_TX.get().is_none() => EgressGate::NoCell,
+        Some(position) => EgressGate::Wrote(storage::ask_proof(&cell, position), channel, by), // SHIELD
         None => {
             let observed = storage::observed_position(&cell, sample);
-            EgressGate::ReadOnly(cell, channel, observed, epoch, request) // SHIELD
+            EgressGate::ReadOnly(cell, channel, observed, epoch, by) // SHIELD
         }
     }
 }
+
 
 fn facet_egress_gate(
     facet: &str,
     root: storage::RootGate,
     channel: cellobjects_engine_logic::Channel, // SHIELD
-    request: Option<RequestId>, // SHIELD
+    by: RaisedBy, // SHIELD
 ) -> EgressGate {
     if let Some(error) = storage::sql_critical_error(facet) {
         return EgressGate::Unpersisted(error);
     }
-    if GATE_TX.get().is_none() {
-        return EgressGate::NoCell;
-    }
+    let end = by.end.clone(); // SHIELD
     let gate = EgressGate::ReadOnly(
         root.cell,
         channel,
-        root.observed,
+        root.heard.saves().observed, // SHIELD
         Some(root.epoch),
-        request,
+        by,
     );
-    EgressGate::Facet(Box::new(gate), root.stream, root.epoch)
-}
-
-async fn prove_facet(stream: String, epoch: u64) -> std::result::Result<(), GateRefusal> {
-    let Some(sender) = FACET_TX.get() else {
-        return Ok(());
-    };
-    let (reply, receive) = tokio::sync::oneshot::channel();
-    let request = FacetReq::Prove {
-        stream,
-        epoch,
-        reply,
-    };
-    sender.send(request).map_err(|_| GateRefusal::Dropped)?;
-    match receive.await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(GateRefusal::Unpersisted(format!("{error:#}"))),
-        Err(_) => Err(GateRefusal::Dropped),
-    }
+    EgressGate::Facet(Box::new(gate), root.stream, root.epoch, end) // SHIELD
 }
 
 async fn egress_gate_verdict(gate: EgressGate) -> std::result::Result<(), GateRefusal> {
     let gate = match gate {
-        EgressGate::Facet(root, stream, epoch) => {
-            prove_facet(stream, epoch).await?;
-            *root
+        EgressGate::AfterWrites(_, sampled) => sampled.await.map_err(|_| GateRefusal::Dropped)?, // SHIELD
+        gate => gate, // SHIELD
+    }; // SHIELD
+    let EgressGate::Facet(root, stream, epoch, end) = gate else { // SHIELD
+        return ask_egress_gate(gate).verdict().await; // SHIELD
+    }; // SHIELD
+    let room = root.cell_scope().expect("a facet's gate is its room's").to_string(); // SHIELD
+    let own = facet_proofs::prove(&room, epoch, &stream, facet_proofs::Upto::Above).await; // SHIELD
+    own.inspect_err(|why| end_refused(&end, &room, why))?; // SHIELD
+    ask_egress_gate(*root).verdict().await // SHIELD
+} // SHIELD
+
+fn end_refused(end: &turn_watch::EventEnd, room: &str, why: &GateRefusal) { // SHIELD
+    if is_unproven(why) || turn_watch::is_named_to_stop(room) { // SHIELD
+        end.end_refused(); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn is_unproven(why: &GateRefusal) -> bool { // SHIELD
+    match why { // SHIELD
+        GateRefusal::Unproven(verdict) => *verdict != cellobjects_engine_logic::RequestError::RuntimeFailed, // SHIELD
+        GateRefusal::Unpersisted(_) => true, // SHIELD
+        GateRefusal::NoChannel | GateRefusal::Dropped => false, // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn ask_egress_gate(gate: EgressGate) -> crate::host_channels::Held { // SHIELD
+    use crate::host_channels::Held; // SHIELD
+    let (cell, channel, save, observed, epoch, by) = match gate { // SHIELD
+        EgressGate::NoCell => return Held::open(), // SHIELD
+        EgressGate::Unpersisted(error) => { // SHIELD
+            return Held::refused(GateRefusal::Unpersisted(error)); // SHIELD
+        } // SHIELD
+        EgressGate::Facet(..) | EgressGate::AfterWrites(..) => { // SHIELD
+            let error = "nothing waited for its proof".to_string(); // SHIELD
+            return Held::refused(GateRefusal::Unpersisted(error)); // SHIELD
+        } // SHIELD
+        EgressGate::Wrote(save, channel, by) => { // SHIELD
+            (save.cell().to_string(), channel, Some(save.clone()), None, Some(save.epoch()), by) // SHIELD
         }
-        gate => gate,
-    };
-    let (cell, channel, position, observed, epoch, request) = match gate { // SHIELD
-        EgressGate::Facet(..) => unreachable!("a facet gate nests no facet gate"),
-        EgressGate::NoCell => return Ok(()),
-        EgressGate::Unpersisted(error) => return Err(GateRefusal::Unpersisted(error)),
-        EgressGate::Wrote(cell, channel, position, epoch, request) => { // SHIELD
-            (cell, channel, Some(position), None, epoch, request) // SHIELD
-        }
-        EgressGate::ReadOnly(cell, channel, observed, epoch, request) => { // SHIELD
-            (cell, channel, None, observed, epoch, request) // SHIELD
-        }
-    };
-    crate::host_channels::request_gate(
-        GATE_TX.get(),
-        cell,
-        request,
-        crate::engine_api::GateTicket { // SHIELD
-            channel,
-            position,
-            observed,
-            epoch,
-        },
-    )
-    .await
+        EgressGate::ReadOnly(cell, channel, observed, epoch, by) => { // SHIELD
+            (cell, channel, None, observed, epoch, by) // SHIELD
+        } // SHIELD
+    }; // SHIELD
+    let ticket = crate::engine_api::GateTicket { // SHIELD
+        channel, // SHIELD
+        save, // SHIELD
+        observed, // SHIELD
+        epoch, // SHIELD
+    }; // SHIELD
+    let room = cell.clone(); // SHIELD
+    let request = by.request; // SHIELD
+    let first = move |why| { // SHIELD
+        let why = GateRefusal::Unproven(why); // SHIELD
+        end_refused(&by.end, &room, &why); // SHIELD
+        if let Some(request) = by.request.filter(|_| is_unproven(&why)) { // SHIELD
+            end_refused_object(request); // SHIELD
+        } // SHIELD
+    }; // SHIELD
+    crate::host_channels::ask_gate(GATE_TX.get(), cell, request, ticket, Some(Box::new(first))) // SHIELD
 }
 
 async fn await_egress_gate(gate: EgressGate) -> std::result::Result<(), String> {
-    egress_gate_verdict(gate)
-        .await
-        .map_err(|refusal| match refusal {
-            GateRefusal::Unproven(_) | GateRefusal::Unpersisted(_) => {
-                format!("refusing to send: {refusal}")
-            }
-            GateRefusal::NoChannel | GateRefusal::Dropped => refusal.to_string(),
-        })
+    egress_gate_verdict(gate).await.map_err(GateRefusal::words) // SHIELD
 }
 
 async fn gated_channel_send<T>(
@@ -765,6 +1063,7 @@ fn gate_engagement(cell: Option<&str>, context: &Arc<IoContext>) -> GateEngageme
 pub struct GateFailure { // SHIELD
     why: String, // SHIELD
     pub(crate) stopping: bool, // SHIELD
+    pub(crate) isolate_full: bool, // SHIELD
 } // SHIELD
 
 impl std::fmt::Display for GateFailure { // SHIELD
@@ -782,9 +1081,12 @@ fn gate_waiters() -> &'static Mutex<HashMap<String, Vec<GateWake>>> {
     GATE_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn cell_gate_wait(cell: &str) -> Option<tokio::sync::oneshot::Receiver<Result<(), GateFailure>>> { // SHIELD
+pub fn cell_gate_wait(
+    cell: &str,
+    section: Option<cellobjects_engine_logic::gate::EventId>, // SHIELD
+) -> Option<tokio::sync::oneshot::Receiver<Result<(), GateFailure>>> { // SHIELD
     let gates = cell_gates().lock().unwrap();
-    if gates.get(cell).is_none_or(|gate| gate.gate.is_open()) {
+    if gates.get(cell).is_none_or(|gate| gate.gate.enters(section)) { // SHIELD
         return None;
     }
     let (wake, waiter) = tokio::sync::oneshot::channel();
@@ -904,6 +1206,7 @@ fn abandon_context_input_gates(
             let failure = GateFailure { // SHIELD
                 why: ABANDONED_INPUT_GATE.to_string(), // SHIELD
                 stopping: of_cell.is_some_and(|instance| instance.is_stopping()), // SHIELD
+                isolate_full: false, // SHIELD
             }; // SHIELD
             wake_gate_waiters(cell, Err(failure)); // SHIELD
         }
@@ -934,16 +1237,26 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
     };
     let r = v8::Local::new(tc, g);
     match res {
-        Ok(asyncrt::OpOut::Str(v)) => {
-            let s = v8::String::new(tc, &v).unwrap();
-            r.resolve(tc, s.into());
-        }
+        Ok(asyncrt::OpOut::Str(v)) => match v8::String::new(tc, &v) { // SHIELD
+            Some(s) => { // SHIELD
+                r.resolve(tc, s.into());
+            }
+            None => {
+                let error = v8_strings::too_long(tc); // SHIELD
+                r.reject(tc, error); // SHIELD
+            } // SHIELD
+        }, // SHIELD
         Ok(asyncrt::OpOut::Bytes(b)) => {
             let v = bytes_value(tc, b);
             r.resolve(tc, v);
         }
+        Ok(asyncrt::OpOut::Heard(heard)) => { // SHIELD
+            let s = v8::String::empty(tc); // SHIELD
+            r.resolve(tc, s.into());
+            drop(heard); // SHIELD
+        }
         Err(e) => {
-            let s = v8::String::new(tc, &e).unwrap();
+            let s = v8_strings::words(tc, &e); // SHIELD
             let ex = v8::Exception::error(tc, s);
             r.reject(tc, ex);
         }
@@ -952,9 +1265,15 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
 
 fn bytes_value<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::Value> {
     let len = bytes.len();
+    let buffer = array_buffer(scope, bytes); // SHIELD
+    v8::Uint8Array::new(scope, buffer, 0, len).unwrap().into()
+}
+
+fn array_buffer<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::ArrayBuffer> { // SHIELD
     let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
-    v8::Uint8Array::new(scope, buffer, 0, len).unwrap().into()
+    end_code_of_too_many_bytes(scope); // SHIELD
+    buffer // SHIELD
 }
 
 static PENDING_ABORTS: OnceLock<std::sync::Mutex<std::collections::HashSet<RequestId>>> =
@@ -977,10 +1296,24 @@ fn event_ends() -> &'static std::sync::Mutex<std::collections::HashMap<RequestId
     EVENT_ENDS.get_or_init(Default::default) // SHIELD
 } // SHIELD
 
+fn ends_with(request_id: RequestId, end: turn_watch::EventEnd) { // SHIELD
+    event_ends().lock().unwrap().insert(request_id, end.clone()); // SHIELD
+    if shutdown_cancellation_pending(Some(request_id)) { // SHIELD
+        end.stop_soon(); // SHIELD
+    } // SHIELD
+} // SHIELD
+
 pub(crate) fn stop_event_soon(request_id: RequestId) { // SHIELD
     let end = event_ends().lock().unwrap().get(&request_id).cloned(); // SHIELD
     if let Some(end) = end {
         end.stop_soon(); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn end_refused_object(request_id: RequestId) { // SHIELD
+    let end = event_ends().lock().unwrap().get(&request_id).cloned(); // SHIELD
+    if let Some(end) = end {
+        end.end_refused(); // SHIELD
     } // SHIELD
 } // SHIELD
 
@@ -991,6 +1324,12 @@ static REQUEST_NEWS: tokio::sync::Notify = tokio::sync::Notify::const_new(); // 
 
 pub(crate) fn request_news() -> tokio::sync::futures::Notified<'static> { // SHIELD
     REQUEST_NEWS.notified() // SHIELD
+} // SHIELD
+
+static ABORT_NEWS: tokio::sync::Notify = tokio::sync::Notify::const_new(); // SHIELD
+
+pub(crate) fn abort_news() -> tokio::sync::futures::Notified<'static> { // SHIELD
+    ABORT_NEWS.notified() // SHIELD
 } // SHIELD
 
 fn disconnect_signals() -> &'static Mutex<HashSet<RequestId>> { // SHIELD
@@ -1030,6 +1369,7 @@ pub fn abort_request(request_id: RequestId) {
         PENDING_ABORT_COUNT.fetch_add(1, Ordering::Relaxed);
     }
     REQUEST_NEWS.notify_waiters(); // SHIELD
+    ABORT_NEWS.notify_waiters(); // SHIELD
 }
 
 pub fn abort_request_for_shutdown(request_id: RequestId) {
@@ -1039,10 +1379,17 @@ pub fn abort_request_for_shutdown(request_id: RequestId) {
 
 pub(crate) fn clear_request_cancellation(request_id: RequestId) {
     event_ends().lock().unwrap().remove(&request_id); // SHIELD
+    shutdown_aborts().lock().unwrap().remove(&request_id);
+    clear_callers_cancellation(request_id); // SHIELD
+} // SHIELD
+
+fn clear_callers_cancellation(request_id: RequestId) { // SHIELD
+    if shutdown_cancellation_pending(Some(request_id)) { // SHIELD
+        return; // SHIELD
+    } // SHIELD
     let _ = take_pending_abort(request_id);
     let _ = take_disconnect_signal(Some(request_id)); // SHIELD
     cancelled_requests().lock().unwrap().remove(&request_id);
-    shutdown_aborts().lock().unwrap().remove(&request_id);
 }
 
 pub(crate) fn shutdown_cancellation_pending(request_id: Option<RequestId>) -> bool { // SHIELD
@@ -1134,8 +1481,14 @@ impl Engine {
     pub fn init() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
-            let platform = v8::new_default_platform(0, false).make_shared();
-            v8::V8::initialize_platform(platform);
+            let platform = if cfg!(test) { // SHIELD
+                v8::new_unprotected_default_platform(0, false) // SHIELD
+            } else { // SHIELD
+                v8::new_default_platform(0, false) // SHIELD
+            }; // SHIELD
+            v8::V8::initialize_platform(platform.make_shared()); // SHIELD
+            let pages = array_buffers::limit().div_ceil(64 << 10); // SHIELD
+            v8::V8::set_flags_from_string(&format!("--wasm-max-mem-pages={pages}")); // SHIELD
             v8::V8::initialize();
         });
     }
@@ -1147,12 +1500,6 @@ const ENTRY_MODULE_NAME: &str = "worker.js";
 pub struct QueueConsumerRegistration {
     pub script: String,
     pub config: crate::engine_api::QueueConsumerConfig, // SHIELD
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WorkerOrigin {
-    Deployment,
-    Dynamic,
 }
 
 type ResourceLimits = crate::WorkerInvocationLimits;
@@ -1178,19 +1525,6 @@ fn effective_resource_limits(
     (limits.cpu_ms.is_some() || limits.sub_requests.is_some()).then_some(limits)
 }
 
-#[derive(Clone)]
-struct LoaderEnvRoute {
-    script: String,
-    entrypoint: Option<String>,
-    props: Vec<u8>,
-}
-
-#[derive(Clone)]
-struct LoaderEnv {
-    bytes: Vec<u8>,
-    routes: Vec<LoaderEnvRoute>,
-}
-
 #[derive(Clone, Debug)]
 pub struct ServiceBinding { // SHIELD
     pub name: String,
@@ -1204,7 +1538,8 @@ pub struct WorkerConfig {
     main_module_name: String,
     pub script_name: String,
     tenant: String, // SHIELD
-    origin: WorkerOrigin,
+    application: Application, // SHIELD
+    grants: Option<Arc<Grants>>, // SHIELD
     do_classes: Vec<String>,
     bindings: Vec<(String, String)>,
     r2_bindings: Vec<(String, String)>,
@@ -1223,14 +1558,13 @@ pub struct WorkerConfig {
     loader_bindings: Vec<String>,
     d1_openers: Vec<String>, // SHIELD
     egress: EgressPolicy,
-    loader_env: Option<LoaderEnv>,
+    loader_env: Option<Vec<u8>>, // SHIELD
     resource_limits: Option<ResourceLimits>,
     app_waits: crate::AppWaits, // SHIELD
     tail_reporting: bool,
     pub crons: Vec<String>,
     pub generation: crate::generation::GenerationId,
-    main_imports: modules::ExternalImports,
-    module_imports: Vec<modules::ExternalImports>,
+    imports: modules::ExternalImports, // SHIELD
     main_bytecode: modules::SharedCompilation, // SHIELD
     module_bytecode: Vec<modules::SharedCompilation>, // SHIELD
     start_optional: bool, // SHIELD
@@ -1299,10 +1633,14 @@ impl WorkerConfig {
             modules,
             compat,
         } = options;
-        let main_imports = modules::scan_external_imports(&src);
-        let module_imports: Vec<modules::ExternalImports> = es_module_sources(&modules) // SHIELD
-            .map(|(_name, source)| modules::scan_external_imports(source))
-            .collect();
+        let mut imports = modules::scan_external_imports(&src); // SHIELD
+        let mut module_bytecode = Vec::new(); // SHIELD
+        for (_name, source) in es_module_sources(&modules) { // SHIELD
+            for (spec, names) in modules::scan_external_imports(source) { // SHIELD
+                imports.entry(spec).or_default().extend(names); // SHIELD
+            } // SHIELD
+            module_bytecode.push(Default::default()); // SHIELD
+        } // SHIELD
         let declares_queue_consumer = !queue_consumers.is_empty();
         let queue_consumers = queue_consumers
             .into_iter()
@@ -1315,8 +1653,9 @@ impl WorkerConfig {
             src,
             main_module_name: ENTRY_MODULE_NAME.to_string(),
             script_name,
-            tenant,
-            origin: WorkerOrigin::Deployment,
+            application: Application::from(tenant.as_str()), // SHIELD
+            tenant, // SHIELD
+            grants: None, // SHIELD
             do_classes,
             bindings,
             r2_bindings,
@@ -1341,10 +1680,9 @@ impl WorkerConfig {
             tail_reporting: false,
             crons: Vec::new(),
             generation: 0,
-            main_imports,
+            imports,
             main_bytecode: Default::default(), // SHIELD
-            module_bytecode: module_imports.iter().map(|_| Default::default()).collect(), // SHIELD
-            module_imports,
+            module_bytecode, // SHIELD
             start_optional: false, // SHIELD
         } // SHIELD
     } // SHIELD
@@ -1363,13 +1701,9 @@ impl WorkerConfig {
         self
     }
 
-    pub fn with_queue_consumers(mut self, consumers: Vec<QueueConsumerRegistration>) -> Self {
-        self.queue_consumers = consumers;
-        self
-    }
-
-    fn into_dynamic_worker(mut self) -> Self {
-        self.origin = WorkerOrigin::Dynamic;
+    fn into_dynamic_worker(mut self, loader: Application, grants: Grants) -> Self { // SHIELD
+        self.grants = Some(Arc::new(grants)); // SHIELD
+        self.application = loader; // SHIELD
         self
     }
 
@@ -1382,17 +1716,6 @@ impl WorkerConfig {
         self.tail_reporting = enabled;
         self
     }
-    fn es_modules(&self) -> impl Iterator<Item = (&str, &str, &modules::ExternalImports)> {
-        debug_assert_eq!(
-            es_module_sources(&self.modules).count(),
-            self.module_imports.len(),
-            "an ES sibling lost its scanned imports",
-        );
-        es_module_sources(&self.modules)
-            .zip(&self.module_imports)
-            .map(|((name, source), imports)| (name, source, imports))
-    }
-
     pub fn with_crons(mut self, crons: Vec<String>) -> Self {
         self.crons = crons;
         self
@@ -1433,7 +1756,7 @@ impl WorkerConfig {
         self
     }
 
-    fn with_loader_env(mut self, env: Option<LoaderEnv>) -> Self {
+    fn with_loader_env(mut self, env: Option<Vec<u8>>) -> Self { // SHIELD
         self.loader_env = env;
         self
     }
@@ -1465,7 +1788,7 @@ pub struct WorkerIsolate {
     isolate: v8::SharedIsolate,
     runtime_state: Arc<ActorRuntimeState>,
     realm: Realm,
-    original_heap_limit: usize,
+    heap: Arc<HeapLimitState>, // SHIELD
     compat: Compat,
     loader_owner: LoaderOwner,
     cells: storage::Cells,
@@ -1476,36 +1799,20 @@ struct Realm {
     fetch: v8::Global<v8::Function>,
 }
 
-impl WorkerIsolate {
-    fn lock(&self) -> (v8::Locker<'_>, storage::Installed) {
-        (self.isolate.lock(), self.cells.install())
-    }
+struct Held {
+    _cells: storage::Installed, // SHIELD
+    _context: CurrentGuard, // SHIELD
+} // SHIELD
 
-    fn recover_heap(&self, locker: &mut v8::Locker<'_>) {
-        let Some(state) = locker.get_slot::<Arc<HeapLimitState>>().cloned() else {
-            return;
-        };
-        if !state.excessively_exceeded.load(Ordering::Relaxed) {
-            return;
-        }
-        if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-            if !state.due_for_gc_nudge() {
-                return;
-            }
-            locker.low_memory_notification();
-            if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-                return;
-            }
-        }
-        state.excessively_exceeded.store(false, Ordering::Relaxed);
-        let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
-        locker.remove_near_heap_limit_callback(near_heap_limit, state.limit);
-        locker.add_near_heap_limit_callback(near_heap_limit, data);
-        tracing::info!(
-            event = "isolate_heap_recovered",
-            limit_bytes = state.limit,
-            "isolate heap fell back under its limit, so it serves again"
-        );
+impl Held { // SHIELD
+    fn new(cells: &storage::Cells) -> Self { // SHIELD
+        Self { _cells: cells.install(), _context: CurrentGuard::none() } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+impl WorkerIsolate {
+    fn lock(&self) -> (v8::Locker<'_>, Held) { // SHIELD
+        (self.isolate.lock(), Held::new(&self.cells)) // SHIELD
     }
 
     fn realm<'s>(&self, hs: &mut v8::PinScope<'s, '_, ()>) -> Entered<'s> {
@@ -1536,21 +1843,124 @@ impl std::ops::DerefMut for Worker {
 }
 
 const DEFAULT_V8_HEAP_LIMIT_BYTES: usize = 128 * 1024 * 1024;
-const V8_HEAP_EMERGENCY_BYTES: usize = 16 * 1024 * 1024;
 
-const HEAP_ADMISSION_SHARE: f64 = 0.9;
+const MOST_LIMITS: usize = 8; // SHIELD
 
-const HEAP_RECOVERY_SHARE: f64 = 0.75;
+const LARGEST_GROWTH: usize = 1792 * 1024 * 1024; // SHIELD
 
-const HEAP_GC_NUDGE_INTERVAL: Duration = Duration::from_secs(1);
+static ROOMS: Mutex<Rooms> = Mutex::new(Rooms { promised: 0, asked: 0, served: 0 }); // SHIELD
+
+struct Rooms { // SHIELD
+    promised: usize, // SHIELD
+    asked: u64, // SHIELD
+    served: u64, // SHIELD
+} // SHIELD
+
+impl Rooms { // SHIELD
+    fn a_moment_later(rooms: MutexGuard<'static, Rooms>) -> MutexGuard<'static, Rooms> { // SHIELD
+        drop(rooms); // SHIELD
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(20))); // SHIELD
+        ROOMS.lock().unwrap() // SHIELD
+    } // SHIELD
+} // SHIELD
+
+const LONGEST_WAIT_FOR_ROOM: Duration = Duration::from_secs(60); // SHIELD
+
+const FULL_SHARE: f64 = 0.9; // SHIELD
+
+pub(crate) const HEAP_GC_NUDGE_INTERVAL: Duration = Duration::from_secs(1); // SHIELD
+
+pub(crate) enum Memory { // SHIELD
+    Fine, // SHIELD
+    NotLooked, // SHIELD
+    Full { most: bool }, // SHIELD
+} // SHIELD
+
+pub(crate) fn full_isolate(cell: Option<&str>) -> anyhow::Error { // SHIELD
+    turn_watch::Cut::FullIsolate.error(cell) // SHIELD
+} // SHIELD
 
 struct HeapLimitState {
     excessively_exceeded: AtomicBool,
+    room: AtomicUsize, // SHIELD
+    in_advance: AtomicBool, // SHIELD
+    isolate: ThisIsolate, // SHIELD
     limit: usize,
+    bytes: Arc<array_buffers::Bytes>, // SHIELD
+    first: Mutex<Holds>, // SHIELD
     last_gc_nudge: Mutex<Option<Instant>>,
-}
+    runtime: Arc<ActorRuntimeState>, // SHIELD
+    loading: AtomicBool, // SHIELD
+} // SHIELD
+
+struct ThisIsolate(v8::UnsafeRawIsolatePtr); // SHIELD
+
+unsafe impl Send for ThisIsolate {} // SHIELD
+unsafe impl Sync for ThisIsolate {} // SHIELD
+
+impl Drop for HeapLimitState { // SHIELD
+    fn drop(&mut self) {
+        self.give_room_back(); // SHIELD
+    } // SHIELD
+} // SHIELD
 
 impl HeapLimitState {
+    fn to_blame_at(&self, now: Holds) -> Holds { // SHIELD
+        let first = *self.first.lock().unwrap(); // SHIELD
+        let at = |now: usize, first: usize, limit: usize| { // SHIELD
+            let fits = ((limit as f64 * FULL_SHARE) as usize).saturating_sub(first); // SHIELD
+            now + fits.min(limit / 2) // SHIELD
+        }; // SHIELD
+        Holds { heap: at(now.heap, first.heap, self.limit), bytes: at(now.bytes, first.bytes, self.bytes.limit) } // SHIELD
+    } // SHIELD
+
+    fn take_room(&self, in_advance: bool) { // SHIELD
+        let most = LARGEST_GROWTH.max(self.limit.saturating_mul(MOST_LIMITS - 1)); // SHIELD
+        let mut rooms = ROOMS.lock().unwrap(); // SHIELD
+        let me = rooms.asked; // SHIELD
+        rooms.asked += 1; // SHIELD
+        while rooms.served != me { // SHIELD
+            rooms = Rooms::a_moment_later(rooms); // SHIELD
+        } // SHIELD
+        let began = Instant::now(); // SHIELD
+        let room = loop { // SHIELD
+            let left = crate::memory::left_bytes().map_or(usize::MAX, |left| left / 4 * 3); // SHIELD
+            let room = left.saturating_sub(rooms.promised).min(most); // SHIELD
+            let least = self.limit.saturating_mul(2); // SHIELD
+            if room == most || rooms.promised == 0 { // SHIELD
+                break room.max(least); // SHIELD
+            } // SHIELD
+            if began.elapsed() > LONGEST_WAIT_FOR_ROOM { // SHIELD
+                break if in_advance { 0 } else { room.max(least) }; // SHIELD
+            } // SHIELD
+            rooms = Rooms::a_moment_later(rooms); // SHIELD
+        }; // SHIELD
+        rooms.served += 1; // SHIELD
+        rooms.promised += room; // SHIELD
+        self.room.store(room, Ordering::Relaxed); // SHIELD
+        self.in_advance.store(in_advance && room != 0, Ordering::Relaxed); // SHIELD
+    } // SHIELD
+
+    fn give_room_back(&self) { // SHIELD
+        self.in_advance.store(false, Ordering::Relaxed); // SHIELD
+        let room = self.room.swap(0, Ordering::Relaxed); // SHIELD
+        if room != 0 { // SHIELD
+            ROOMS.lock().unwrap().promised -= room; // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    fn take_room_in_advance(&self) { // SHIELD
+        if self.room.load(Ordering::Relaxed) == 0 { // SHIELD
+            self.take_room(true); // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    fn end_advance(&self) { // SHIELD
+        if self.in_advance.load(Ordering::Relaxed) { // SHIELD
+            self.give_room_back(); // SHIELD
+        } // SHIELD
+    } // SHIELD
+
     fn due_for_gc_nudge(&self) -> bool {
         let Ok(mut last) = self.last_gc_nudge.lock() else {
             return false;
@@ -1564,18 +1974,10 @@ impl HeapLimitState {
     }
 }
 
-fn admission_refusal_forced(_state: &HeapLimitState) -> bool {
-    false
-}
-
-type SerializedPut = (String, Vec<u8>);
-type PendingPuts = HashMap<String, Vec<SerializedPut>>;
-
 #[derive(Clone, Debug, PartialEq)]
 struct OutboundBroker {
     generation: crate::generation::GenerationId,
-    script: String,
-    entrypoint: Option<crate::WorkerFetchEntrypoint>,
+    target: ServiceTarget, // SHIELD
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -1588,13 +1990,17 @@ enum EgressPolicy {
 
 #[derive(Default)]
 struct ActorRuntimeState {
+    isolate: IsolateId, // SHIELD
+    application: Application, // SHIELD
+    grants: Option<Arc<Grants>>, // SHIELD
+    socket_ids: websocket::SocketIds, // SHIELD
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     turns: turn_watch::Turns, // SHIELD
-    pending_puts: std::sync::Mutex<PendingPuts>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
     held_origins: Mutex<HeldOrigins>, // SHIELD
     ws_capture_touched: Mutex<Vec<Weak<IoContext>>>,
+    tcp: tcp::Sockets, // SHIELD
     egress: EgressPolicy,
     resource_limits: Option<ResourceLimits>,
     app_waits: crate::AppWaits, // SHIELD
@@ -1602,6 +2008,15 @@ struct ActorRuntimeState {
     script_name: String,
     event_hooks: OnceLock<EventHooks>,
     internals: OnceLock<v8::Global<v8::Object>>,
+}
+
+impl ActorRuntimeState {
+    fn whose_code(&self) -> (&str, &str) { // SHIELD
+        match &self.grants { // SHIELD
+            Some(grants) => (&grants.script, &grants.name), // SHIELD
+            None => (&self.script_name, ""), // SHIELD
+        } // SHIELD
+    } // SHIELD
 }
 
 struct EventHooks {
@@ -1650,6 +2065,9 @@ fn termination_error(message: String) -> anyhow::Error { // SHIELD
     if message.starts_with("Worker exceeded CPU limit of ") { // SHIELD
         return anyhow::Error::new(crate::engine_api::CpuLimitExceeded(message)); // SHIELD
     } // SHIELD
+    if message == turn_watch::WORKER_MEMORY { // SHIELD
+        return anyhow::Error::new(crate::engine_api::MemoryLimitExceeded(message)); // SHIELD
+    } // SHIELD
     anyhow!(message) // SHIELD
 }
 
@@ -1671,16 +2089,37 @@ fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoConte
 }
 
 fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
-    let Ok(function) = internal_function(scope, "__retireInputGateContext") else {
-        return;
-    };
     let context_id = v8::String::new(scope, &context_id.to_string()).unwrap();
-    let recv = v8::undefined(scope).into();
-    let _ = function.call(scope, recv, &[context_id.into()]);
-}
+    let _ = call_whole(scope, "__retireInputGateContext", &[context_id.into()]); // SHIELD
+    if scope.get_microtasks_policy() == v8::MicrotasksPolicy::Auto && !turn_watch::is_cut() { // SHIELD
+        scope.perform_microtask_checkpoint(); // SHIELD
+    } // SHIELD
+} // SHIELD
 
-const NO_FETCH_HANDLER: &str =
-    "() => { throw new Error('Handler does not export a fetch() function.'); }";
+fn call_whole<'s>( // SHIELD
+    tc: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    args: &[v8::Local<'s, v8::Value>], // SHIELD
+) -> Option<v8::Local<'s, v8::Value>> {
+    let function = internal_function(tc, name).ok()?; // SHIELD
+    let receiver = v8::undefined(tc).into();
+    let state = actor_runtime_state(tc);
+    let policy = tc.get_microtasks_policy(); // SHIELD
+    tc.set_microtasks_policy(v8::MicrotasksPolicy::Explicit); // SHIELD
+    let answer = turn_watch::cut_waits(tc, &state, |tc| function.call(tc, receiver, args)); // SHIELD
+    tc.set_microtasks_policy(policy); // SHIELD
+    answer // SHIELD
+} // SHIELD
+
+const NO_FETCH_HANDLER: &str = "() => {
+    const error = new Error('Handler does not export a fetch() function.');
+    error.stack = String(error);
+    throw error;
+}"; // SHIELD for lines 2114-2118
+
+const EXPORTS_A_HANDLER: &str = "(exports) => Object.values(exports).some((value) => \
+    typeof value === 'function' || ['fetch', 'queue', 'scheduled'].some((name) => \
+    typeof value[name] === 'function'))"; // SHIELD for lines 2120-2122
 
 fn compile_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1691,6 +2130,18 @@ fn compile_fn<'s>(
     value
         .try_into()
         .map_err(|_| anyhow!("shim is not a function: {src}"))
+}
+
+fn handler_of<'s>( // SHIELD
+    scope: &mut v8::PinScope<'s, '_>,
+    default: v8::Local<'s, v8::Object>, // SHIELD
+    handler: v8::Local<'s, v8::Value>, // SHIELD
+) -> Result<v8::Local<'s, v8::Function>> {
+    let bind = internal_function(scope, "__bindHandler")?; // SHIELD
+    let undefined = v8::undefined(scope).into();
+    bind.call(scope, undefined, &[handler, default.into()]) // SHIELD
+        .and_then(|bound| bound.try_into().ok()) // SHIELD
+        .ok_or_else(|| anyhow!("a handler of the default export cannot be bound")) // SHIELD
 }
 
 fn cell_registry_has(scope: &mut v8::PinScope, registry: &str, name: &str) -> Result<bool> {
@@ -1732,7 +2183,12 @@ fn take_execution_termination_in_context(
             } else {
                 finish_terminated_actor_event(scope, &current_context());
             }
-        }
+            if let Some(state) = state.as_ref().filter(|state| turn_watch::cut(state).is_some()) { // SHIELD
+                take_cut(scope, state); // SHIELD
+                watch_what_follows(scope, |_| ()); // SHIELD
+                turn_watch::charge_others(state); // SHIELD
+            } // SHIELD
+        } // SHIELD
         return Some(termination_error(termination.error)); // SHIELD
     }
     is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
@@ -1748,17 +2204,105 @@ extern "C" fn near_heap_limit(
     _initial_heap_limit: usize,
 ) -> usize {
     let state = unsafe { &*(data as *const HeapLimitState) };
-    state.excessively_exceeded.store(true, Ordering::Relaxed);
-    current_heap_limit
-        .saturating_add(V8_HEAP_EMERGENCY_BYTES)
-        .max(state.limit.saturating_mul(2))
+    let in_advance = state.in_advance.swap(false, Ordering::Relaxed); // SHIELD
+    let has_room = !in_advance && state.room.load(Ordering::Relaxed) != 0; // SHIELD
+    let mut isolate = state.isolate.0; // SHIELD
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut_unchecked(&mut isolate) }; // SHIELD
+    if !state.bytes.was_refused() { // SHIELD
+        let raised = state.excessively_exceeded.swap(true, Ordering::Relaxed); // SHIELD
+        turn_watch::fills_the_isolate(&state.runtime); // SHIELD
+        if has_room { // SHIELD
+            turn_watch::end_engine_for_memory(&state.runtime, state.limit, current_heap_limit); // SHIELD
+        } // SHIELD
+        if raised { // SHIELD
+            end_code_of_a_full_heap(state, Holds::of(isolate, state)); // SHIELD
+        } // SHIELD
+    } else if has_room { // SHIELD
+        return current_heap_limit + 1; // SHIELD
+    } // SHIELD
+    isolate.thread_safe_handle().request_interrupt(look_at_room, data); // SHIELD
+    if !in_advance { // SHIELD
+        state.take_room(false); // SHIELD
+    } // SHIELD
+    let most = state.limit.saturating_add(state.room.load(Ordering::Relaxed)); // SHIELD
+    most.max(current_heap_limit.saturating_add(state.limit)) // SHIELD
+} // SHIELD
+
+unsafe extern "C" fn look_at_room(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut std::ffi::c_void) { // SHIELD
+    let (state, isolate) = unsafe { // SHIELD
+        (&*(data as *const HeapLimitState), v8::Isolate::ref_from_raw_isolate_ptr_mut_unchecked(&mut isolate)) // SHIELD
+    }; // SHIELD
+    if state.room.load(Ordering::Relaxed) == 0 || state.in_advance.load(Ordering::Relaxed) { // SHIELD
+        return;
+    }
+    isolate.low_memory_notification();
+    let holds = Holds::of(isolate, state); // SHIELD
+    if holds.heap > state.limit * 2 { // SHIELD
+        end_code_of_a_full_heap(state, holds); // SHIELD
+    } // SHIELD
+    if holds.heap > state.limit && !state.excessively_exceeded.swap(true, Ordering::Relaxed) { // SHIELD
+        turn_watch::fills_the_isolate(&state.runtime); // SHIELD
+    } // SHIELD
+    let times = if state.excessively_exceeded.load(Ordering::Relaxed) { 2 } else { 1 }; // SHIELD
+    set_limit(isolate, state, state.limit * times); // SHIELD
+} // SHIELD
+
+fn end_code_of_a_full_heap(state: &HeapLimitState, holds: Holds) { // SHIELD
+    if let Ok(mut last) = state.last_gc_nudge.lock() { // SHIELD
+        *last = None; // SHIELD
+    } // SHIELD
+    turn_watch::out_of_memory(&state.runtime, state.loading.load(Ordering::Relaxed), holds); // SHIELD
+} // SHIELD
+
+fn set_limit(isolate: &mut v8::Isolate, state: &HeapLimitState, limit: usize) { // SHIELD
+    state.give_room_back(); // SHIELD
+    let data = std::ptr::from_ref(state) as *mut std::ffi::c_void; // SHIELD
+    isolate.remove_near_heap_limit_callback(near_heap_limit, limit); // SHIELD
+    isolate.add_near_heap_limit_callback(near_heap_limit, data); // SHIELD
 }
 
-fn heap_share(isolate: &mut v8::Isolate, limit: usize) -> f64 {
-    if limit == 0 {
-        return 0.0;
-    }
-    isolate.get_heap_statistics().used_heap_size() as f64 / limit as f64
+#[derive(Clone, Copy, Default)]
+struct Holds { // SHIELD
+    heap: usize, // SHIELD
+    bytes: usize,
+}
+
+impl Holds {
+    fn of(isolate: &mut v8::Isolate, state: &HeapLimitState) -> Self { // SHIELD
+        Self { heap: isolate.get_heap_statistics().used_heap_size(), bytes: bytes_held(isolate, state) } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn bytes_held(isolate: &mut v8::Isolate, state: &HeapLimitState) -> usize { // SHIELD
+    let counted = isolate.adjust_amount_of_external_allocated_memory(0).max(0) as usize; // SHIELD
+    counted.max(state.bytes.used.load(Ordering::Relaxed)) // SHIELD
+} // SHIELD
+
+fn share_of_bytes(isolate: &mut v8::Isolate, state: &HeapLimitState) -> f64 { // SHIELD
+    bytes_held(isolate, state) as f64 / state.bytes.limit as f64 // SHIELD
+} // SHIELD
+
+fn memory_share(isolate: &mut v8::Isolate, state: &HeapLimitState) -> f64 { // SHIELD
+    let heap = isolate.get_heap_statistics().used_heap_size() as f64 / state.limit as f64; // SHIELD
+    heap.max(share_of_bytes(isolate, state)) // SHIELD
+} // SHIELD
+
+fn look_at_bytes(scope: &mut v8::PinScope) { // SHIELD
+    let Some(state) = scope.get_slot::<Arc<HeapLimitState>>().cloned() else { return }; // SHIELD
+    let full = share_of_bytes(scope, &state) >= FULL_SHARE; // SHIELD
+    if full && !state.excessively_exceeded.swap(true, Ordering::Relaxed) { // SHIELD
+        turn_watch::fills_the_isolate(&state.runtime); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn end_code_of_too_many_bytes(scope: &mut v8::PinScope) { // SHIELD
+    let Some(state) = scope.get_slot::<Arc<HeapLimitState>>().cloned() else { return }; // SHIELD
+    if share_of_bytes(scope, &state) > 2.0 { // SHIELD
+        scope.low_memory_notification(); // SHIELD
+        if share_of_bytes(scope, &state) > 2.0 { // SHIELD
+            end_code_of_a_full_heap(&state, Holds::of(scope, &state)); // SHIELD
+        } // SHIELD
+    } // SHIELD
 }
 
 fn v8_heap_limit_bytes() -> usize {
@@ -1775,7 +2319,7 @@ fn v8_heap_limit_bytes() -> usize {
 impl Drop for WorkerIsolate {
     fn drop(&mut self) {
         let loaded_children = take_loader_owner(&self.loader_owner);
-        let limit = self.original_heap_limit;
+        let limit = self.heap.limit; // SHIELD
         {
             let (mut locker, _cells) = self.lock();
             locker.remove_near_heap_limit_callback(near_heap_limit, limit);
@@ -1793,12 +2337,8 @@ pub enum Answer {
     ),
     CellRpc(tokio::sync::oneshot::Sender<Result<RpcOutcome>>),
     WsMessage(tokio::sync::oneshot::Sender<Result<WsDispatch>>),
-    Ack(tokio::sync::oneshot::Sender<Result<Option<u64>>>),
-    Alarm(
-        tokio::sync::oneshot::Sender<
-            Result<(cellobjects_engine_logic::wake::AlarmSnapshot, Option<u64>)>, // SHIELD
-        >,
-    ),
+    Ack(tokio::sync::oneshot::Sender<Result<Option<AskedSave>>>), // SHIELD
+    Alarm(AlarmReply), // SHIELD
 }
 
 struct TailReportState {
@@ -1885,18 +2425,6 @@ impl TailReportState {
 }
 
 impl Answer {
-    fn is_closed(&self) -> bool { // SHIELD
-        match self {
-            Answer::Fetch(reply) => reply.is_closed(), // SHIELD
-            Answer::Rpc(reply) => reply.is_closed(), // SHIELD
-            Answer::Queue(reply, _) => reply.is_closed(), // SHIELD
-            Answer::CellRpc(reply) => reply.is_closed(), // SHIELD
-            Answer::WsMessage(reply) => reply.is_closed(), // SHIELD
-            Answer::Ack(reply) => reply.is_closed(), // SHIELD
-            Answer::Alarm(reply) => reply.is_closed(), // SHIELD
-        } // SHIELD
-    } // SHIELD
-
     fn fail(self, error: anyhow::Error) {
         match self {
             Answer::Fetch(reply) => drop(reply.send(Err(error))),
@@ -1921,14 +2449,16 @@ pub struct InFlight {
     background: Option<v8::Global<v8::Promise>>,
     completed_cell_event: bool,
     ops: std::collections::HashSet<u64>,
-    io_context_ops: std::collections::HashSet<u64>,
+    io_context_ops: std::collections::HashMap<u64, asyncrt::OpLifetime>, // SHIELD
     unrefed_ops: std::collections::HashSet<u64>,
+    facet_events: std::collections::HashSet<u64>, // SHIELD
     alarm: Option<Arc<AlarmClaim>>, // SHIELD
+    failed_alarm: Option<(AlarmReply, anyhow::Error)>, // SHIELD
     alarm_time: Option<turn_watch::Armed>, // SHIELD
     ended: bool, // SHIELD
     started: Instant,
     tail_report: Option<TailReportState>,
-    runtime_state: Arc<ActorRuntimeState>,
+    runtime_state: turn_watch::Held, // SHIELD
 }
 
 impl InFlight {
@@ -1941,25 +2471,23 @@ impl InFlight {
             return;
         };
         self.alarm_time = None; // SHIELD
-        let dropped = self.scope.clone().filter(|_| reply.is_closed()); // SHIELD
         if let Some(error) = self.scope.as_deref().and_then(storage::sql_critical_error) {
             let _ = end_event_context(tc);
             self.context.seal_wait_until();
-            reply.fail(anyhow!(error)); // SHIELD
+            self.fail_reply(reply, anyhow!(error)); // SHIELD
             return;
         }
         self.completed_cell_event = self.scope.is_some();
         let background = match reply { // SHIELD
             Answer::Fetch(reply) => {
                 let read = self.gate_positions().and_then(|positions| {
-                    let (write_position, observed_position) = positions;
-                    read_response(tc, value)
-                        .map(|mut response| {
-                            response.write_position = write_position;
-                            response.observed_position = observed_position;
-                            response
-                        })
-                        .map_err(|error| fail_in_turn_error(error, positions))
+                    match read_response(tc, self.context.holder, value) { // SHIELD
+                        Ok(mut response) => {
+                            (response.write_position, response.observed_position) = positions; // SHIELD
+                            Ok(response)
+                        }
+                        Err(error) => Err(fail_in_turn_error(error, positions)), // SHIELD
+                    } // SHIELD
                 });
                 if let Some(report) = &mut self.tail_report {
                     match &read {
@@ -1972,10 +2500,16 @@ impl InFlight {
             Answer::Rpc(reply) => {
                 let read =
                     view_bytes(value).ok_or_else(|| anyhow!("entrypoint RPC answered non-bytes"));
-                send_and_end(tc, reply, read)
+                if read.as_ref().is_ok_and(|answer| answer.first() == Some(&0)) { // SHIELD
+                    self.context.breaks_off(); // SHIELD
+                } // SHIELD
+                send_and_end(tc, reply, read) // SHIELD
             }
             Answer::Queue(reply, _) => { // SHIELD
                 let read = read_queue_result(tc, value);
+                if read.as_ref().is_ok_and(|read| read.outcome == QueueOutcome::Exception) { // SHIELD
+                    self.context.breaks_off(); // SHIELD
+                } // SHIELD
                 send_and_end(tc, reply, read) // SHIELD
             }
             Answer::CellRpc(reply) => {
@@ -2017,16 +2551,13 @@ impl InFlight {
             } // SHIELD
         }; // SHIELD
         self.background = background;
-        if let Some(cell) = dropped { // SHIELD
-            storage::proof_dropped(&cell); // SHIELD
-        } // SHIELD
     }
 
-    fn write_delta(&self) -> Result<Option<u64>> {
+    fn write_delta(&self) -> Result<Option<AskedSave>> { // SHIELD
         self.gate_positions().map(|(write, _)| write)
     }
 
-    fn gate_positions(&self) -> Result<(Option<u64>, Option<u64>)> {
+    fn gate_positions(&self) -> Result<(Option<AskedSave>, Option<u64>)> { // SHIELD
         match self.scope.as_deref() {
             Some(scope) => { // SHIELD
                 announce_deferred_alarm(scope)?; // SHIELD
@@ -2038,6 +2569,7 @@ impl InFlight {
 
     fn fail(&mut self, error: anyhow::Error) {
         self.alarm_time = None; // SHIELD
+        self.context.breaks_off(); // SHIELD
         if let Some(report) = &mut self.tail_report {
             report.record_failure(format!("{error:#}"));
         }
@@ -2045,23 +2577,35 @@ impl InFlight {
             if matches!(&reply, Answer::WsMessage(_)) {
                 ws_capture_discard(&self.context);
             }
-            reply.fail(error); // SHIELD
+            self.fail_reply(reply, error); // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    fn fail_reply(&mut self, reply: Answer, error: anyhow::Error) { // SHIELD
+        match reply { // SHIELD
+            Answer::Alarm(reply) if self.alarm.is_some() => { // SHIELD
+                self.failed_alarm = Some((reply, error)); // SHIELD
+            } // SHIELD
+            reply => reply.fail(error), // SHIELD
         }
     }
 
     fn fail_in_turn(&mut self, error: anyhow::Error) {
-        let dropped = self.reply.as_ref().is_some_and(Answer::is_closed); // SHIELD
+        if self.reply.is_none() { // SHIELD
+            let _ = self.scope.as_deref().map(announce_deferred_alarm); // SHIELD
+            return self.fail(error); // SHIELD
+        } // SHIELD
         let error = match self.gate_positions() {
             Ok(positions) => fail_in_turn_error(error, positions),
             Err(sample) => sample,
         };
         self.fail(error);
-        if let Some(cell) = self.scope.as_deref().filter(|_| dropped) { // SHIELD
-            storage::proof_dropped(cell); // SHIELD
-        } // SHIELD
     }
 
     fn fail_cancelled(&mut self, error: anyhow::Error) {
+        if self.reply.is_none() { // SHIELD
+            return self.fail_in_turn(error); // SHIELD
+        } // SHIELD
         let error = match self.write_delta() {
             Ok(write_position) => fail_in_turn_error(error, (write_position, None)),
             Err(sample) => sample,
@@ -2087,12 +2631,20 @@ impl InFlight {
     } // SHIELD
 
     pub(crate) fn cut_while_it_waited(&self) -> bool { // SHIELD
-        let cut = || { // SHIELD
-            let instance = self.context.instance.as_ref()?; // SHIELD
-            instance.cut() // SHIELD
-        }; // SHIELD
         (self.reply.is_some() || self.background.is_some() || !self.ops.is_empty()) // SHIELD
-            && cut().is_some() // SHIELD
+            && self.cut_from_outside().is_some() // SHIELD
+    } // SHIELD
+
+    fn cut_from_outside(&self) -> Option<turn_watch::Cut> { // SHIELD
+        let instance = self.context.instance.as_ref(); // SHIELD
+        instance // SHIELD
+            .and_then(|instance| instance.cut().cloned()) // SHIELD
+            .or_else(|| turn_watch::is_given_up(&self.runtime_state).then_some(turn_watch::Cut::FullIsolate)) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn is_answered_elsewhere(&self) -> bool { // SHIELD
+        (self.reply.is_some() || self.background.is_some()) // SHIELD
+            && self.context.answered_elsewhere.load(Ordering::Acquire) // SHIELD
     }
 
     fn settle_alarm(&mut self, ok: bool, counts_against_limit: bool) {
@@ -2102,11 +2654,15 @@ impl InFlight {
     }
 
     pub fn owes_alarm(&self) -> bool {
-        self.alarm.is_some()
+        self.failed_alarm.is_some() // SHIELD
     }
 
     pub fn finished(&self) -> bool {
-        self.retired() && !self.has_refed_ops()
+        self.retired()
+            && !self.has_refed_ops()
+            && !self
+                .context
+                .is_kept_or_closes(|lifetime| lifetime != asyncrt::OpLifetime::Unrefed) // SHIELD
     }
 
     pub(crate) fn has_refed_ops(&self) -> bool {
@@ -2142,6 +2698,9 @@ impl InFlight {
 
     pub fn time_out(&mut self, why: String) { // SHIELD
         self.ended = true; // SHIELD
+        for event in self.facet_events.drain() { // SHIELD
+            self.ops.remove(&event); // SHIELD
+        } // SHIELD
         self.alarm_ran_out(); // SHIELD
         self.fail(anyhow!(why)); // SHIELD
     } // SHIELD
@@ -2170,6 +2729,7 @@ impl InFlight {
         else { // SHIELD
             return; // SHIELD
         }; // SHIELD
+        self.context.breaks_off(); // SHIELD
         let settlement = v8::Local::new(scope, &settlement); // SHIELD
         let answer = cut_queue_result(scope, settlement, why); // SHIELD
         drop(reply.send(answer)); // SHIELD
@@ -2200,8 +2760,28 @@ impl InFlight {
     pub(crate) fn keeps_native_ops(&self) -> bool {
         self.reply.is_some()
             || self.completed_cell_event
-            || !self.io_context_ops.is_empty()
+            || !self.facet_events.is_empty() // SHIELD
             || self.keeps_native_ops_after_disconnect()
+            || self.serves_a_connection_or_closes() // SHIELD
+    } // SHIELD
+
+    fn serves_a_connection_or_closes(&self) -> bool { // SHIELD
+        use asyncrt::OpLifetime::{Invocation, IoContext}; // SHIELD
+        !self.io_context_ops.is_empty()
+            || self.wrote_last() // SHIELD
+            || self // SHIELD
+                .context // SHIELD
+                .is_kept_or_closes(|lifetime| matches!(lifetime, IoContext | Invocation)) // SHIELD
+    } // SHIELD
+
+    fn wrote_last(&self) -> bool { // SHIELD
+        let stays = |instance: &Arc<Instance>| !instance.is_stopping(); // SHIELD
+        self.context.instance.as_ref().is_some_and(stays) // SHIELD
+            && self.runtime_state.tcp.wrote_last(self.context.continuation_id()) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn is_left_over(&self) -> bool { // SHIELD
+        !self.ops.is_empty() && !self.owes_alarm() && !self.keeps_native_ops() // SHIELD
     }
 
     fn keeps_native_ops_after_disconnect(&self) -> bool {
@@ -2242,8 +2822,10 @@ impl InFlight {
 
     pub fn abandon(&mut self) {
         self.context.seal_wait_until();
+        self.context.fail_open_bodies(); // SHIELD
         self.io_context_ops.clear();
         self.unrefed_ops.clear();
+        self.facet_events.clear(); // SHIELD
         let handed = self.context.close_handed_ops();
         if self.ops.is_empty() && handed.is_empty() {
             return;
@@ -2269,6 +2851,10 @@ impl InFlight {
         lifetime: asyncrt::OpLifetime,
     ) {
         hand_to_owner(&self.runtime_state, owner, id, future, lifetime); // SHIELD
+    } // SHIELD
+
+    pub(crate) fn takes_operations(&self) -> bool { // SHIELD
+        self.scope.is_none() && self.context.accepts_handed_ops() // SHIELD
     }
 
     pub(crate) fn take_handed_ops(&mut self) -> Vec<Op> {
@@ -2278,20 +2864,36 @@ impl InFlight {
         let handed = self.context.take_handed_ops();
         let mut ops = Vec::with_capacity(handed.len());
         for (id, future, lifetime) in handed {
-            self.ops.insert(id);
-            if lifetime == asyncrt::OpLifetime::IoContext {
-                self.io_context_ops.insert(id);
-            }
-            if lifetime == asyncrt::OpLifetime::Unrefed {
-                self.unrefed_ops.insert(id);
-            }
+            self.own_op(id, lifetime); // SHIELD
             ops.push((id, future));
         }
         ops
     }
 
+    fn own_op(&mut self, id: u64, lifetime: asyncrt::OpLifetime) { // SHIELD
+        self.ops.insert(id);
+        let _ = match lifetime { // SHIELD
+            asyncrt::OpLifetime::Handler => true, // SHIELD
+            asyncrt::OpLifetime::IoContext | asyncrt::OpLifetime::Invocation => { // SHIELD
+                self.io_context_ops.insert(id, lifetime).is_none() // SHIELD
+            } // SHIELD
+            asyncrt::OpLifetime::Unrefed => self.unrefed_ops.insert(id), // SHIELD
+            asyncrt::OpLifetime::FacetEvent => self.facet_events.insert(id), // SHIELD
+        }; // SHIELD
+    } // SHIELD
+
+    pub(crate) fn only_facets_run(&self) -> bool { // SHIELD
+        !self.facet_events.is_empty() // SHIELD
+            && self.ops.len() == self.facet_events.len() + self.unrefed_ops.len() // SHIELD
+    } // SHIELD
+
+    pub(crate) fn facet_event_over(&mut self, op: u64) -> bool { // SHIELD
+        self.facet_events.remove(&op) && self.ops.remove(&op) // SHIELD
+    }
+
     fn retire_background_for_shutdown(&mut self) {
         self.background = None;
+        self.context.breaks_off(); // SHIELD
         self.context.seal_wait_until();
         self.context.close_sockets();
     }
@@ -2365,6 +2967,26 @@ fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::V
     }
 }
 
+fn lend_io_context<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> { // SHIELD
+    let previous = scope.get_continuation_preserved_embedder_data();
+    let number = cped_io_context(scope); // SHIELD
+    if number.is_big_int() { // SHIELD
+        let lent = v8::Boolean::new(scope, true).into(); // SHIELD
+        let number = v8::Array::new_with_elements(scope, &[number, number, lent]); // SHIELD
+        let frame = cped_frame(scope);
+        let trace = cped_trace(scope);
+        set_cped(scope, frame, trace, number.into()); // SHIELD
+    } // SHIELD
+    previous // SHIELD
+} // SHIELD
+
+fn has_lent_number(scope: &mut v8::PinScope) -> bool { // SHIELD
+    v8::Local::<v8::Array>::try_from(cped_io_context(scope)) // SHIELD
+        .ok() // SHIELD
+        .and_then(|number| number.get_index(scope, 2)) // SHIELD
+        .is_some_and(|lent| lent.is_true()) // SHIELD
+}
+
 fn current_reaction_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     let id = reaction_continuation_id(scope)?;
     actor_runtime_state(scope).io_context(id)
@@ -2388,6 +3010,41 @@ fn continuation_context_id(scope: &mut v8::PinScope, index: u32) -> Option<u64> 
 
 fn operation_continuation_id(scope: &mut v8::PinScope) -> Option<u64> {
     continuation_context_id(scope, 1)
+}
+
+const REQUEST_IS_OVER: &str = // SHIELD
+    "The operation was not started: the request that started this is over."; // SHIELD
+
+fn operation_driver(scope: &mut v8::PinScope) -> Result<Option<u64>, &'static str> { // SHIELD
+    let Some(driver) = operation_continuation_id(scope) else { // SHIELD
+        return Ok(None);
+    };
+    let running = current_context(); // SHIELD
+    if running.instance.is_some() || running.continuation_id().is_none_or(|id| id == driver) { // SHIELD
+        return Ok(Some(driver)); // SHIELD
+    } // SHIELD
+    let maker = reaction_continuation_id(scope); // SHIELD
+    let state = actor_runtime_state(scope);
+    let lives = |id: &u64| state.io_context(*id).is_some_and(|context| context.accepts_handed_ops()); // SHIELD
+    [Some(driver), maker].into_iter().flatten().find(lives).map(Some).ok_or(REQUEST_IS_OVER) // SHIELD
+} // SHIELD
+
+fn attribute_operations(scope: &mut v8::PinScope, before: usize) { // SHIELD
+    match operation_driver(scope) { // SHIELD
+        Ok(None) => {}
+        Ok(Some(driver)) => asyncrt::attribute_spawns(before, driver), // SHIELD
+        Err(why) => { // SHIELD
+            let state = actor_runtime_state(scope);
+            let told = turn_watch::tells_again(&state, reaction_continuation_id(scope)); // SHIELD
+            for (id, _not_begun) in asyncrt::take_unowned(before) { // SHIELD
+                if told { // SHIELD
+                    resolve_res(scope, id, Err(why.to_string())); // SHIELD
+                } else { // SHIELD
+                    state.promises.lock().unwrap().remove(&id); // SHIELD
+                }
+            }
+        }
+    }
 }
 
 fn op_with_input_gate_context(
@@ -2463,9 +3120,9 @@ fn op_with_origin_context( // SHIELD
     }
 }
 
-fn origin_arg(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments) -> Option<u64> { // SHIELD
-    args.get(0).to_rust_string_lossy(scope).parse::<u64>().ok()
-}
+fn origin_arg(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<u64> { // SHIELD
+    value.to_rust_string_lossy(scope).parse::<u64>().ok() // SHIELD
+} // SHIELD
 
 pub(super) const MAX_HELD_ORIGINS: usize = 1024; // SHIELD
 
@@ -2543,11 +3200,12 @@ fn op_hold_origin( // SHIELD
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(origin) = origin_arg(scope, &args) else { // SHIELD
+    let Some(origin) = origin_arg(scope, args.get(0)) else { // SHIELD
         return rv.set(v8::Number::new(scope, 0.0).into()); // SHIELD
     };
     let state = actor_runtime_state(scope);
-    let Some(context) = state.io_context(origin) else { // SHIELD
+    let context = state.io_context(origin).filter(|context| context.instance.is_some()); // SHIELD
+    let Some(context) = context else {
         return rv.set(v8::Number::new(scope, 0.0).into()); // SHIELD
     }; // SHIELD
     let (hold, let_go) = { // SHIELD
@@ -2567,12 +3225,24 @@ fn op_hold_origin( // SHIELD
     rv.set(v8::Number::new(scope, hold as f64).into()); // SHIELD
 } // SHIELD
 
+fn op_facet_caller( // SHIELD
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let caller = event_context(scope); // SHIELD
+    let event = caller.continuation_id().filter(|_| caller.accepts_handed_ops()); // SHIELD
+    caller.calls_facets.store(true, Ordering::Release); // SHIELD
+    let event = event.map(|id| id.to_string()).unwrap_or_default(); // SHIELD
+    rv.set(v8::String::new(scope, &event).unwrap().into());
+}
+
 fn op_origin_lives( // SHIELD
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let lives = origin_arg(scope, &args) // SHIELD
+    let lives = origin_arg(scope, args.get(0)) // SHIELD
         .is_some_and(|origin| actor_runtime_state(scope).io_context(origin).is_some()); // SHIELD
     rv.set_bool(lives); // SHIELD
 } // SHIELD
@@ -2589,13 +3259,6 @@ fn op_release_origin( // SHIELD
     let state = actor_runtime_state(scope);
     let released = state.held_origins.lock().unwrap().release(hold); // SHIELD
     drop(released); // SHIELD
-}
-
-fn current_reaction_or_untracked_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
-    if cped_io_context(scope).is_undefined() {
-        return Some(current_context());
-    }
-    current_reaction_io_context(scope)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2620,7 +3283,6 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
-        inner.recover_heap(&mut locker);
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -2629,32 +3291,19 @@ impl Worker {
         let tc = &mut tc.init();
 
         advance_io_time(tc);
+        let before = tc.get_continuation_preserved_embedder_data(); // SHIELD
         let turn = turn_watch::enter(&inner.runtime_state); // SHIELD
         let begun = begin(tc, realm.fetch, job);
         let out = match begun {
             Begun::Running(mut entry) => {
                 let ops = finish_turn(tc, &mut entry);
+                tell_of_its_answer(tc, &entry); // SHIELD
                 (Some(*entry), ops)
-            }
-            Begun::Threw(failure) => {
-                let BegunFailure {
-                    answer,
-                    context,
-                    tail_report,
-                } = *failure;
-                let error = cut_start(tc, &context, "fetch") // SHIELD
-                    .or_else(|| take_execution_termination(tc)) // SHIELD
-                    .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
-                if let Some(mut report) = tail_report { // SHIELD
-                    report.record_failure(format!("{error:#}"));
-                    report.finish(&context);
-                }
-                answer.fail(error);
-                (None, Vec::new())
             }
             Begun::Nothing => (None, Vec::new()),
         };
-        drop(turn);
+        turn.end(tc); // SHIELD
+        restore_io_context(tc, Some(before)); // SHIELD
         out
     }
 
@@ -2676,7 +3325,8 @@ impl Worker {
         };
         if sections::holds_back_hangup(entry) { // SHIELD
             match (how, entry.request_id) { // SHIELD
-                (Hangup::Shutdown, _) | (_, None) => {} // SHIELD
+                (Hangup::Shutdown, _) => {} // SHIELD
+                (_, None) => return Vec::new(), // SHIELD
                 (Hangup::Cancel, Some(id)) => { // SHIELD
                     abort_request(id); // SHIELD
                     return Vec::new();
@@ -2705,7 +3355,7 @@ impl Worker {
             Hangup::Signal => signal(tc, entry), // SHIELD
         } // SHIELD
         let ops = finish_turn(tc, entry);
-        drop(turn);
+        turn.end(tc); // SHIELD
         restore_io_context(tc, previous_io_context);
         ops
     }
@@ -2747,6 +3397,19 @@ impl Worker {
         };
         let (_locker, _cells) = inner.lock();
         entry.cut_background(why); // SHIELD
+    } // SHIELD
+
+    pub(crate) fn turn_leave(&mut self, entry: &mut InFlight) { // SHIELD
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        leave_operations(&mut tc.init(), entry); // SHIELD
     }
 
     pub(crate) fn turn_retire_input_gates(&mut self, entry: &mut InFlight) { // SHIELD
@@ -2762,6 +3425,33 @@ impl Worker {
         }
         self.turn_retire_input_gate_context(entry);
     }
+
+    pub(crate) fn turn_leave_facets(&mut self, entry: &mut InFlight) { // SHIELD
+        if !entry.context.calls_facets.load(Ordering::Acquire) { // SHIELD
+            return; // SHIELD
+        } // SHIELD
+        entry.abandon();
+        let event = entry.context.continuation_id().unwrap_or_default(); // SHIELD
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let policy = tc.get_microtasks_policy(); // SHIELD
+        tc.set_microtasks_policy(v8::MicrotasksPolicy::Explicit); // SHIELD
+        let mut disposes = false; // SHIELD
+        if let Ok(ended) = internal_function(tc, "__facetCallerEnded") { // SHIELD
+            let event = v8::String::new(tc, &event.to_string()).unwrap().into();
+            let receiver = v8::undefined(tc).into();
+            disposes = ended.call(tc, receiver, &[event]).is_some_and(|disposes| disposes.is_true()); // SHIELD
+        } // SHIELD
+        tc.set_microtasks_policy(policy); // SHIELD
+        if disposes { // SHIELD
+            run_what_follows(tc, &self.runtime_state, entry); // SHIELD
+        } // SHIELD
+    } // SHIELD
 
     fn turn_retire_input_gate_context(&mut self, entry: &mut InFlight) { // SHIELD
         let Some(inner) = self.inner.as_mut() else {
@@ -2779,26 +3469,7 @@ impl Worker {
         tc.set_microtasks_policy(v8::MicrotasksPolicy::Explicit); // SHIELD
         retire_input_gate_js_context(tc, context_id); // SHIELD
         tc.set_microtasks_policy(policy); // SHIELD
-        let turn = turn_watch::enter(&inner.runtime_state); // SHIELD
-        let instance = entry.context.instance.as_ref(); // SHIELD
-        let last = !entry.context.allowance.is_limited() && instance.is_none_or(|instance| instance.cut().is_none()); // SHIELD
-        if last { // SHIELD
-            turn_watch::charge_others(&inner.runtime_state); // SHIELD
-        } else { // SHIELD
-            turn_watch::charge(&inner.runtime_state, &entry.context); // SHIELD
-        } // SHIELD
-        checkpoint_for_others(tc, &inner.runtime_state); // SHIELD
-        match turn_watch::finish(&entry.runtime_state) { // SHIELD
-            Some(_) if last => { // SHIELD
-                take_cut(tc, &inner.runtime_state); // SHIELD
-                after_cut(tc, |_| {}); // SHIELD
-            } // SHIELD
-            Some(cut) => { // SHIELD
-                end_cut_turn(tc, entry, &cut); // SHIELD
-            } // SHIELD
-            None => {} // SHIELD
-        } // SHIELD
-        drop(turn); // SHIELD
+        run_what_follows(tc, &inner.runtime_state, entry); // SHIELD
     } // SHIELD
 
     pub(crate) fn end_cut_instance(&mut self, scope: &str) { // SHIELD
@@ -2842,13 +3513,14 @@ impl Worker {
         advance_io_time(tc);
         let previous_io_context = install_io_context(tc, &entry.context);
         let turn = turn_watch::enter(&inner.runtime_state); // SHIELD
-        if entry.scope.is_some() && entry.io_context_ops.contains(&op) { // SHIELD
+        let brings = entry.io_context_ops.get(&op); // SHIELD
+        if entry.scope.is_some() && brings == Some(&asyncrt::OpLifetime::Invocation) { // SHIELD
             entry.context.allowance.restart(); // SHIELD
         } // SHIELD
         turn_watch::charge(&inner.runtime_state, &entry.context); // SHIELD
         if let Some(failure) = entry.context.take_reset() { // SHIELD
             fail_reset_event(tc, entry, failure); // SHIELD
-            drop(turn); // SHIELD
+            turn.end(tc); // SHIELD
             restore_io_context(tc, previous_io_context);
             return Vec::new();
         }
@@ -2861,7 +3533,7 @@ impl Worker {
             });
         }
         let ops = finish_turn(tc, entry);
-        drop(turn);
+        turn.end(tc); // SHIELD
         restore_io_context(tc, previous_io_context);
         ops
     }
@@ -2876,7 +3548,9 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     } // SHIELD
     settle(tc, entry);
     tc.perform_microtask_checkpoint();
-    v8::Platform::pump_message_loop(&v8::V8::get_current_platform(), tc, false);
+    let number = lend_io_context(tc); // SHIELD
+    run_foreground_tasks(tc); // SHIELD
+    tc.set_continuation_preserved_embedder_data(number); // SHIELD
     tc.perform_microtask_checkpoint();
     if let Some(cut) = turn_watch::cut(&entry.runtime_state) { // SHIELD
         return end_cut_turn(tc, entry, &cut); // SHIELD
@@ -2885,16 +3559,27 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         return ops; // SHIELD
     }
     if let Some(error) = take_execution_termination_in_context(tc, Some(&entry.context)) {
+        if entry.awaits_queue_run() { // SHIELD
+            entry.answer_cut_queue(tc, format!("{error:#}")); // SHIELD
+        } // SHIELD
         entry.fail_in_turn(error);
         entry.background = None;
-        entry.abandon();
+        leave_operations(tc, entry); // SHIELD
         ws_capture_flush_touched(tc, &entry.runtime_state);
         return Vec::new();
     }
     settle(tc, entry);
+    debug_assert!(
+        !tc.has_pending_background_tasks(), // SHIELD
+        "V8 works by itself on what an application waits for: js/webassembly.js" // SHIELD
+    ); // SHIELD
+    if let Some(ops) = finish_reset_turn(tc, entry) { // SHIELD
+        return ops; // SHIELD
+    } // SHIELD
     if let Some(Err(error)) = entry.scope.as_deref().map(announce_deferred_alarm) { // SHIELD
         tracing::debug!(event = "alarm_version_deferred", scope = ?entry.scope, %error); // SHIELD
     } // SHIELD
+    look_at_bytes(tc); // SHIELD
     if let Some(cut) = turn_watch::finish(&entry.runtime_state) { // SHIELD
         return end_cut_turn(tc, entry, &cut); // SHIELD
     } // SHIELD
@@ -2902,9 +3587,35 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     let ops = adopt(entry);
     if entry.retired() {
         entry.context.close_sockets();
-    }
-    ops
-}
+        if entry.scope.is_none() && !entry.keeps_native_ops() { // SHIELD
+            leave_operations(tc, entry); // SHIELD
+        } // SHIELD
+    } // SHIELD
+    ops // SHIELD
+} // SHIELD
+
+fn run_foreground_tasks(tc: &mut v8::PinScope) { // SHIELD
+    const TASKS_PER_TURN: usize = 16; // SHIELD
+    let platform = v8::V8::get_current_platform(); // SHIELD
+    for _ in 0..TASKS_PER_TURN { // SHIELD
+        if !v8::Platform::pump_message_loop(&platform, tc, false) { // SHIELD
+            break; // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn run_finalizers(tc: &mut v8::PinScope, state: &Arc<ActorRuntimeState>) { // SHIELD
+    let turn = turn_watch::enter(state); // SHIELD
+    turn_watch::charge_others(state); // SHIELD
+    let platform = v8::V8::get_current_platform(); // SHIELD
+    while !turn_watch::is_cut() && v8::Platform::pump_message_loop(&platform, tc, false) {} // SHIELD
+    checkpoint_for_others(tc, state); // SHIELD
+    if turn_watch::finish(state).is_some() { // SHIELD
+        take_cut(tc, state); // SHIELD
+        after_cut(tc, |_| {}); // SHIELD
+    } // SHIELD
+    turn.end(tc); // SHIELD
+} // SHIELD
 
 fn end_cut_turn( // SHIELD
     tc: &mut v8::PinScope,
@@ -2912,6 +3623,7 @@ fn end_cut_turn( // SHIELD
     cut: &turn_watch::Cut, // SHIELD
 ) -> Vec<Op> { // SHIELD
     let state = entry.runtime_state.clone(); // SHIELD
+    look_at_bytes(tc); // SHIELD
     report_cut(&state, &entry.context, entry.kind(), cut); // SHIELD
     take_cut(tc, &state); // SHIELD
     end_cut_event(tc, entry, cut); // SHIELD
@@ -2932,6 +3644,29 @@ fn take_cut(tc: &mut v8::PinScope, state: &ActorRuntimeState) { // SHIELD
     turn_watch::leave(state); // SHIELD
     *state.termination.lock().expect("termination lock poisoned") = None; // SHIELD
     tc.cancel_terminate_execution(); // SHIELD
+} // SHIELD
+
+fn run_what_follows(tc: &mut v8::PinScope, state: &Arc<ActorRuntimeState>, entry: &mut InFlight) { // SHIELD
+    let turn = turn_watch::enter(state); // SHIELD
+    let instance = entry.context.instance.as_ref(); // SHIELD
+    let last = !entry.context.allowance.is_limited() && instance.is_none_or(|instance| instance.cut().is_none()); // SHIELD
+    if last { // SHIELD
+        turn_watch::charge_others(state); // SHIELD
+    } else { // SHIELD
+        turn_watch::charge(state, &entry.context); // SHIELD
+    } // SHIELD
+    checkpoint_for_others(tc, state); // SHIELD
+    match turn_watch::finish(&entry.runtime_state) { // SHIELD
+        Some(_) if last => { // SHIELD
+            take_cut(tc, state); // SHIELD
+            after_cut(tc, |_| {}); // SHIELD
+        } // SHIELD
+        Some(cut) => { // SHIELD
+            end_cut_turn(tc, entry, &cut); // SHIELD
+        } // SHIELD
+        None => {} // SHIELD
+    } // SHIELD
+    turn.end(tc); // SHIELD
 } // SHIELD
 
 fn after_cut(tc: &mut v8::PinScope, work: impl FnOnce(&mut v8::PinScope)) { // SHIELD
@@ -2957,40 +3692,44 @@ fn end_instance( // SHIELD
     let cut = instance.cut().cloned().unwrap_or_else(|| cut.clone()); // SHIELD
     let scope = &instance.scope; // SHIELD
     tracing::info!(target: "cotrace::cell", ev = "cell.instance.end", cell = %scope, instance = instance.id(), reason = %cut.message(Some(scope))); // SHIELD
-    for open in std::iter::once(scope.clone()).chain(storage::embedded_facets(scope)) { // SHIELD
-        if let Err(error) = storage::rollback_left_open(&open) { // SHIELD
-            tracing::error!(event = "cut_not_rolled_back", scope = %open, error = %format!("{error:#}")); // SHIELD
-        } // SHIELD
+    if let Some(own) = storage::place_of(scope) { // SHIELD
+        end_facets(tc, state, &own, None, &cut); // SHIELD
+    }
+    if let Err(error) = storage::rollback_left_open(scope) { // SHIELD
+        tracing::error!(event = "cut_not_rolled_back", %scope, error = %format!("{error:#}")); // SHIELD
     } // SHIELD
     let failure = GateFailure { // SHIELD
         why: cut.message(Some(scope)), // SHIELD
         stopping: instance.is_stopping(), // SHIELD
+        isolate_full: turn_watch::is_given_up(state), // SHIELD
     }; // SHIELD
     end_instance_sections(scope, instance.id(), failure); // SHIELD
     if !turn_watch::runs(state, instance) { // SHIELD
-        settle_ended_alarm(instance); // SHIELD
+        settle_ended_alarm(state, instance); // SHIELD
     } // SHIELD
     turn_watch::forget(state, instance); // SHIELD
-    if let Ok(function) = internal_function(tc, "__endInstance") { // SHIELD
-        let (reason, mark) = match &cut { // SHIELD
-            turn_watch::Cut::Reset { reason, mark, .. } => (reason.to_string(), mark.to_string()), // SHIELD
-            other => (other.message(Some(scope)), String::new()), // SHIELD
-        }; // SHIELD
-        let args: Vec<v8::Local<v8::Value>> = vec![ // SHIELD
-            v8::String::new(tc, scope).unwrap().into(),
-            v8::Number::new(tc, instance.id() as f64).into(), // SHIELD
-            v8::String::new(tc, &reason).unwrap().into(),
-            v8::String::new(tc, &mark).unwrap().into(), // SHIELD
-        ];
-        let receiver = v8::undefined(tc).into();
-        let _ = function.call(tc, receiver, &args); // SHIELD
-    } // SHIELD
+    state.tcp.end_of_object(instance.id(), &cut.message(Some(scope))); // SHIELD
+    crate::ws_registry::ws_end_with(scope, instance.id(), &cut.message(Some(scope))); // SHIELD
+    let (reason, mark) = match &cut { // SHIELD
+        turn_watch::Cut::Reset { reason, mark, .. } => (reason.to_string(), mark.to_string()), // SHIELD
+        other => (other.message(Some(scope)), String::new()), // SHIELD
+    }; // SHIELD
+    let args = [ // SHIELD
+        v8::String::new(tc, scope).unwrap().into(),
+        v8::Number::new(tc, instance.id() as f64).into(), // SHIELD
+        v8_strings::words(tc, &reason).into(), // SHIELD
+        v8::String::new(tc, &mark).unwrap().into(), // SHIELD
+    ];
+    let _ = call_whole(tc, "__endInstance", &args); // SHIELD
 } // SHIELD
 
-fn settle_ended_alarm(instance: &Instance) { // SHIELD
+fn settle_ended_alarm(state: &ActorRuntimeState, instance: &Instance) { // SHIELD
     let run = instance.alarm.lock().expect("alarm lock poisoned").take(); // SHIELD
     if let (Some(run), Some(cut)) = (run, instance.cut()) { // SHIELD
-        run.settle(&instance.scope, false, cut.counts(&instance.scope)); // SHIELD
+        let held = turn_watch::held(state); // SHIELD
+        let grew = held.heap >= run.to_blame_at.heap || held.bytes >= run.to_blame_at.bytes; // SHIELD
+        let blameless = matches!(cut, turn_watch::Cut::Memory) && !grew; // SHIELD
+        run.settle(&instance.scope, false, cut.counts(&instance.scope) && !blameless); // SHIELD
     } // SHIELD
 } // SHIELD
 
@@ -3024,20 +3763,30 @@ fn end_instance_sections(cell: &str, id: u64, failure: GateFailure) { // SHIELD
     wake_gate_waiters(cell, Err(failure)); // SHIELD
 } // SHIELD
 
+fn run_waiting_jobs(tc: &mut v8::PinScope) { // SHIELD
+    if let Ok(function) = internal_function(tc, "__runWaitingJobs") { // SHIELD
+        let receiver = v8::undefined(tc).into();
+        let _ = function.call(tc, receiver, &[]); // SHIELD
+    } // SHIELD
+} // SHIELD
+
 fn end_cut_event(tc: &mut v8::PinScope, entry: &mut InFlight, cut: &turn_watch::Cut) { // SHIELD
     entry.ended = true; // SHIELD
     after_cut(tc, |tc| { // SHIELD
         if let Some(instance) = entry.context.instance.clone() { // SHIELD
             watch_what_follows(tc, |tc| { // SHIELD
                 end_instance(tc, &entry.runtime_state.clone(), &instance, cut); // SHIELD
+                run_waiting_jobs(tc); // SHIELD
             }); // SHIELD
-            settle_ended_alarm(&instance); // SHIELD
+            settle_ended_alarm(&entry.runtime_state, &instance); // SHIELD
+        } else { // SHIELD
+            watch_what_follows(tc, run_waiting_jobs); // SHIELD
         } // SHIELD
         entry.alarm = None; // SHIELD
         let error = cut.error(entry.scope.as_deref()); // SHIELD
         if entry.awaits_queue_run() { // SHIELD
             entry.answer_cut_queue(tc, format!("{error:#}")); // SHIELD
-        } else { // SHIELD
+        } else if entry.reply.is_some() || !matches!(cut, turn_watch::Cut::RunOver) { // SHIELD
             entry.fail_in_turn(error);
         }
         if let Some(id) = entry.active_request_id.or(entry.request_id) {
@@ -3045,7 +3794,8 @@ fn end_cut_event(tc: &mut v8::PinScope, entry: &mut InFlight, cut: &turn_watch::
         }
         entry.background = None;
         entry.completed_cell_event = false; // SHIELD
-        reject_left_operations(tc, entry, cut); // SHIELD
+        fail_left_operations(tc, entry, &cut.message(entry.scope.as_deref())); // SHIELD
+        ws_capture_discard(&entry.context); // SHIELD
         entry.abandon();
         finish_retired_input_gate_context(tc, &entry.context);
         ws_capture_flush_touched(tc, &entry.runtime_state);
@@ -3055,28 +3805,6 @@ fn end_cut_event(tc: &mut v8::PinScope, entry: &mut InFlight, cut: &turn_watch::
     });
 }
 
-fn reject_left_operations(tc: &mut v8::PinScope, entry: &mut InFlight, cut: &turn_watch::Cut) { // SHIELD
-    let state = entry.runtime_state.clone(); // SHIELD
-    let guard = CurrentGuard::enter(entry.context.clone());
-    drop(adopt(entry)); // SHIELD
-    let handed = entry.context.close_handed_ops(); // SHIELD
-    let left: Vec<u64> = entry // SHIELD
-        .ops // SHIELD
-        .drain() // SHIELD
-        .chain(handed.into_iter().map(|(id, _, _)| id)) // SHIELD
-        .collect(); // SHIELD
-    for id in left { // SHIELD
-        resolve_res(tc, id, Err(cut.message(entry.scope.as_deref()))); // SHIELD
-    } // SHIELD
-    let turn = turn_watch::enter(&state); // SHIELD
-    turn_watch::charge_last(&state); // SHIELD
-    tc.perform_microtask_checkpoint();
-    drop(turn);
-    drop(guard);
-    drop(adopt(entry)); // SHIELD
-    ws_capture_discard(&entry.context); // SHIELD
-} // SHIELD
-
 fn hand_to_owner( // SHIELD
     state: &ActorRuntimeState, // SHIELD
     owner: u64,
@@ -3084,11 +3812,11 @@ fn hand_to_owner( // SHIELD
     future: asyncrt::OpFuture,
     lifetime: asyncrt::OpLifetime,
 ) {
-    let delivered = state.io_context(owner).is_some_and(|context| { // SHIELD
-        sections::assign(id, context.cell().as_deref()); // SHIELD
-        context.hand_op(id, future, lifetime) // SHIELD
+    let taken = state.io_context(owner).is_some_and(|context| { // SHIELD
+        sections::assign(id, lifetime, context.cell().as_deref()); // SHIELD
+        context.hand_op(id, future, lifetime).is_ok() // SHIELD
     }); // SHIELD
-    if !delivered {
+    if !taken { // SHIELD
         state.promises.lock().unwrap().remove(&id); // SHIELD
     }
 }
@@ -3131,9 +3859,8 @@ fn watch_what_follows<T>( // SHIELD
     tc.set_microtasks_policy(v8::MicrotasksPolicy::Explicit); // SHIELD
     let done = work(tc); // SHIELD
     tc.set_microtasks_policy(policy); // SHIELD
-    let context = IoContext::with_resource_limits(state.resource_limits); // SHIELD
-    let turn = turn_watch::enter(&state); // SHIELD
-    turn_watch::charge_others(&state); // SHIELD
+    let context = IoContext::with_resource_limits(state.isolate, state.resource_limits); // SHIELD
+    let turn = turn_watch::LastTurn::enter(&state, None); // SHIELD
     checkpoint_for_others(tc, &state); // SHIELD
     if let Some(cut) = turn_watch::finish(&state) { // SHIELD
         report_cut(&state, &context, "background", &cut); // SHIELD
@@ -3174,6 +3901,7 @@ fn cut_start( // SHIELD
 pub struct CpuLimitHit { // SHIELD
     pub cell: String,
     pub script: String,
+    pub loaded_worker: String, // SHIELD
     pub kind: &'static str, // SHIELD
     pub used: Duration, // SHIELD
     pub limit_ms: u32, // SHIELD
@@ -3194,16 +3922,25 @@ fn report_cut( // SHIELD
     kind: &'static str,
     cut: &turn_watch::Cut, // SHIELD
 ) { // SHIELD
+    if matches!(cut, turn_watch::Cut::Memory) { // SHIELD
+        let cell = context.instance.as_ref().map(|instance| instance.scope.as_str()); // SHIELD
+        let (script, loaded_worker) = state.whose_code(); // SHIELD
+        let loaded_worker = Some(loaded_worker).filter(|name| !name.is_empty()); // SHIELD
+        tracing::warn!(event = "memory_limit_exceeded", cell = cell.unwrap_or_default(), script, loaded_worker, kind, "an isolate went past its memory limit"); // SHIELD
+        return; // SHIELD
+    } // SHIELD
     let turn_watch::Cut::Limit(limit_ms) = cut else { // SHIELD
         return; // SHIELD
     }; // SHIELD
+    let (script, loaded_worker) = state.whose_code(); // SHIELD
     let hit = CpuLimitHit { // SHIELD
         cell: context // SHIELD
             .instance // SHIELD
             .as_ref() // SHIELD
             .map(|instance| instance.scope.clone()) // SHIELD
             .unwrap_or_default(),
-        script: state.script_name.clone(), // SHIELD
+        script: script.to_string(), // SHIELD
+        loaded_worker: loaded_worker.to_string(), // SHIELD
         kind, // SHIELD
         used: context.allowance.used(), // SHIELD
         limit_ms: *limit_ms, // SHIELD
@@ -3213,7 +3950,7 @@ fn report_cut( // SHIELD
         Some(sink) => sink(hit), // SHIELD
         None => { // SHIELD
             let used_ms = hit.used.as_millis() as u64; // SHIELD
-            tracing::warn!(event = "cpu_limit_exceeded", cell = %hit.cell, script = %hit.script, kind, used_ms, limit_ms, "an invocation used up its CPU limit"); // SHIELD
+            tracing::warn!(event = "cpu_limit_exceeded", cell = %hit.cell, script = %hit.script, loaded_worker = %hit.loaded_worker, kind, used_ms, limit_ms, "an invocation used up its CPU limit"); // SHIELD
         } // SHIELD
     } // SHIELD
 } // SHIELD
@@ -3240,14 +3977,8 @@ fn adopt(entry: &mut InFlight) -> Vec<Op> {
             entry.hand_op(owner, id, future, lifetime);
             continue;
         }
-        sections::assign(id, entry.scope.as_deref()); // SHIELD
-        entry.ops.insert(id);
-        if lifetime == asyncrt::OpLifetime::IoContext {
-            entry.io_context_ops.insert(id);
-        }
-        if lifetime == asyncrt::OpLifetime::Unrefed {
-            entry.unrefed_ops.insert(id);
-        }
+        sections::assign(id, lifetime, entry.scope.as_deref()); // SHIELD
+        entry.own_op(id, lifetime); // SHIELD
         ops.push((id, future));
     }
     ops
@@ -3255,14 +3986,7 @@ fn adopt(entry: &mut InFlight) -> Vec<Op> {
 
 enum Begun {
     Running(Box<InFlight>),
-    Threw(Box<BegunFailure>),
     Nothing,
-}
-
-struct BegunFailure {
-    answer: Answer,
-    context: Arc<IoContext>,
-    tail_report: Option<TailReportState>,
 }
 
 fn begin<'s>(
@@ -3321,18 +4045,24 @@ fn begin<'s>(
         "a tail report reached a Worker that was loaded without tails",
     );
     let context = IoContext::with_options(
+        runtime_state.isolate, // SHIELD
         effective_resource_limits(runtime_state.resource_limits, invocation_limits),
         tail_reporting,
-    );
+    )
+    .with_token(&runtime_state); // SHIELD
     if let Some(stream_id) = body.stream_id() {
         context.own_body_stream(stream_id);
     }
     context.set_host_request(request_id); // SHIELD
+    if let (true, Some(request_id)) = (runtime_state.grants.is_some(), request_id) { // SHIELD
+        ends_with(request_id, turn_watch::EventEnd::of_loaded_code(&runtime_state, &context)); // SHIELD
+    }
     let guard = CurrentGuard::enter(context.clone());
+    install_io_context(tc, &context); // SHIELD
     turn_watch::charge(&runtime_state, &context); // SHIELD
     let target = match entrypoint {
-        Some(entrypoint) => FetchTarget::Entrypoint(entrypoint),
-        None => FetchTarget::Default(fetch),
+        Some(entrypoint) if entrypoint.name != "default" => FetchTarget::Entrypoint(entrypoint), // SHIELD
+        called => FetchTarget::Default(fetch, called), // SHIELD
     };
     let started = start_fetch(tc, target, &url, &method, body, &headers, request_id);
     let tail_headers = tail_request_headers(&headers);
@@ -3346,26 +4076,16 @@ fn begin<'s>(
         response_status: None,
         failure: None,
     });
-    let promise = match started {
-        Ok(Started::Running(ret, active)) => match ret.try_cast::<v8::Promise>() {
-            Ok(promise) => Ok((promise, active)),
-            Err(_) => resolved_promise(tc, ret).map(|promise| (promise, active)),
-        },
-        Ok(Started::Threw) => {
-            drop(guard);
-            return Begun::Threw(Box::new(BegunFailure {
-                answer: Answer::Fetch(reply),
-                context,
-                tail_report: tail_report.take(), // SHIELD
-            }));
-        }
-        Err(error) => Err(error),
-    };
+    let promise = started.and_then(|(ret, active)| match ret.try_cast::<v8::Promise>() { // SHIELD
+        Ok(promise) => Ok((promise, active)),
+        Err(_) => resolved_promise(tc, ret).map(|promise| (promise, active)),
+    });
+    let promise = promise.or_else(|error| Ok((stopped_at_once(tc).ok_or(error)?, None))); // SHIELD
     match promise {
         Ok((promise, active_request_id)) => {
-            tc.perform_microtask_checkpoint();
+            run_its_microtasks(tc); // SHIELD
             let entry = InFlight {
-                runtime_state,
+                runtime_state: turn_watch::Held::by_an_event(runtime_state), // SHIELD
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -3376,9 +4096,11 @@ fn begin<'s>(
                 background: None,
                 completed_cell_event: false,
                 ops: std::collections::HashSet::new(),
-                io_context_ops: std::collections::HashSet::new(),
+                io_context_ops: std::collections::HashMap::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                facet_events: std::collections::HashSet::new(), // SHIELD
                 alarm: None,
+                failed_alarm: None, // SHIELD
                 alarm_time: None, // SHIELD
                 ended: false, // SHIELD
                 started: Instant::now(),
@@ -3388,9 +4110,6 @@ fn begin<'s>(
             Begun::Running(Box::new(entry))
         }
         Err(error) => {
-            let error = cut_start(tc, &context, "fetch") // SHIELD
-                .or_else(|| take_execution_termination(tc)) // SHIELD
-                .unwrap_or(error);
             if let Some(mut report) = tail_report.take() {
                 report.record_failure(format!("{error:#}"));
                 report.finish(&context);
@@ -3406,18 +4125,24 @@ fn begin_entrypoint_rpc(
     tc: &mut v8::PinScope,
     entrypoint: &str,
     operation: crate::WorkerRpcOperation,
-    props: Vec<u8>,
+    props: crate::Props, // SHIELD
     invocation_limits: Option<ResourceLimits>,
     host_request: Option<RequestId>, // SHIELD
     reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 ) -> Begun {
     let runtime_state = actor_runtime_state(tc);
-    let context = IoContext::with_resource_limits(effective_resource_limits(
-        runtime_state.resource_limits, // SHIELD
-        invocation_limits,
-    ));
+    let context = IoContext::with_resource_limits( // SHIELD
+        runtime_state.isolate, // SHIELD
+        effective_resource_limits(runtime_state.resource_limits, invocation_limits),
+    )
+    .with_token(&runtime_state); // SHIELD
     context.set_host_request(host_request); // SHIELD
+    let loaded = runtime_state.grants.is_some(); // SHIELD
+    if let (true, Some(request_id)) = (loaded, host_request) { // SHIELD
+        ends_with(request_id, turn_watch::EventEnd::of_loaded_code(&runtime_state, &context)); // SHIELD
+    }
     let guard = CurrentGuard::enter(context.clone());
+    install_io_context(tc, &context); // SHIELD
     turn_watch::charge(&runtime_state, &context); // SHIELD
     let started = (|| {
         let f = internal_function(tc, "__dispatchEntrypointRpc")?;
@@ -3432,7 +4157,7 @@ fn begin_entrypoint_rpc(
             .collect::<Vec<v8::Local<v8::Value>>>();
         let path = v8::Array::new_with_elements(tc, &path);
         let local = v8::Boolean::new(tc, false);
-        let props = bytes_value(tc, props);
+        let props = props_value(tc, props); // SHIELD
         let recv = v8::undefined(tc).into();
         begin_event_context(tc)?;
         let ret = f
@@ -3447,25 +4172,28 @@ fn begin_entrypoint_rpc(
             Err(_) => resolved_promise(tc, ret),
         }
     })();
+    let started = started.or_else(|error| stopped_at_once(tc).ok_or(error)); // SHIELD
     let event_started = Instant::now();
     match started {
         Ok(promise) => {
-            tc.perform_microtask_checkpoint();
+            run_its_microtasks(tc); // SHIELD
             let entry = InFlight {
-                runtime_state: actor_runtime_state(tc),
+                runtime_state: turn_watch::Held::by_an_event(actor_runtime_state(tc)), // SHIELD
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
                 writes_before: None,
-                request_id: None,
+                request_id: host_request.filter(|_| loaded), // SHIELD
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
                 background: None,
                 completed_cell_event: false,
                 ops: std::collections::HashSet::new(),
-                io_context_ops: std::collections::HashSet::new(),
+                io_context_ops: std::collections::HashMap::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                facet_events: std::collections::HashSet::new(), // SHIELD
                 alarm: None,
+                failed_alarm: None, // SHIELD
                 alarm_time: None, // SHIELD
                 ended: false, // SHIELD
                 started: event_started,
@@ -3476,9 +4204,6 @@ fn begin_entrypoint_rpc(
         }
         Err(error) => {
             let _ = end_event_context(tc);
-            let error = cut_start(tc, &context, "rpc") // SHIELD
-                .or_else(|| take_execution_termination(tc)) // SHIELD
-                .unwrap_or(error);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -3679,6 +4404,13 @@ pub(crate) fn wait_until_unwaited(nobody_waits: Duration) -> String { // SHIELD
     ) // SHIELD
 } // SHIELD
 
+fn unanswered(at_most: Duration) -> String { // SHIELD
+    format!( // SHIELD
+        "the RPC stub has not answered {} after a call by code whose own event is over; nothing waits for it any more", // SHIELD
+        whole_seconds_or_ms(at_most) // SHIELD
+    ) // SHIELD
+} // SHIELD
+
 fn whole_seconds_or_ms(duration: Duration) -> String { // SHIELD
     if duration.subsec_millis() == 0 { // SHIELD
         format!("{}s", duration.as_secs()) // SHIELD
@@ -3733,9 +4465,12 @@ fn begin_queue(
     reply: tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>,
 ) -> Begun {
     let runtime_state = actor_runtime_state(tc);
-    let context = IoContext::with_resource_limits(runtime_state.resource_limits); // SHIELD
+    let context =
+        IoContext::with_resource_limits(runtime_state.isolate, runtime_state.resource_limits) // SHIELD
+            .with_token(&runtime_state); // SHIELD
     context.set_host_request(host_request); // SHIELD
     let guard = CurrentGuard::enter(context.clone());
+    install_io_context(tc, &context); // SHIELD
     turn_watch::charge(&runtime_state, &context); // SHIELD
     let settlement = queue_settlement(tc); // SHIELD
     let started = (|| {
@@ -3748,17 +4483,17 @@ fn begin_queue(
         let ret = dispatch
             .call(tc, recv, &[entrypoint.into(), batch, settlement.into()]) // SHIELD
             .ok_or_else(|| anyhow!("queue dispatch threw"))?;
-        let promise = match ret.try_cast::<v8::Promise>() { // SHIELD
-            Ok(promise) => promise,
-            Err(_) => resolved_promise(tc, ret)?, // SHIELD
-        }; // SHIELD
-        Ok((promise, settlement)) // SHIELD
-    })(); // SHIELD
-    match started {
+        match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok(promise),
+            Err(_) => resolved_promise(tc, ret),
+        }
+    })();
+    let started = started.or_else(|error| stopped_at_once(tc).ok_or(error)); // SHIELD
+    match started.and_then(|promise| Ok((promise, settlement?))) { // SHIELD
         Ok((promise, settlement)) => { // SHIELD
-            tc.perform_microtask_checkpoint();
+            run_its_microtasks(tc); // SHIELD
             let entry = InFlight {
-                runtime_state: actor_runtime_state(tc),
+                runtime_state: turn_watch::Held::by_an_event(actor_runtime_state(tc)), // SHIELD
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -3769,9 +4504,11 @@ fn begin_queue(
                 background: None,
                 completed_cell_event: false,
                 ops: std::collections::HashSet::new(),
-                io_context_ops: std::collections::HashSet::new(),
+                io_context_ops: std::collections::HashMap::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                facet_events: std::collections::HashSet::new(), // SHIELD
                 alarm: None,
+                failed_alarm: None, // SHIELD
                 alarm_time: None, // SHIELD
                 ended: false, // SHIELD
                 started: Instant::now(),
@@ -3782,25 +4519,24 @@ fn begin_queue(
         }
         Err(error) => {
             let _ = end_event_context(tc);
-            let cut = cut_start(tc, &context, "queue").or_else(|| take_execution_termination(tc)); // SHIELD
-            let answer = match (cut, settlement) { // SHIELD
-                (Some(cut), Ok(settlement)) => { // SHIELD
-                    cut_queue_result(tc, settlement, format!("{cut:#}")) // SHIELD
-                } // SHIELD
-                (cut, _) => Err(cut.unwrap_or(error)), // SHIELD
-            }; // SHIELD
+            let _ = take_execution_termination(tc); // SHIELD
             drop(guard);
-            let _ = reply.send(answer); // SHIELD
+            let _ = reply.send(Err(error));
             Begun::Nothing
         }
     }
 }
 
-fn rpc_data_value<'s>(scope: &mut v8::PinScope<'s, '_>, data: RpcData) -> v8::Local<'s, v8::Value> {
-    match data {
-        RpcData::Json(json) => v8::String::new(scope, &json).unwrap().into(),
+fn rpc_data_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    data: RpcData,
+) -> Result<v8::Local<'s, v8::Value>> {
+    Ok(match data { // SHIELD
+        RpcData::Json(json) => v8::String::new(scope, &json)
+            .ok_or_else(|| anyhow!("the arguments are longer than a string can be"))? // SHIELD
+            .into(),
         RpcData::V8(bytes) => bytes_value(scope, bytes.into()),
-    }
+    })
 }
 
 fn rpc_data_ret(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> RpcData {
@@ -3810,7 +4546,7 @@ fn rpc_data_ret(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> RpcData 
     }
 }
 
-fn unix_now_ms() -> i64 {
+pub(crate) fn unix_now_ms() -> i64 { // SHIELD
     crate::fleet_clock::now_ms() // SHIELD
 }
 
@@ -3822,21 +4558,20 @@ fn send_and_end<T>(
 where
     T: Send + 'static,
 {
+    if value.is_err() { // SHIELD
+        current_context().breaks_off(); // SHIELD
+    }
     let background = end_event_context(tc).ok().flatten();
     drop(reply.send(value));
     background.map(|promise| v8::Global::new(tc, promise))
 }
 
-fn gate_positions(scope: &str, writes_before: Option<u64>) -> Result<(Option<u64>, Option<u64>)> {
+fn gate_positions(scope: &str, writes_before: Option<u64>) -> Result<(Option<AskedSave>, Option<u64>)> { // SHIELD
     let sample = storage::write_position(scope)?;
-    let write = write_delta(writes_before, sample);
-    let observed = if write.is_none() {
-        storage::observed_position(scope, sample)
-    } else {
-        storage::proof_asked(scope); // SHIELD
-        None
-    };
-    Ok((write, observed))
+    Ok(match write_delta(writes_before, sample) { // SHIELD
+        Some(position) => (Some(storage::ask_proof(scope, position)), None), // SHIELD
+        None => (None, storage::observed_position(scope, sample)), // SHIELD
+    }) // SHIELD
 }
 
 pub(crate) fn write_delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
@@ -3847,20 +4582,24 @@ pub(crate) fn write_delta(before: Option<u64>, after: Option<u64>) -> Option<u64
 }
 
 pub(crate) fn runtime_supplies(scope: &str) -> bool { // SHIELD
-    crate::reserved::is_reserved_scope(scope) || is_cron(scope) // SHIELD
+    RuntimeClass::of(scope).is_some() // SHIELD
+} // SHIELD
+
+pub(crate) fn is_workflow(scope: &str) -> bool { // SHIELD
+    RuntimeClass::of(scope) == Some(RuntimeClass::Workflow) // SHIELD
+} // SHIELD
+
+fn is_queue(scope: &str) -> bool { // SHIELD
+    RuntimeClass::of(scope) == Some(RuntimeClass::Queue) // SHIELD
 } // SHIELD
 
 fn is_cron(scope: &str) -> bool { // SHIELD
-    scope
-        .split_once(':')
-        .is_some_and(|(class, _)| class == cellobjects_engine_logic::cron::RESERVED_CLASS) // SHIELD
+    RuntimeClass::of(scope) == Some(RuntimeClass::Cron) // SHIELD
 } // SHIELD
 
 fn cell_cpu_limit_ms(scope: &str, declared: Option<ResourceLimits>) -> Option<u32> { // SHIELD
     let declared = declared.and_then(|limits| limits.cpu_ms); // SHIELD
-    let service = crate::reserved::reserved_class_of(scope) // SHIELD
-        .is_some_and(crate::reserved::is_shared_reserved_class); // SHIELD
-    if !service { // SHIELD
+    if !RuntimeClass::of(scope).is_some_and(RuntimeClass::is_shared) { // SHIELD
         return declared; // SHIELD
     } // SHIELD
     let default = crate::engine_api::default_cpu_limit_ms()?; // SHIELD
@@ -3878,8 +4617,19 @@ impl std::fmt::Display for AlarmNotAdmitted { // SHIELD
 
 impl std::error::Error for AlarmNotAdmitted {} // SHIELD
 
-#[derive(Debug)]
-pub struct NotBegun(pub(crate) ()); // SHIELD
+pub struct NotBegun(pub(crate) Option<CallOrder>); // SHIELD
+
+impl NotBegun { // SHIELD
+    pub fn into_order(self) -> Option<CallOrder> { // SHIELD
+        self.0
+    }
+}
+
+impl std::fmt::Debug for NotBegun { // SHIELD
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NotBegun") // SHIELD
+    }
+}
 
 impl std::fmt::Display for NotBegun { // SHIELD
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3901,6 +4651,7 @@ impl std::fmt::Display for AlarmUnread { // SHIELD
 struct AlarmClaim {
     fired_ms: i64, // SHIELD
     ran_out: AtomicBool, // SHIELD
+    to_blame_at: Holds, // SHIELD
     settled: AtomicBool, // SHIELD
     refused: AtomicBool, // SHIELD
 } // SHIELD
@@ -3915,7 +4666,8 @@ impl AlarmClaim { // SHIELD
         } else { // SHIELD
             unix_now_ms() // SHIELD
         }; // SHIELD
-        let ran_out = self.ran_out.load(Ordering::Acquire); // SHIELD
+        let failed = counts_against_limit || self.ran_out.load(Ordering::Acquire); // SHIELD
+        let counts = failed && !runtime_supplies(scope); // SHIELD
         turn_watch::uninterrupted(|| { // SHIELD
             if ok {
                 storage::finish_alarm_handler(scope, true, now_ms);
@@ -3924,11 +4676,11 @@ impl AlarmClaim { // SHIELD
                     scope,
                     false,
                     now_ms,
-                    counts_against_limit || ran_out && !runtime_supplies(scope), // SHIELD
-                ); // SHIELD
-            } // SHIELD
-        }); // SHIELD
-    } // SHIELD
+                    counts,
+                );
+            }
+        });
+    }
 }
 
 fn start_cell_event<'s>(
@@ -3936,7 +4688,8 @@ fn start_cell_event<'s>(
     scope: &str,
     answer: Answer,
     request_id: Option<RequestId>,
-    body_stream_id: Option<u64>,
+    calling: Option<Calling>, // SHIELD
+    body_stream_id: Option<BodyRef>, // SHIELD
     capture_frames: bool,
     call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
 ) -> Begun {
@@ -3950,12 +4703,11 @@ fn start_cell_event<'s>(
         context.own_body_stream(stream_id);
     }
     context.set_host_request(request_id); // SHIELD
+    if let Some(calling) = calling { // SHIELD
+        context.run_for_caller(calling); // SHIELD
+    } // SHIELD
     if let Some(request_id) = request_id {
-        let end = turn_watch::EventEnd::of(&runtime_state, &instance); // SHIELD
-        event_ends().lock().unwrap().insert(request_id, end.clone()); // SHIELD
-        if shutdown_cancellation_pending(Some(request_id)) { // SHIELD
-            end.stop_soon(); // SHIELD
-        } // SHIELD
+        ends_with(request_id, turn_watch::EventEnd::of(&runtime_state, &instance)); // SHIELD
     }
     let guard = CurrentGuard::enter(context.clone());
     let previous_io_context = install_io_context(tc, &context);
@@ -3965,6 +4717,7 @@ fn start_cell_event<'s>(
         storage: scope.to_string(),
         before: writes_before.unwrap_or(0),
         root: storage::embedded_root_gate(scope),
+        end: turn_watch::EventEnd::of(&runtime_state, &instance), // SHIELD
     });
     if capture_frames {
         ws_capture_begin();
@@ -3980,7 +4733,7 @@ fn start_cell_event<'s>(
     })();
     let started = match started { // SHIELD
         Err(_) if turn_watch::cut(&runtime_state).is_some() => { // SHIELD
-            let _ = take_execution_termination(tc); // SHIELD
+            tc.cancel_terminate_execution(); // SHIELD
             let undefined = v8::undefined(tc).into();
             resolved_promise(tc, undefined) // SHIELD
         } // SHIELD
@@ -3993,7 +4746,7 @@ fn start_cell_event<'s>(
                 ws_capture_set_promise(&context, v8::Global::new(tc, promise));
             }
             let entry = InFlight {
-                runtime_state: runtime_state.clone(),
+                runtime_state: turn_watch::Held::by_an_event(runtime_state.clone()), // SHIELD
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: Some(scope.to_string()),
@@ -4004,9 +4757,11 @@ fn start_cell_event<'s>(
                 background: None,
                 completed_cell_event: false,
                 ops: std::collections::HashSet::new(),
-                io_context_ops: std::collections::HashSet::new(),
+                io_context_ops: std::collections::HashMap::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                facet_events: std::collections::HashSet::new(), // SHIELD
                 alarm: None,
+                failed_alarm: None, // SHIELD
                 alarm_time: None, // SHIELD
                 ended: false, // SHIELD
                 started: event_started,
@@ -4037,7 +4792,7 @@ fn start_cell_event<'s>(
                 let promise = resolved_promise(tc, undefined)
                     .expect("a finishing cell event can create a resolved promise");
                 Begun::Running(Box::new(InFlight {
-                    runtime_state,
+                    runtime_state: turn_watch::Held::by_an_event(runtime_state), // SHIELD
                     promise: v8::Global::new(tc, promise),
                     context,
                     scope: Some(scope.to_string()),
@@ -4048,9 +4803,11 @@ fn start_cell_event<'s>(
                     background,
                     completed_cell_event: false,
                     ops: std::collections::HashSet::new(),
-                    io_context_ops: std::collections::HashSet::new(),
+                    io_context_ops: std::collections::HashMap::new(),
                     unrefed_ops: std::collections::HashSet::new(),
+                    facet_events: std::collections::HashSet::new(), // SHIELD
                     alarm: None,
+                    failed_alarm: None, // SHIELD
                     alarm_time: None, // SHIELD
                     ended: false, // SHIELD
                     started: event_started,
@@ -4064,14 +4821,19 @@ fn start_cell_event<'s>(
     }
 }
 
-fn facet_socket_refusal(scope: &str, facet_opening: Option<u64>) -> Option<anyhow::Error> {
-    let opening = facet_opening?;
-    (storage::facet_opening(scope) != Some(opening))
-        .then(|| anyhow!("the Durable Object facet that holds this WebSocket is no longer running"))
+fn socket_refusal(scope: &str, ws_id: u64, facet_opening: Option<u64>) -> Option<anyhow::Error> { // SHIELD
+    if facet_opening.is_some_and(|opening| storage::facet_opening(scope) != Some(opening)) { // SHIELD
+        return Some(anyhow!("the Durable Object facet that holds this WebSocket is no longer running")); // SHIELD
+    } // SHIELD
+    (!crate::ws_registry::ws_is_held(ws_id)).then(|| anyhow!("the Durable Object holds this WebSocket no more")) // SHIELD
 }
 
 fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
     end_cut_instance(tc, job.scope()); // SHIELD
+    if let Some(cut) = job.facet().and_then(|run| run.ended()) { // SHIELD
+        job.fail(cut.error(None)); // SHIELD
+        return Begun::Nothing;
+    }
     match job {
         CellJob::Fetch {
             request_id,
@@ -4083,6 +4845,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             headers,
             reply,
             order: _,
+            facet,
         } => {
             if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
                 let _ = reply.send(Err(error));
@@ -4094,6 +4857,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 &scope,
                 Answer::Fetch(reply),
                 request_id,
+                facet.map(|call| call.calling), // SHIELD
                 body_stream_id,
                 false,
                 |tc| {
@@ -4102,9 +4866,9 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                         RequestBody::Bytes(bytes) => {
                             (bytes_value(tc, bytes.into()), v8::null(tc).into())
                         }
-                        RequestBody::Stream(id) => (
+                        RequestBody::Stream(body) => ( // SHIELD
                             v8::undefined(tc).into(),
-                            v8::Number::new(tc, id as f64).into(),
+                            v8::Number::new(tc, body.number() as f64).into(), // SHIELD
                         ),
                     };
                     let arguments = [
@@ -4129,6 +4893,8 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
         }
         CellJob::Rpc {
             request_id,
+            facet,
+            order: _,
             scope,
             name,
             method,
@@ -4144,6 +4910,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 &scope,
                 Answer::CellRpc(reply),
                 request_id,
+                facet.map(|call| call.calling), // SHIELD
                 None,
                 false,
                 |tc| {
@@ -4151,13 +4918,27 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                     let arguments = [
                         v8::String::new(tc, &scope).unwrap().into(),
                         v8::String::new(tc, &method).unwrap().into(),
-                        rpc_data_value(tc, args),
+                        rpc_data_value(tc, args)?, // SHIELD
                     ];
                     let recv = v8::undefined(tc).into();
                     f.call(tc, recv, &arguments)
                         .ok_or_else(|| anyhow!("dispatchRpc threw"))
                 },
             )
+        }
+        CellJob::Stub { scope, call, calling, reply, .. } => { // SHIELD
+            if turn_watch::open_instance(&actor_runtime_state(tc), &scope).is_none() { // SHIELD
+                return Begun::Nothing;
+            }
+            start_cell_event(tc, &scope, Answer::CellRpc(reply), None, Some(calling), None, false, |tc| { // SHIELD
+                let f = internal_function(tc, "__dispatchStub")?; // SHIELD
+                let arguments = [
+                    v8::String::new(tc, &scope).unwrap().into(),
+                    v8::String::new(tc, &call).unwrap().into(), // SHIELD
+                ];
+                let recv = v8::undefined(tc).into();
+                f.call(tc, recv, &arguments).ok_or_else(|| anyhow!("dispatchStub threw")) // SHIELD
+            }) // SHIELD
         }
         CellJob::WsOpen {
             scope,
@@ -4167,11 +4948,11 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             protocol,
             reply,
         } => {
-            if let Some(refusal) = facet_socket_refusal(&scope, facet_opening) {
+            if let Some(refusal) = socket_refusal(&scope, ws_id, facet_opening) { // SHIELD
                 let _ = reply.send(Err(refusal));
                 return Begun::Nothing;
             }
-            start_cell_event(tc, &scope, Answer::Ack(reply), request_id, None, false, |tc| {
+            start_cell_event(tc, &scope, Answer::Ack(reply), request_id, None, None, false, |tc| { // SHIELD
                 let f = internal_function(tc, "__wsOpen")?;
                 let arguments = [
                     v8::String::new(tc, &scope).unwrap().into(),
@@ -4192,7 +4973,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             reply,
             ..
         } => {
-            if let Some(refusal) = facet_socket_refusal(&scope, facet_opening) {
+            if let Some(refusal) = socket_refusal(&scope, ws_id, facet_opening) { // SHIELD
                 let _ = reply.send(Err(refusal));
                 return Begun::Nothing;
             }
@@ -4202,11 +4983,14 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 Answer::WsMessage(reply),
                 request_id,
                 None,
+                None,
                 true,
                 |tc| {
                     let (name, data) = match data {
                         WsIn::Text(text) => {
-                            ("__wsMessage", v8::String::new(tc, &text).unwrap().into())
+                            let text = v8::String::new(tc, &text) // SHIELD
+                                .ok_or_else(|| anyhow!("the message is longer than a string can be"))?; // SHIELD
+                            ("__wsMessage", text.into()) // SHIELD
                         }
                         WsIn::Binary(bytes) => ("__wsBinary", bytes_value(tc, bytes)),
                     };
@@ -4232,11 +5016,11 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             was_clean,
             reply,
         } => {
-            if facet_socket_refusal(&scope, facet_opening).is_some() {
+            if socket_refusal(&scope, ws_id, facet_opening).is_some() { // SHIELD
                 let _ = reply.send(Ok(None));
                 return Begun::Nothing;
             }
-            start_cell_event(tc, &scope, Answer::Ack(reply), request_id, None, false, |tc| {
+            start_cell_event(tc, &scope, Answer::Ack(reply), request_id, None, None, false, |tc| { // SHIELD
                 let f = internal_function(tc, "__wsClosed")?;
                 let arguments = [
                     v8::String::new(tc, &scope).unwrap().into(),
@@ -4280,9 +5064,7 @@ fn begin_alarm(
     engine_deaths: u32, // SHIELD
     time: Option<Duration>, // SHIELD
     request_id: Option<RequestId>,
-    reply: tokio::sync::oneshot::Sender<
-        Result<(cellobjects_engine_logic::wake::AlarmSnapshot, Option<u64>)>, // SHIELD
-    >,
+    reply: AlarmReply, // SHIELD
     event_time: i64,
 ) -> Begun {
     if event_time < scheduled_ms {
@@ -4323,7 +5105,8 @@ fn begin_alarm(
                 tracing::warn!(event = "alarm_given_up_after_engine_deaths", %scope, engine_deaths); // SHIELD
                 let written = storage::write_position(scope); // SHIELD
                 let alarm = storage::alarm_snapshot(scope).context(AlarmUnread); // SHIELD
-                let _ = reply.send(written.and_then(|written| Ok((alarm?, written)))); // SHIELD
+                let asked = |position| storage::ask_proof(scope, position); // SHIELD
+                let _ = reply.send(written.and_then(|written| Ok((alarm?, written.map(asked))))); // SHIELD
                 return Begun::Nothing;
             }
             Ok(false) => {}
@@ -4349,6 +5132,11 @@ fn begin_alarm(
         let _ = reply.send(Err(error.context(AlarmUnread))); // SHIELD
         return Begun::Nothing;
     }
+    if retry > 0 {
+        tc.low_memory_notification(); // SHIELD
+    } // SHIELD
+    let memory = tc.get_slot::<Arc<HeapLimitState>>().cloned(); // SHIELD
+    let to_blame_at = memory.map_or_else(Holds::default, |state| state.to_blame_at(Holds::of(tc, &state))); // SHIELD
     fire_alarm_handler(
         tc,
         scope,
@@ -4357,6 +5145,7 @@ fn begin_alarm(
         Some(Arc::new(AlarmClaim { // SHIELD
             fired_ms: event_time, // SHIELD
             ran_out: AtomicBool::new(false), // SHIELD
+            to_blame_at, // SHIELD
             settled: AtomicBool::new(false), // SHIELD
             refused: AtomicBool::new(false), // SHIELD
         })), // SHIELD
@@ -4375,10 +5164,8 @@ fn fire_alarm_handler(
     claim: Option<Arc<AlarmClaim>>, // SHIELD
     time: Option<Duration>, // SHIELD
     request_id: Option<RequestId>,
-    reply: tokio::sync::oneshot::Sender<
-        Result<(cellobjects_engine_logic::wake::AlarmSnapshot, Option<u64>)>, // SHIELD
-    >,
-) -> Begun {
+    reply: AlarmReply, // SHIELD
+) -> Begun { // SHIELD
     let alarm_time = time.map(|time| { // SHIELD
         let runtime_state = actor_runtime_state(tc);
         let instance = turn_watch::instance(&runtime_state, scope, || { // SHIELD
@@ -4391,6 +5178,7 @@ fn fire_alarm_handler(
         scope,
         Answer::Alarm(reply),
         request_id,
+        None,
         None,
         false,
         |tc| {
@@ -4478,6 +5266,9 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     if let (true, Some(instance)) = (shutdown, &entry.context.instance) { // SHIELD
         instance.told_to_stop(); // SHIELD
     } // SHIELD
+    if shutdown && entry.scope.as_deref().is_some_and(is_queue) { // SHIELD
+        return signal(tc, entry); // SHIELD
+    } // SHIELD
     let guard = CurrentGuard::enter(entry.context.clone());
     if let Some(id) = entry.active_request_id.or(entry.request_id) {
         let _ = abort_incoming_request(tc, id);
@@ -4487,6 +5278,7 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     }
     let background = end_event_context(tc).ok().flatten();
     entry.background = background.map(|promise| v8::Global::new(tc, promise));
+    tell_of_its_work(tc, entry); // SHIELD
     if shutdown {
         finish_retired_input_gate_context(tc, &entry.context);
     }
@@ -4496,12 +5288,126 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
         entry.ended = true; // SHIELD
         entry.retire_background_for_shutdown();
     }
-    if shutdown || !entry.keeps_native_ops_after_disconnect() {
+    let keeps = entry.keeps_native_ops_after_disconnect() // SHIELD
+        || entry.context.instance.is_some() && entry.serves_a_connection_or_closes(); // SHIELD
+    if shutdown || !keeps { // SHIELD
+        let state = entry.runtime_state.clone(); // SHIELD
+        if turn_watch::finish(&state).is_some() { // SHIELD
+            return; // SHIELD
+        } // SHIELD
+        if others_are_told(entry, shutdown) { // SHIELD
+            let why = if entry.scope.is_some() { // SHIELD
+                "The operation was ended: the Durable Object that started it is stopping" // SHIELD
+            } else { // SHIELD
+                ITS_REQUEST_IS_OVER // SHIELD
+            }; // SHIELD
+            fail_left_operations(tc, entry, why); // SHIELD
+        } // SHIELD
         entry.abandon();
+        turn_watch::charge(&state, &entry.context); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn others_are_told(entry: &InFlight, shutdown: bool) -> bool { // SHIELD
+    match entry.scope { // SHIELD
+        Some(_) => shutdown, // SHIELD
+        None => true, // SHIELD
+    } // SHIELD
+} // SHIELD
+
+const ITS_REQUEST_IS_OVER: &str = "The operation was ended: the request that started it is over"; // SHIELD
+
+fn leave_operations(tc: &mut v8::PinScope, entry: &mut InFlight) { // SHIELD
+    drop(adopt(entry)); // SHIELD
+    if entry.scope.is_none() && (!entry.ops.is_empty() || entry.context.has_handed_ops()) { // SHIELD
+        fail_left_operations(tc, entry, ITS_REQUEST_IS_OVER); // SHIELD
+        ws_capture_flush_touched(tc, &entry.runtime_state);
+    }
+    entry.abandon();
+}
+
+const LAST_ROUNDS: usize = 10; // SHIELD
+
+fn fail_left_operations(tc: &mut v8::PinScope, entry: &mut InFlight, why: &str) { // SHIELD
+    entry.context.end_connections(); // SHIELD
+    let state = entry.runtime_state.clone(); // SHIELD
+    let guard = CurrentGuard::enter(entry.context.clone());
+    let last_turn = turn_watch::LastTurn::enter(&state, Some(&entry.context)); // SHIELD
+    for round in 0.. { // SHIELD
+        for (id, future, lifetime, owner) in asyncrt::drain_spawns() { // SHIELD
+            let neighbour = owner.filter(|owner| { // SHIELD
+                let context = state.io_context(*owner); // SHIELD
+                context.is_some_and(|context| !turn_watch::is_ending(&state, &context)) // SHIELD
+            }); // SHIELD
+            match neighbour { // SHIELD
+                Some(neighbour) => entry.hand_op(neighbour, id, future, lifetime), // SHIELD
+                None => _ = entry.ops.insert(id), // SHIELD
+            } // SHIELD
+        } // SHIELD
+        drop(entry.take_handed_ops()); // SHIELD
+        if entry.ops.is_empty() || round == LAST_ROUNDS { // SHIELD
+            break; // SHIELD
+        } // SHIELD
+        let go_on = |tc: &mut v8::PinScope| { // SHIELD
+            if turn_watch::cut(&state).is_none() { // SHIELD
+                let _ = take_execution_termination(tc); // SHIELD
+            } // SHIELD
+        }; // SHIELD
+        for op in std::mem::take(&mut entry.ops) { // SHIELD
+            resolve_res(tc, op, Err(why.to_string())); // SHIELD
+            go_on(tc); // SHIELD
+        } // SHIELD
+        tc.perform_microtask_checkpoint();
+        go_on(tc);
+    }
+    drop(last_turn); // SHIELD
+    drop(guard);
+}
+
+fn tell_of_its_answer(tc: &mut v8::PinScope, entry: &InFlight) { // SHIELD
+    if entry.reply.is_some() {
+        ring_when_settled(tc, entry, &entry.promise); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn tell_of_its_work(tc: &mut v8::PinScope, entry: &InFlight) { // SHIELD
+    if let Some(background) = &entry.background {
+        ring_when_settled(tc, entry, background); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn ring_when_settled(tc: &mut v8::PinScope, entry: &InFlight, promise: &v8::Global<v8::Promise>) { // SHIELD
+    let promise = v8::Local::new(tc, promise); // SHIELD
+    if promise.state() != v8::PromiseState::Pending { // SHIELD
+        return; // SHIELD
+    } // SHIELD
+    let Some(id) = entry.context.continuation_id() else { // SHIELD
+        return;
+    };
+    let id = v8::BigInt::new_from_u64(tc, id).into(); // SHIELD
+    if let Some(tell) = v8::Function::builder(answer_is_there).data(id).build(tc) { // SHIELD
+        promise.then2(tc, tell, tell); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn answer_is_there( // SHIELD
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = v8::Local::<v8::BigInt>::try_from(args.data()).map(|id| id.u64_value().0); // SHIELD
+    let Some(id) = id.ok().filter(|id| current_context().continuation_id() != Some(*id)) else { // SHIELD
+        return;
+    };
+    if let Some(context) = actor_runtime_state(scope).io_context(id) { // SHIELD
+        context.answered_elsewhere.store(true, Ordering::Release); // SHIELD
+        context.handed_wake.notify_one(); // SHIELD
     }
 }
 
 fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
+    let alarm = matches!(entry.reply, Some(Answer::Alarm(_))); // SHIELD
+    let answering = entry.reply.is_some(); // SHIELD
     if entry.reply.is_some() {
         let promise = v8::Local::new(tc, &entry.promise);
         match promise.state() {
@@ -4519,16 +5425,26 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 let guard = CurrentGuard::enter(entry.context.clone());
                 let reason = reject_reason(tc, promise);
                 entry.settle_alarm(false, true);
-                let _ = end_event_context(tc);
-                entry.context.seal_wait_until();
+                let made = |cell: &str| cell_registry_has(tc, "instances", cell).unwrap_or(false); // SHIELD
+                let leaves = entry.scope.as_deref().is_none_or(made); // SHIELD
+                entry.completed_cell_event = leaves && entry.scope.is_some(); // SHIELD
+                let background = end_event_context(tc).ok().flatten().filter(|_| leaves); // SHIELD
+                entry.background = background.map(|promise| v8::Global::new(tc, promise));
                 if let Some(request_id) = entry.active_request_id {
                     finish_incoming_request(tc, request_id);
                 }
                 drop(guard);
+                if leaves && matches!(entry.reply, Some(Answer::WsMessage(_))) { // SHIELD
+                    ws_capture_release(&entry.context); // SHIELD
+                } // SHIELD
                 entry.fail_in_turn(anyhow!("rejected: {reason}"));
             }
         }
     }
+    if alarm && entry.reply.is_none() { // SHIELD
+        end_workflow_run(entry); // SHIELD
+    } // SHIELD
+    let mut new_work = answering && entry.reply.is_none(); // SHIELD
     if let Some(background) = &entry.background {
         let promise = v8::Local::new(tc, background);
         if !matches!(promise.state(), v8::PromiseState::Pending) {
@@ -4538,7 +5454,20 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
             if !late.is_empty() && entry.background.is_none() {
                 entry.context.seal_wait_until();
             }
-        }
+            new_work = true; // SHIELD
+        } // SHIELD
+    } // SHIELD
+    if new_work { // SHIELD
+        tell_of_its_work(tc, entry); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn end_workflow_run(entry: &InFlight) { // SHIELD
+    let Some(instance) = &entry.context.instance else { // SHIELD
+        return; // SHIELD
+    }; // SHIELD
+    if is_workflow(&instance.scope) { // SHIELD
+        turn_watch::cut_instance(&entry.runtime_state, instance, &turn_watch::Cut::RunOver); // SHIELD
     }
 }
 
@@ -4557,8 +5486,26 @@ fn wait_until_aggregate<'s>(
     all_settled(scope, array.into())?.try_cast().ok()
 }
 
+fn props_value<'s>( // SHIELD
+    scope: &mut v8::PinScope<'s, '_>,
+    props: crate::Props, // SHIELD
+) -> v8::Local<'s, v8::Value> {
+    match props {
+        crate::Props::None => v8::undefined(scope).into(), // SHIELD
+        crate::Props::Cloned(bytes) => bytes_value(scope, bytes), // SHIELD
+        crate::Props::Json(text) => v8::String::new(scope, &text).unwrap().into(), // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn cf_value<'s>(scope: &mut v8::PinScope<'s, '_>, cf: Option<&str>) -> v8::Local<'s, v8::Value> { // SHIELD
+    match cf { // SHIELD
+        None => v8::undefined(scope).into(),
+        Some(json) => v8::String::new(scope, json).unwrap().into(), // SHIELD
+    } // SHIELD
+}
+
 enum FetchTarget<'s> {
-    Default(v8::Local<'s, v8::Function>),
+    Default(v8::Local<'s, v8::Function>, Option<crate::WorkerFetchEntrypoint>), // SHIELD
     Entrypoint(crate::WorkerFetchEntrypoint),
 }
 
@@ -4570,33 +5517,49 @@ fn start_fetch<'s>(
     body: RequestBody,
     headers: &[(String, String)],
     request_id: Option<RequestId>,
-) -> Result<Started<'s>> {
+) -> Result<(v8::Local<'s, v8::Value>, Option<RequestId>)> { // SHIELD
+    let cf = match &target { // SHIELD
+        FetchTarget::Entrypoint(called) | FetchTarget::Default(_, Some(called)) => Some(&*called.cf), // SHIELD
+        FetchTarget::Default(_, None) => None, // SHIELD
+    }; // SHIELD
     let req = match request_id {
-        Some(_) => make_incoming_request(tc, url, method, body, headers),
-        None => make_request(tc, url, method, body, headers),
-    }?;
-    let recv = v8::undefined(tc).into();
+        Some(_) => make_incoming_request(tc, url, method, body, headers, cf), // SHIELD
+        None => make_request(tc, url, method, body, headers, cf), // SHIELD
+    }?; // SHIELD
     let ret = match target {
         FetchTarget::Entrypoint(entrypoint) => {
             let dispatch = internal_function(tc, "__dispatchEntrypointFetch")?;
             let name = v8::String::new(tc, &entrypoint.name).unwrap();
-            let props = bytes_value(tc, entrypoint.props);
+            let props = props_value(tc, entrypoint.props); // SHIELD
             begin_event_context(tc)?;
-            dispatch.call(tc, recv, &[name.into(), req, props])
+            call_handler(tc, dispatch, &[name.into(), req, props]) // SHIELD
         }
-        FetchTarget::Default(fetch) => {
+        FetchTarget::Default(fetch, called) => { // SHIELD
             let env = harness_env(tc)?;
-            let execution_ctx = begin_event_context(tc)?;
-            fetch.call(tc, recv, &[req, env, execution_ctx])
+            let execution_ctx = match called.map(|called| called.props).unwrap_or_default() { // SHIELD
+                crate::Props::None => Ok(begin_event_context(tc)?), // SHIELD
+                props => { // SHIELD
+                    let begin = internal_function(tc, "__beginEventWithProps")?; // SHIELD
+                    let props = props_value(tc, props); // SHIELD
+                    let begun = called_function(tc, begin, &[props]); // SHIELD
+                    if begun.is_err() { // SHIELD
+                        begin_event_context(tc)?;
+                    }
+                    begun
+                }
+            };
+            match execution_ctx { // SHIELD
+                Ok(execution_ctx) => call_handler(tc, fetch, &[req, env, execution_ctx]), // SHIELD
+                Err(thrown) => what_it_threw(tc, thrown), // SHIELD
+            } // SHIELD
+        } // SHIELD
+    }; // SHIELD
+    let ret = match ret { // SHIELD
+        Ok(ret) => ret, // SHIELD
+        Err(error) => {
+            let _ = end_event_context(tc);
+            return Err(error);
         }
-    };
-    let Some(ret) = ret else {
-        let error = take_execution_termination(tc);
-        let _ = end_event_context(tc);
-        return match error {
-            Some(error) => Err(error),
-            None => Ok(Started::Threw),
-        };
     };
     let active_request_id = match request_id {
         Some(request_id)
@@ -4612,21 +5575,66 @@ fn start_fetch<'s>(
             Some(request_id)
         }
         Some(request_id) => {
-            clear_request_cancellation(request_id);
+            clear_callers_cancellation(request_id); // SHIELD
             None
         }
         None => None,
     };
-    Ok(Started::Running(ret, active_request_id))
-}
+    Ok((ret, active_request_id)) // SHIELD
+} // SHIELD
 
-enum Started<'s> {
-    Running(v8::Local<'s, v8::Value>, Option<RequestId>),
-    Threw,
+fn call_handler<'s>( // SHIELD
+    tc: &mut v8::PinScope<'s, '_>,
+    handler: v8::Local<'s, v8::Function>, // SHIELD
+    arguments: &[v8::Local<'s, v8::Value>], // SHIELD
+) -> Result<v8::Local<'s, v8::Value>> {
+    called_function(tc, handler, arguments).or_else(|thrown| what_it_threw(tc, thrown)) // SHIELD
+} // SHIELD
+
+fn called_function<'s>( // SHIELD
+    scope: &mut v8::PinScope<'s, '_>,
+    function: v8::Local<'s, v8::Function>, // SHIELD
+    arguments: &[v8::Local<'s, v8::Value>], // SHIELD
+) -> std::result::Result<v8::Local<'s, v8::Value>, Option<v8::Local<'s, v8::Value>>> {
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    let nothing = v8::undefined(tc).into(); // SHIELD
+    let answer = function.call(tc, nothing, arguments); // SHIELD
+    answer.ok_or_else(|| tc.exception().filter(|_| !tc.has_terminated())) // SHIELD
+} // SHIELD
+
+fn what_it_threw<'s>( // SHIELD
+    tc: &mut v8::PinScope<'s, '_>,
+    thrown: Option<v8::Local<'s, v8::Value>>, // SHIELD
+) -> Result<v8::Local<'s, v8::Value>> {
+    let thrown = thrown.ok_or_else(|| anyhow!("V8 stopped the handler"))?; // SHIELD
+    let resolver = v8::PromiseResolver::new(tc).ok_or_else(|| anyhow!("could not create event promise"))?;
+    resolver.reject(tc, thrown); // SHIELD
+    Ok(resolver.get_promise(tc).into()) // SHIELD
+} // SHIELD
+
+fn was_stopped(tc: &mut v8::PinScope) -> bool { // SHIELD
+    let state = actor_runtime_state(tc);
+    let exits = state.termination.lock().expect("termination lock poisoned").is_some(); // SHIELD
+    exits || turn_watch::cut(&state).is_some() // SHIELD
+} // SHIELD
+
+fn stopped_at_once<'s>(tc: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Promise>> { // SHIELD
+    if !was_stopped(tc) { // SHIELD
+        return None; // SHIELD
+    } // SHIELD
+    tc.cancel_terminate_execution(); // SHIELD
+    Some(v8::PromiseResolver::new(tc)?.get_promise(tc)) // SHIELD
+} // SHIELD
+
+fn run_its_microtasks(tc: &mut v8::PinScope) { // SHIELD
+    if !was_stopped(tc) { // SHIELD
+        tc.perform_microtask_checkpoint();
+    }
 }
 
 #[derive(Default)]
-pub struct BuildWatch {
+pub struct BuildWatch { // SHIELD
     state: Mutex<(Option<v8::IsolateHandle>, bool)>,
 }
 
@@ -4648,11 +5656,25 @@ impl BuildWatch {
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        state.0 = None;
-        state.1
-    }
+        let ran = state.0.take().is_some(); // SHIELD
+        ran && state.1 // SHIELD
+    } // SHIELD
 
-    pub fn stop(&self) -> bool {
+    pub fn stop(self: &Arc<Self>) -> bool { // SHIELD
+        const AGAIN: std::time::Duration = std::time::Duration::from_millis(10); // SHIELD
+        let running = self.terminate(); // SHIELD
+        if running { // SHIELD
+            let watch = self.clone(); // SHIELD
+            let _ = std::thread::Builder::new().spawn(move || { // SHIELD
+                while watch.terminate() { // SHIELD
+                    std::thread::sleep(AGAIN); // SHIELD
+                } // SHIELD
+            }); // SHIELD
+        } // SHIELD
+        running // SHIELD
+    } // SHIELD
+
+    fn terminate(&self) -> bool { // SHIELD
         let mut state = self
             .state
             .lock()
@@ -4681,6 +5703,37 @@ pub fn with_build_watch<T>(watch: Arc<BuildWatch>, build: impl FnOnce() -> T) ->
     build()
 }
 
+#[derive(Debug)]
+pub(crate) struct BuildStopped(&'static str); // SHIELD
+
+impl std::fmt::Display for BuildStopped { // SHIELD
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { // SHIELD
+        write!(out, "refresh build stopped {} its top level ran", self.0) // SHIELD
+    }
+}
+
+impl std::error::Error for BuildStopped {} // SHIELD
+
+const BUILD_BOUND_VARIABLE: &str = "CELLOBJECTS_ENGINE_TEST_BUILD_BOUND_MS"; // SHIELD
+
+pub fn within_build_bound<T>(bound: std::time::Duration, build: impl FnOnce() -> T) -> T { // SHIELD
+    let bound = std::env::var(BUILD_BOUND_VARIABLE) // SHIELD
+        .ok() // SHIELD
+        .and_then(|millis| millis.parse().ok()) // SHIELD
+        .map_or(bound, std::time::Duration::from_millis); // SHIELD
+    let watch = Arc::new(BuildWatch::default()); // SHIELD
+    let timer = { // SHIELD
+        let watch = watch.clone(); // SHIELD
+        tokio::spawn(async move {
+            tokio::time::sleep(bound).await; // SHIELD
+            watch.stop(); // SHIELD
+        }) // SHIELD
+    }; // SHIELD
+    let built = with_build_watch(watch, build); // SHIELD
+    timer.abort(); // SHIELD
+    built // SHIELD
+} // SHIELD
+
 #[cfg(debug_assertions)]
 fn inject_test_load(scope: &mut v8::PinScope) { // SHIELD
     static FILE: std::sync::LazyLock<Option<String>> = // SHIELD
@@ -4698,37 +5751,72 @@ fn settle_isolate_heap(isolate: &mut v8::Isolate) {
     isolate.low_memory_notification();
 }
 
-impl Worker {
+fn settle_first_heap(isolate: &mut v8::Isolate, state: &HeapLimitState, keeps: &str) -> Result<()> { // SHIELD
+    state.end_advance(); // SHIELD
+    settle_isolate_heap(isolate); // SHIELD
+    if memory_share(isolate, state) >= FULL_SHARE { // SHIELD
+        return Err(anyhow!("{} {keeps} too much.", turn_watch::WORKER_MEMORY)); // SHIELD
+    } // SHIELD
+    *state.first.lock().unwrap() = Holds::of(isolate, state); // SHIELD
+    Ok(()) // SHIELD
+} // SHIELD
+
+impl Worker { // SHIELD
     pub fn load_config(config: Arc<WorkerConfig>) -> Result<Worker> {
-        let src = config.src.as_str();
-        let script_name = config.script_name.as_str();
-        let do_classes = config.do_classes.as_slice();
-        let node = config.node.as_str();
-        let compat = config.compat;
-        let params = v8::CreateParams::default().heap_limits(0, v8_heap_limit_bytes());
-        let mut isolate = v8::Isolate::new(params);
-        isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
-        let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
-        let heap_limit_state = Arc::new(HeapLimitState {
-            excessively_exceeded: AtomicBool::new(false),
-            limit: original_heap_limit,
-            last_gc_nudge: Mutex::new(None),
-        });
         let runtime_state = Arc::new(ActorRuntimeState {
+            application: config.application.clone(), // SHIELD
+            grants: config.grants.clone(), // SHIELD
             promises: std::sync::Mutex::new(PromiseMap::new()),
             egress: config.egress.clone(),
             resource_limits: config.resource_limits,
             app_waits: config.app_waits, // SHIELD
             tail_reporting: config.tail_reporting,
-            script_name: script_name.to_string(),
+            script_name: config.script_name.clone(), // SHIELD
             ..Default::default()
         });
+        let watch = BUILD_WATCH.with_borrow(Clone::clone);
+        let loaded = Self::load_with(config, runtime_state.clone(), watch.as_deref()); // SHIELD
+        let stopped = watch.is_some_and(|watch| watch.disarm()); // SHIELD
+        drop(asyncrt::drain_spawns()); // SHIELD
+        if stopped { // SHIELD
+            return Err(BuildStopped("while").into()); // SHIELD
+        } // SHIELD
+        loaded.map_err(|error| { // SHIELD
+            let ended = runtime_state.termination.lock().ok().and_then(|mut ended| ended.take()); // SHIELD
+            ended.map_or(error, |ended| termination_error(ended.error)) // SHIELD
+        }) // SHIELD
+    } // SHIELD
+
+    fn load_with(config: Arc<WorkerConfig>, runtime_state: Arc<ActorRuntimeState>, watch: Option<&BuildWatch>) -> Result<Worker> { // SHIELD
+        let src = config.src.as_str();
+        let script_name = config.script_name.as_str();
+        let do_classes = config.do_classes.as_slice();
+        let node = config.node.as_str();
+        let compat = config.compat;
+        let bytes = array_buffers::Bytes::new(); // SHIELD
+        let params = v8::CreateParams::default()
+            .heap_limits(0, v8_heap_limit_bytes())
+            .array_buffer_allocator(bytes.allocator().make_shared()); // SHIELD
+        let mut isolate = v8::Isolate::new(params);
+        isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
         turn_watch::register(&runtime_state, isolate.thread_safe_handle()); // SHIELD
+        let heap_limit_state = Arc::new(HeapLimitState {
+            excessively_exceeded: AtomicBool::new(false),
+            room: AtomicUsize::new(0), // SHIELD
+            in_advance: AtomicBool::new(false), // SHIELD
+            isolate: ThisIsolate(unsafe { isolate.as_raw_isolate_ptr() }), // SHIELD
+            limit: isolate.get_heap_statistics().heap_size_limit(), // SHIELD
+            bytes, // SHIELD
+            first: Mutex::default(), // SHIELD
+            last_gc_nudge: Mutex::new(None),
+            runtime: runtime_state.clone(), // SHIELD
+            loading: AtomicBool::new(true), // SHIELD
+        }); // SHIELD
         isolate.set_allow_atomics_wait(false); // SHIELD
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
-        isolate.set_slot(heap_limit_state);
+        isolate.set_slot(heap_limit_state.clone()); // SHIELD
         isolate.set_slot(runtime_state.clone());
         isolate.set_slot(Arc::new(ModuleRegistry::default()));
         isolate.set_slot(loader_owner.clone());
@@ -4738,12 +5826,17 @@ impl Worker {
             tree: OnceLock::new(),
         }));
         isolate.add_near_heap_limit_callback(near_heap_limit, heap_limit_state_ptr);
+        let cells = storage::Cells::default().of_isolate(IsolateTurns(Arc::downgrade(&runtime_state))); // SHIELD
+        let held = Held::new(&cells); // SHIELD
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
             let context = v8::Context::new(hs, Default::default());
             let cs = &mut v8::ContextScope::new(hs, context);
             let tc = std::pin::pin!(v8::TryCatch::new(cs));
             let scope = &mut tc.init();
+            if config.grants.is_some() { // SHIELD
+                loader::forbid_new_code(scope, context); // SHIELD
+            } // SHIELD
 
             let arguments = install_ops(scope);
             install_prelude(scope, &arguments)?;
@@ -4762,24 +5855,15 @@ impl Worker {
                 None => return Err(anyhow!("compile: {}", exc!(scope))),
             };
             register_stubs(scope, &config);
-            register_wasm_modules(scope, &config.modules);
+            register_value_modules(scope, &config.modules)?; // SHIELD
             register_loader_modules(scope, &config, module);
             module
                 .instantiate_module(scope, resolve_external)
                 .ok_or_else(|| anyhow!("instantiate: {}", exc!(scope)))?;
-            let watch = BUILD_WATCH.with_borrow(Clone::clone);
-            if watch
-                .as_ref()
-                .is_some_and(|watch| !watch.arm(scope.thread_safe_handle()))
-            {
-                return Err(anyhow!("refresh build stopped before its top level ran"));
-            }
-            let evaluated = module.evaluate(scope);
-            if watch.as_ref().is_some_and(|watch| watch.disarm()) {
-                scope.cancel_terminate_execution();
-                return Err(anyhow!("refresh build stopped while its top level ran"));
-            }
-            let ev = match evaluated {
+            if watch.is_some_and(|watch| !watch.arm(scope.thread_safe_handle())) { // SHIELD
+                return Err(BuildStopped("before").into()); // SHIELD
+            } // SHIELD
+            let ev = match tcp::at_top_level(|| module.evaluate(scope)) { // SHIELD
                 Some(value) => value,
                 None => {
                     if let Some(error) = take_execution_termination(scope) {
@@ -4792,6 +5876,12 @@ impl Worker {
                 return Err(error);
             }
             if let Ok(p) = ev.try_cast::<v8::Promise>() {
+                if p.state() == v8::PromiseState::Pending { // SHIELD
+                    return Err(anyhow!(
+                        "Top-level await in module is unsettled. The top level of a module \
+                         may not wait for the network, storage or a timer." // SHIELD for lines 5881-5882
+                    )); // SHIELD
+                } // SHIELD
                 if p.state() == v8::PromiseState::Rejected {
                     let r = p.result(scope);
                     let stk = r
@@ -4818,8 +5908,8 @@ impl Worker {
                 .get_own_property_names(scope, Default::default())
                 .ok_or_else(|| anyhow!("ns names"))?;
             for index in 0..names.length() {
-                let name = names.get_index(scope, index).unwrap();
-                let value = ns.get(scope, name).unwrap();
+                let name = names.get_index(scope, index).ok_or_else(|| anyhow!("export {index}"))?; // SHIELD
+                let value = ns.get(scope, name).ok_or_else(|| anyhow!("export {index}"))?; // SHIELD
                 if !value.is_object() {
                     return Err(anyhow!(
                         "Uncaught TypeError: Incorrect type for map entry '{}': the \
@@ -4830,7 +5920,7 @@ impl Worker {
             }
 
             for cn in do_classes {
-                if crate::reserved::is_reserved_class(cn) { // SHIELD
+                if RuntimeClass::named(cn).is_some() { // SHIELD
                     continue;
                 }
                 let key = v8::String::new(scope, cn).unwrap();
@@ -4851,17 +5941,14 @@ impl Worker {
             build_env(scope, &config)?;
             inject_routing(scope, node)?;
 
-            let loaded = config.origin == WorkerOrigin::Dynamic;
             let dk = v8::String::new(scope, "default").unwrap();
             let default_value = ns
                 .get(scope, dk.into())
                 .ok_or_else(|| anyhow!("no default export"))?;
             let default = if default_value.is_object() {
                 default_value.to_object(scope).expect("an object")
-            } else if loaded && default_value.is_undefined() {
-                v8::Object::new(scope)
             } else {
-                return Err(anyhow!("default not object"));
+                v8::Object::new(scope)
             };
             let fk = v8::String::new(scope, "fetch").unwrap();
             let fetch_value = default
@@ -4891,7 +5978,7 @@ impl Worker {
                 "queue consumer has no queue handler"
             );
             let f: v8::Local<v8::Function> = if fetch_value.is_function() {
-                fetch_value.try_into().expect("function casts to Function")
+                handler_of(scope, default, fetch_value)? // SHIELD
             } else if default_is_entrypoint && class_fetch {
                 compile_fn(
                     scope,
@@ -4902,17 +5989,22 @@ impl Worker {
                     "the default export is a Durable Object class; export a fetch \
                      handler or a WorkerEntrypoint class as the default"
                 ));
-            } else if config.declares_queue_consumer {
-                compile_fn(scope, "() => new Response('Not found', { status: 404 })")?
             } else if default_is_entrypoint {
                 compile_fn(
                     scope,
                     "(req, env, ctx) => __cellobjects.__dispatchDefaultFetch(req, env, ctx)", // SHIELD
-                )?
-            } else if loaded {
+                )? // SHIELD
+            } else { // SHIELD
+                let exports_a_handler = compile_fn(scope, EXPORTS_A_HANDLER)?; // SHIELD
+                let recv = v8::undefined(scope).into();
+                anyhow::ensure!(
+                    config.grants.is_some() // SHIELD
+                        || exports_a_handler // SHIELD
+                            .call(scope, recv, &[ns.into()]) // SHIELD
+                            .is_some_and(|answer| answer.is_true()), // SHIELD
+                    "it exports nothing that can be called: no handler, no entrypoint, no class" // SHIELD
+                ); // SHIELD
                 compile_fn(scope, NO_FETCH_HANDLER)?
-            } else {
-                return Err(anyhow!("fetch not fn"));
             };
 
             {
@@ -4925,7 +6017,8 @@ impl Worker {
                         .get(scope, sk.into())
                         .filter(|handler| handler.is_function());
                     if let Some(handler) = own {
-                        cell.set(scope, key_.into(), handler);
+                        let handler = handler_of(scope, default, handler)?; // SHIELD
+                        cell.set(scope, key_.into(), handler.into()); // SHIELD
                     } else if default_is_entrypoint {
                         let pk = v8::String::new(scope, "prototype").unwrap();
                         let proto_scheduled = default
@@ -4942,20 +6035,24 @@ impl Worker {
                     }
                 }
             }
+            heap_limit_state.loading.store(false, Ordering::Relaxed); // SHIELD
+            if let Some(error) = take_execution_termination(scope) {
+                return Err(error);
+            }
             (v8::Global::new(scope, context), v8::Global::new(scope, f))
         };
-        settle_isolate_heap(&mut isolate);
-        let isolate_turns = IsolateTurns(Arc::downgrade(&runtime_state)); // SHIELD
+        drop(held);
+        settle_first_heap(&mut isolate, &heap_limit_state, "The first lines of the application keep")?; // SHIELD
         Ok(Worker {
             inner: Some(WorkerIsolate {
                 isolate: unsafe { isolate.try_into_shared() }
                     .unwrap_or_else(|error| panic!("cell isolate cannot be shared: {error}")),
                 runtime_state,
                 realm: Realm { context, fetch },
-                original_heap_limit,
-                compat,
+                heap: heap_limit_state, // SHIELD
+                compat, // SHIELD
                 loader_owner,
-                cells: storage::Cells::default().of_isolate(isolate_turns), // SHIELD
+                cells,
             }),
         })
     }
@@ -4973,10 +6070,108 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
-        watch_what_follows(tc, |tc| adopt_cell(tc, cell, storage, compat))?; // SHIELD
-        storage::alarm_snapshot(cell) // SHIELD
+        let was_open = storage::is_open(cell); // SHIELD
+        let adopted = watch_what_follows(tc, |tc| adopt_cell(tc, cell, storage, compat)) // SHIELD
+            .and_then(|_| storage::alarm_snapshot(cell)); // SHIELD
+        if !was_open && adopted.is_err() { // SHIELD
+            storage::close(cell);
+        }
+        adopted
+    }
+
+    pub(crate) fn look_at_memory(&mut self) -> Memory { // SHIELD
+        let Some(inner) = self.inner.as_ref() else { // SHIELD
+            return Memory::Fine; // SHIELD
+        }; // SHIELD
+        let state = &inner.heap; // SHIELD
+        state.end_advance(); // SHIELD
+        if !state.excessively_exceeded.load(Ordering::Relaxed) && state.room.load(Ordering::Relaxed) == 0 { // SHIELD
+            return Memory::Fine; // SHIELD
+        } // SHIELD
+        if self.is_given_up() { // SHIELD
+            state.give_room_back(); // SHIELD
+            return Memory::Fine; // SHIELD
+        } // SHIELD
+        let (mut locker, _cells) = inner.lock();
+        let collected = memory_share(&mut locker, state) >= FULL_SHARE; // SHIELD
+        if collected { // SHIELD
+            let looks = state.due_for_gc_nudge(); // SHIELD
+            if looks { // SHIELD
+                locker.low_memory_notification();
+                if share_of_bytes(&mut locker, state) >= FULL_SHARE { // SHIELD
+                    v8::scope!(let hs, &mut *locker);
+                    let context = inner.realm(hs).context; // SHIELD
+                    let cs = &mut v8::ContextScope::new(hs, context);
+                    let tc = std::pin::pin!(v8::TryCatch::new(cs));
+                    run_finalizers(&mut tc.init(), &inner.runtime_state); // SHIELD
+                } // SHIELD
+            } // SHIELD
+            let share = memory_share(&mut locker, state); // SHIELD
+            if !looks || share >= FULL_SHARE { // SHIELD
+                set_limit(&mut locker, state, state.limit * 2); // SHIELD
+                return if looks { Memory::Full { most: share >= (MOST_LIMITS / 2) as f64 } } else { Memory::NotLooked }; // SHIELD
+            } // SHIELD
+        } // SHIELD
+        set_limit(&mut locker, state, state.limit); // SHIELD
+        if state.excessively_exceeded.swap(false, Ordering::Relaxed) { // SHIELD
+            tracing::info!(
+                event = "isolate_heap_recovered",
+                limit_bytes = state.limit,
+                collected,
+                "isolate heap fell back under its limit, so it serves again"
+            );
+        }
+        Memory::Fine // SHIELD
     } // SHIELD
 
+    pub(crate) fn give_up(&self) { // SHIELD
+        if let Some(inner) = self.inner.as_ref() { // SHIELD
+            let (mut locker, _cells) = inner.lock();
+            let holds = Holds::of(&mut locker, &inner.heap); // SHIELD
+            drop(locker); // SHIELD
+            turn_watch::give_up(&inner.runtime_state, holds); // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    pub(crate) fn is_given_up(&self) -> bool { // SHIELD
+        self.inner.as_ref().is_some_and(|inner| turn_watch::is_given_up(&inner.runtime_state)) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn has_events(&self) -> bool { // SHIELD
+        self.inner.as_ref().is_some_and(|inner| turn_watch::has_events(&inner.runtime_state)) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn make_way_for(&mut self, mut fresh: Worker) -> Worker { // SHIELD
+        let handed = self.in_realm(|tc| { // SHIELD
+            for scope in turn_watch::open_scopes(&actor_runtime_state(tc)) { // SHIELD
+                end_cut_instance(tc, &scope); // SHIELD
+            } // SHIELD
+            storage::hand_over() // SHIELD
+        }); // SHIELD
+        fresh.in_realm(|tc| { // SHIELD
+            for cell in storage::take_over(handed) { // SHIELD
+                if let Err(error) = take_over_cell(tc, &cell) { // SHIELD
+                    tracing::error!(event = "cell_not_adopted", scope = %cell, error = %format!("{error:#}"), "a cell lost its name in a new isolate"); // SHIELD
+                } // SHIELD
+            } // SHIELD
+        }); // SHIELD
+        std::mem::replace(self, fresh) // SHIELD
+    } // SHIELD
+
+    fn in_realm<T>(&mut self, work: impl FnOnce(&mut v8::PinScope) -> T) -> T { // SHIELD
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        work(&mut tc.init()) // SHIELD
+    } // SHIELD
+
+    pub fn turns(&self) -> IsolateTurns { // SHIELD
+        let inner = self.inner.as_ref().expect("live worker isolate"); // SHIELD
+        IsolateTurns(Arc::downgrade(&inner.runtime_state)) // SHIELD
+    } // SHIELD
 
     pub fn app_waits(&self) -> crate::AppWaits { // SHIELD
         self.inner // SHIELD
@@ -4989,6 +6184,22 @@ impl Worker {
     pub fn cell_closing_position(&mut self, cell: &str) -> Option<u64> { // SHIELD
         let (_locker, _cells) = self.lock();
         storage::closing_position(cell) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn collect_for_places(&mut self) { // SHIELD
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        if loader::collect_for_places(tc) { // SHIELD
+            run_finalizers(tc, &inner.runtime_state); // SHIELD
+        } // SHIELD
     }
 
     pub(crate) fn settle_heap(&mut self) {
@@ -4996,51 +6207,43 @@ impl Worker {
         settle_isolate_heap(&mut locker);
     }
 
+    pub(crate) fn settle_started_heap(&mut self) -> Result<()> { // SHIELD
+        let inner = self.inner.as_ref().expect("live worker isolate");
+        let (mut locker, _cells) = inner.lock();
+        settle_first_heap(&mut locker, &inner.heap, "isolateStart keeps") // SHIELD
+    }
+
     fn own_embedded_cell(
         &mut self,
         cell: &str,
         parent: &storage::StorageIdentity,
-        name: &str,
-        id_sc: Vec<u8>,
-        props_sc: Vec<u8>,
-        file: (std::path::PathBuf, bool),
+        startup: EmbeddedStartup,
     ) -> Result<u64> {
         let compat = self.inner.as_ref().expect("live worker isolate").compat;
         let (mut locker, _cells) = self.lock();
-        if let Some(opening) = storage::facet_opening(cell) {
-            storage::refresh_embedded_root(cell, parent);
-            return Ok(opening);
-        }
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
-        let (path, restored) = file;
-        adopt_embedded_cell(
-            tc,
-            cell,
-            parent,
-            name,
-            EmbeddedStartup {
-                id_sc,
-                props_sc,
-                path,
-                restored,
-            },
-            compat,
-        )?;
+        if let Err(error) = adopt_embedded_cell(tc, cell, parent, startup, compat) { // SHIELD
+            storage::close(cell);
+            return Err(error);
+        }
         storage::facet_opening(cell).context("the facet opened without an embedded backing")
     }
 
-    fn close_facet_tree(
-        &mut self,
-        cell: &str,
-        root: &str,
-        facet_path: &[String],
-    ) -> (Vec<String>, Result<()>) {
-        let compat = self.inner.as_ref().expect("live worker isolate").compat;
+    fn close_facet(&mut self, scope: &str) -> Result<()> { // SHIELD
+        let released = self.own_cell(scope, None); // SHIELD
+        if released.is_err() { // SHIELD
+            let (_locker, _cells) = self.lock();
+            storage::close(scope); // SHIELD
+        } // SHIELD
+        released.map(drop) // SHIELD
+    } // SHIELD
+
+    fn end_facet(&mut self, scope: &str, cut: &turn_watch::Cut) { // SHIELD
         let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs);
@@ -5048,19 +6251,12 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
-        let mut closed = storage::embedded_facets_below(root, facet_path);
-        closed.push(cell.to_string());
-        let mut outcome = Ok(());
-        for scope in &closed {
-            if let Err(error) = watch_what_follows(tc, |tc| adopt_cell(tc, scope, None, compat)) { // SHIELD
-                outcome = outcome.and(Err(error));
-            }
-        }
-        (closed, outcome)
-    }
+        let state = actor_runtime_state(tc);
+        watch_what_follows(tc, |tc| end_facet(tc, &state, scope, cut)); // SHIELD
+    } // SHIELD
 
-    pub fn take_alarm_moves(
-        &mut self,
+    pub fn take_alarm_moves( // SHIELD
+        &mut self, // SHIELD
     ) -> Vec<(String, cellobjects_engine_logic::wake::AlarmSnapshot)> { // SHIELD
         let Some(inner) = self.inner.as_mut() else {
             return Vec::new();
@@ -5074,7 +6270,6 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
-        inner.recover_heap(&mut locker);
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -5084,35 +6279,30 @@ impl Worker {
 
         let event_time = advance_io_time(tc);
         let turn = turn_watch::enter(&inner.runtime_state); // SHIELD
+        let _section = sections::enter(job.scope(), job.section()); // SHIELD
         let begun = begin_cell(tc, job, event_time);
         let out = match begun {
             Begun::Running(mut entry) => {
                 let previous_io_context = install_io_context(tc, &entry.context);
                 let ops = finish_turn(tc, &mut entry);
+                tell_of_its_answer(tc, &entry); // SHIELD
                 restore_io_context(tc, previous_io_context);
                 (Some(*entry), ops)
             }
-            Begun::Threw(failure) => {
-                let BegunFailure { answer, .. } = *failure;
-                answer.fail(
-                    take_execution_termination(tc)
-                        .unwrap_or_else(|| anyhow!("cell event threw: {}", exc!(tc))),
-                );
-                (None, Vec::new())
-            }
             Begun::Nothing => (None, Vec::new()),
         };
-        drop(turn);
+        turn.end(tc); // SHIELD
         out
     }
 
     pub fn turn_poll(&mut self, entry: &mut InFlight) -> Vec<Op> {
-        let Some(inner) = self.inner.as_mut() else {
-            return Vec::new();
-        };
         if sections::holds_back(entry) { // SHIELD
             return Vec::new();
         }
+        entry.context.answered_elsewhere.store(false, Ordering::Release); // SHIELD
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
         let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
@@ -5125,7 +6315,7 @@ impl Worker {
         let turn = turn_watch::enter(&inner.runtime_state); // SHIELD
         turn_watch::charge(&inner.runtime_state, &entry.context); // SHIELD
         let ops = finish_turn(tc, entry);
-        drop(turn);
+        turn.end(tc); // SHIELD
         restore_io_context(tc, previous_io_context);
         ops
     }
@@ -5134,8 +6324,7 @@ impl Worker {
         let Some(inner) = self.inner.as_mut() else {
             return;
         };
-        let instance = entry.context.instance.as_ref(); // SHIELD
-        let Some(cut) = instance.and_then(|instance| instance.cut().cloned()) else { // SHIELD
+        let Some(cut) = entry.cut_from_outside() else { // SHIELD
             return;
         };
         let (mut locker, _cells) = inner.lock();
@@ -5155,6 +6344,9 @@ impl Worker {
         if sections::holds_back(entry) { // SHIELD
             return Vec::new();
         }
+        if entry.context.has_handed_ops() { // SHIELD
+            return Vec::new();
+        }
         let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
@@ -5167,39 +6359,39 @@ impl Worker {
         let turn = turn_watch::enter(&inner.runtime_state); // SHIELD
         turn_watch::charge(&inner.runtime_state, &entry.context); // SHIELD
         let ids = entry.context.take_pending_events();
-        let called = (|| {
-            let function = internal_function(tc, "__cancelPendingEvents").ok()?;
-            let values = ids
-                .iter()
-                .map(|id| v8::Number::new(tc, *id as f64).into())
-                .collect::<Vec<v8::Local<v8::Value>>>();
-            let values = v8::Array::new_with_elements(tc, &values);
-            let receiver = v8::undefined(tc).into();
-            function.call(tc, receiver, &[values.into()])
-        })();
-        if called.is_none() {
+        let ids = ids
+            .iter()
+            .map(|id| v8::Number::new(tc, *id as f64).into())
+            .collect::<Vec<v8::Local<v8::Value>>>();
+        let ids = v8::Array::new_with_elements(tc, &ids); // SHIELD
+        if call_whole(tc, "__cancelPendingEvents", &[ids.into()]).is_none() { // SHIELD
             entry.fail_in_turn(anyhow!("pending-event cancellation threw"));
         }
         let ops = finish_turn(tc, entry);
-        drop(turn);
+        turn.end(tc); // SHIELD
         restore_io_context(tc, previous_io_context);
         ops
     }
 
-    pub fn turn_finish_alarm(&mut self, entry: &mut InFlight) -> Option<Result<Option<u64>>> { // SHIELD
+    pub fn turn_finish_alarm(&mut self, entry: &mut InFlight) {
         debug_assert!(
             self.inner.is_some(),
             "the final alarm turn runs on a live worker"
         );
         let Some(inner) = self.inner.as_mut() else {
-            return Some(Ok(None)); // SHIELD
-        }; // SHIELD
+            return;
+        };
         if sections::holds_back(entry) { // SHIELD
-            return None; // SHIELD
+            return; // SHIELD
         } // SHIELD
         let (_locker, _cells) = inner.lock();
         entry.settle_alarm(false, false);
-        Some(entry.write_delta()) // SHIELD
+        if let Some((reply, error)) = entry.failed_alarm.take() { // SHIELD
+            let _ = reply.send(Err(match entry.write_delta() { // SHIELD
+                Ok(write) => fail_in_turn_error(error, (write, None)), // SHIELD
+                Err(sample) => sample.context(AlarmUnread), // SHIELD
+            })); // SHIELD
+        } // SHIELD
     } // SHIELD
 } // SHIELD
 
@@ -5241,7 +6433,7 @@ fn traced_native_caller(scope: &mut v8::PinScope) -> Option<u128> { // SHIELD
 }
 
 macro_rules! ops {
-    ($names:ident, $install:ident, $($name:literal => $op:path),* $(,)?) => {
+    ($names:ident, $install:ident, $($name:literal => $does:ident $op:path),* $(,)?) => { // SHIELD
         const $names: &[&str] = &[$($name),*];
         fn $install<'s>(
             scope: &mut v8::PinScope<'s, '_>,
@@ -5253,8 +6445,8 @@ macro_rules! ops {
                     args: v8::FunctionCallbackArguments<'s>,
                     rv: v8::ReturnValue<'s, v8::Value>,
                 ) {
-                    const CLOSES: bool = closes_with_instance($name); // SHIELD
-                    if CLOSES && refused_after_cut(scope, $name) { // SHIELD
+                    const CLOSES: bool = Does::$does.closes_with_instance(); // SHIELD
+                    if CLOSES && refused(scope, $name, &args) { // SHIELD
                         return;
                     }
                     let before = asyncrt::spawn_count();
@@ -5263,9 +6455,7 @@ macro_rules! ops {
                         if let Some(caller) = traced_native_caller(scope) { // SHIELD
                             asyncrt::trace_host_spawns(before, caller, $name); // SHIELD
                         } // SHIELD
-                        if let Some(owner) = operation_continuation_id(scope) {
-                            asyncrt::attribute_spawns(before, owner);
-                        }
+                        attribute_operations(scope, before); // SHIELD
                     }
                 }
                 functions.push(v8::Function::new(scope, attributed).unwrap());
@@ -5274,35 +6464,45 @@ macro_rules! ops {
     };
 }
 
-const fn closes_with_instance(name: &str) -> bool { // SHIELD
-    let name = name.as_bytes(); // SHIELD
-    const fn begins(name: &[u8], prefix: &[u8]) -> bool { // SHIELD
-        let mut at = 0; // SHIELD
-        while at < prefix.len() { // SHIELD
-            if at >= name.len() || name[at] != prefix[at] { // SHIELD
-                return false;
-            }
-            at += 1;
-        }
-        true
-    }
-    (begins(name, b"__storage_") && !begins(name, b"__storage_cancel_pending_puts")) // SHIELD
-        || (begins(name, b"__sql_") && !begins(name, b"__sql_cursor_close")) // SHIELD
-        || begins(name, b"__alarm_") // SHIELD
-        || begins(name, b"__d1_run") // SHIELD
+#[derive(Clone, Copy)]
+enum Does {
+    Stores,
+    Sends,
+    Enters,
+    Starts,
+    Reads,
+    Calculates,
+    Ends,
+    Counts,
+    Unserved,
+}
+
+impl Does {
+    const fn closes_with_instance(self) -> bool { // SHIELD
+        matches!(self, Self::Stores | Self::Sends | Self::Enters) // SHIELD
+    } // SHIELD
 } // SHIELD
 
-fn refused_after_cut(scope: &mut v8::PinScope, name: &str) -> bool { // SHIELD
+fn refused(scope: &mut v8::PinScope, name: &str, args: &v8::FunctionCallbackArguments) -> bool { // SHIELD
     let state = actor_runtime_state(scope);
-    let closed = turn_watch::storage_closed(&state, || { // SHIELD
-        let id = reaction_continuation_id(scope); // SHIELD
-        id.and_then(|id| state.io_context(id)).or_else(|| Some(current_context())) // SHIELD
-    }); // SHIELD
-    if closed { // SHIELD
+    let acts_for = || match current_reaction_io_context(scope) { // SHIELD
+        Some(context) => context.instance.clone(), // SHIELD
+        None => turn_watch::open_instance(&state, &args.get(0).to_rust_string_lossy(scope)) // SHIELD
+            .or_else(|| current_context().instance.clone()), // SHIELD
+    }; // SHIELD
+    let Some(why) = turn_watch::refusal(&state, acts_for) else { // SHIELD
+        return false;
+    };
+    if name == "__storage_transaction_control" && args.get(1).to_rust_string_lossy(scope).starts_with("rollback") { // SHIELD
+        return false;
+    }
+    if why == STOPPING { // SHIELD
+        loader_throw(scope, why); // SHIELD
+    } else { // SHIELD
         let operation = name.trim_start_matches("__").replace("__", "."); // SHIELD
-        storage_ops::throw_storage_error(scope, &operation, ENDED_INSTANCE_BLOCK); // SHIELD
+        storage_ops::throw_storage_error(scope, &operation, why); // SHIELD
     } // SHIELD
-    closed // SHIELD
+    true // SHIELD
 }
 
 pub(super) struct InternalArguments<'s> {
@@ -5340,6 +6540,7 @@ fn install_ops<'s>(scope: &mut v8::PinScope<'s, '_>) -> InternalArguments<'s> {
     let internals = v8::Object::new(scope);
     let mut functions = Vec::new();
     install_op_functions(scope, &mut functions);
+    loader::withhold_functions(scope, &mut functions); // SHIELD
     let mut functions = functions.into_iter();
     let arguments = InternalArguments::new(scope, internals, |scope, key| {
         let function = functions.next().expect("one function per op name");
@@ -5428,208 +6629,218 @@ pub(super) fn run_internal_snippet<'s>(
 }
 
 ops! { OP_NAMES, install_op_functions,
-        "__heap_limit_excessively_exceeded" =>
-            op_heap_limit_excessively_exceeded,
-        "__heap_over_admission_share" => op_heap_over_admission_share,
-        "__ws_send" => websocket::op_ws_send,
-        "__ws_send_binary" => websocket::op_ws_send_binary,
-        "__ws_close" => websocket::op_ws_close,
-        "__ws_ended" => websocket::op_ws_ended, // SHIELD
-        "__ws_alloc" => websocket::op_ws_alloc,
-        "__ws_prepare_worker_handoff" => websocket::op_ws_prepare_worker_handoff,
-        "__ws_accept" => websocket::op_ws_accept,
-        "__ws_accept_regular" => websocket::op_ws_accept_regular,
-        "__ws_list" => websocket::op_ws_list,
-        "__ws_attachment_set" => websocket::op_ws_attachment_set,
-        "__ws_auto_response_set" => websocket::op_ws_auto_response_set,
-        "__ws_auto_response_get" => websocket::op_ws_auto_response_get,
-        "__ws_auto_response_ts" => websocket::op_ws_auto_response_ts,
-        "__ws_connect" => websocket::op_ws_connect,
-        "__ws_dial_scope" => websocket::op_ws_dial_scope, // SHIELD
-        "__ws_check_owner" => websocket::op_ws_check_owner, // SHIELD
-        "__ws_request_context" => websocket::op_ws_request_context, // SHIELD
-        "__ws_bind_target" => websocket::op_ws_bind_target,
-        "__ws_next" => websocket::op_ws_next,
-        "__ws_upgrade" => websocket::op_ws_upgrade,
-        "__hr_create" => html_rewriter::op_hr_create,
-        "__hr_write" => html_rewriter::op_hr_write,
-        "__hr_end" => html_rewriter::op_hr_end,
-        "__hr_cmd" => html_rewriter::op_hr_cmd,
-        "__hr_event" => html_rewriter::op_hr_event,
-        "__hr_take" => html_rewriter::op_hr_take,
-        "__hr_free" => html_rewriter::op_hr_free,
-        "__tcp_connect" => tcp::op_tcp_connect,
-        "__tcp_read" => tcp::op_tcp_closed, // SHIELD
-        "__tcp_write" => tcp::op_tcp_write,
-        "__tcp_shutdown" => tcp::op_tcp_closed, // SHIELD
-        "__tcp_close" => tcp::op_tcp_close,
-        "__tcp_starttls" => tcp::op_tcp_starttls,
-        "__container_running" => container::op_container_running,
-        "__container_address" => container::op_container_address,
-        "__container_start" => container::op_container_no_container, // SHIELD
-        "__container_monitor" => container::op_container_no_container, // SHIELD
-        "__container_destroy" => container::op_container_no_container, // SHIELD
-        "__container_signal" => container::op_container_no_container, // SHIELD
-        "__container_inactivity" => container::op_container_no_container, // SHIELD
-        "__container_exec" => container::op_container_no_container, // SHIELD
-        "__container_exec_read" => container::op_container_process_closed, // SHIELD
-        "__container_exec_write" => container::op_container_process_closed, // SHIELD
-        "__container_exec_close" => container::op_container_process_closed, // SHIELD
-        "__container_exec_wait" => container::op_container_process_closed, // SHIELD
-        "__container_exec_kill" => container::op_container_process_closed, // SHIELD
-        "__container_exec_drop" => container::op_container_exec_drop,
-        "__storage_get" => storage_ops::op_storage_get,
-        "__storage_get_many" => storage_ops::op_storage_get_many,
-        "__sql_ingest" => storage_ops::op_sql_ingest,
-        "__sql_cursor_start" => storage_ops::op_sql_cursor_start,
-        "__sql_cursor_next" => storage_ops::op_sql_cursor_next,
-        "__sql_cursor_close" => storage_ops::op_sql_cursor_close,
-        "__sql_database_size" => storage_ops::op_sql_database_size,
-        "__d1_run" => storage_ops::op_d1_run,
-        "__storage_transaction_control" => storage_ops::op_storage_transaction_control,
-        "__transaction_sync" => storage_ops::op_transaction_sync, // SHIELD
-        "__log" => op_log,
-        "__storage_put" => storage_ops::op_storage_put,
-        "__storage_put_many" => storage_ops::op_storage_put_many,
-        "__storage_queue_put" => storage_ops::op_storage_queue_put,
-        "__storage_queue_put_many" => storage_ops::op_storage_queue_put_many,
-        "__storage_put_serialized" => storage_ops::op_storage_put_serialized,
-        "__storage_queue_put_serialized" => storage_ops::op_storage_queue_put_serialized,
-        "__storage_flush_pending_puts" => storage_ops::op_storage_flush_pending_puts,
-        "__storage_sync" => storage_ops::op_storage_sync,
-        "__storage_cancel_pending_puts" => storage_ops::op_storage_cancel_pending_puts,
-        "__actor_abort" => op_actor_abort,
-        "__instance_reset" => op_instance_reset, // SHIELD
-        "__instance_open" => op_instance_open, // SHIELD
-        "__invocation_begin" => op_invocation_begin, // SHIELD
-        "__cron_plan" => op_cron_plan,
-        "__kv_blob" => op_kv_blob,
-        "__process_exit" => op_process_exit,
-        "__storage_delete" => storage_ops::op_storage_delete,
-        "__storage_delete_many" => storage_ops::op_storage_delete_many,
-        "__storage_list" => storage_ops::op_storage_list,
-        "__storage_sync_list_start" => storage_ops::op_storage_sync_list_start,
-        "__storage_sync_list_next" => storage_ops::op_storage_sync_list_next,
-        "__storage_delete_all" => storage_ops::op_storage_delete_all,
-        "$$urlParse" => op_url_parse,
-        "$$urlPatternParse" => op_urlpattern_parse,
-        "$$urlPatternMatchInput" => op_urlpattern_match_input,
-        "$$atob" => op_atob,
-        "$$btoa" => op_btoa,
-        "$$textDecoderLabel" => op_text_decoder_label,
-        "$$textDecoderNew" => op_text_decoder_new,
-        "$$textDecoderDecode" => op_text_decoder_decode,
-        "$$textDecoderDecodeOnce" => op_text_decoder_decode_once,
-        "$$textDecoderFree" => op_text_decoder_free,
-        "__alarm_set" => op_alarm_set,
-        "__queue_alarm_set_wait" => op_queue_alarm_set_wait,
-        "__host_request_token" => op_host_request_token, // SHIELD
-        "__alarm_get" => op_alarm_get,
-        "__alarm_delete" => op_alarm_delete,
-        "__loader_load" => op_loader_load,
-        "__loader_fetch" => op_loader_fetch,
-        "__loader_rpc" => op_loader_rpc,
-        "__loader_drop" => op_loader_drop,
-        "__facet_fetch" => op_facet_fetch,
-        "__facet_rpc" => op_facet_rpc,
-        "__facet_abort" => op_facet_abort,
-        "__facet_delete" => op_facet_delete,
-        "__do_call" => op_do_call,
-        "__svc_call" => op_svc_call,
-        "__svc_call_cancellable" => op_svc_call_cancellable,
-        "__svc_rpc" => op_svc_rpc,
-        "__queue_dispatch" => op_queue_dispatch,
-        "__queue_policy" => op_queue_policy,
-        "__do_call_cancellable" => op_do_call_cancellable,
-        "__do_call_cancel" => op_do_call_cancel,
-        "__rpc_signal_new" => op_rpc_signal_new,
-        "__rpc_signal_abort" => op_rpc_signal_abort,
-        "__rpc_signal_release" => op_rpc_signal_release,
-        "__rpc_signal_poll" => op_rpc_signal_poll,
-        "__rpc_signal_wait" => op_rpc_signal_wait,
-        "__rpc_signal_unsubscribe" => op_rpc_signal_unsubscribe,
-        "__do_id" => op_do_id,
-        "__rpc_call" => op_rpc_call,
-        "__sc_encode" => storage_ops::op_sc_encode,
-        "__sc_decode" => storage_ops::op_sc_decode,
-        "__structured_clone" => storage_ops::op_structured_clone,
-        "__op_fetch" => op_fetch,
-        "__r2_head" => r2_ops::op_r2_head,
-        "__r2_get" => r2_ops::op_r2_get,
-        "__r2_put" => r2_ops::op_r2_put,
-        "__r2_put_begin" => r2_ops::op_r2_put_begin,
-        "__r2_put_chunk" => r2_ops::op_r2_put_chunk,
-        "__r2_put_end" => r2_ops::op_r2_put_end,
-        "__r2_delete" => r2_ops::op_r2_delete,
-        "__r2_list" => r2_ops::op_r2_list,
-        "__r2_mp_begin" => r2_ops::op_r2_mp_begin,
-        "__r2_mp_resume" => r2_ops::op_r2_mp_resume,
-        "__r2_mp_part" => r2_ops::op_r2_mp_part,
-        "__r2_mp_complete" => r2_ops::op_r2_mp_complete,
-        "__r2_mp_abort" => r2_ops::op_r2_mp_abort,
-        "__r2_remote_open" => r2_ops::op_r2_remote_open, // SHIELD
-        "__asset_fetch" => op_asset_fetch,
-        "__http_stream_read" => op_http_stream_read,
-        "__http_stream_cancel" => op_http_stream_cancel,
-        "__http_stream_tee" => op_http_stream_tee,
-        "__response_stream_create" => op_response_stream_create,
-        "__response_stream_write" => op_response_stream_write,
-        "__response_stream_closed" => op_response_stream_closed,
-        "__response_stream_close" => op_response_stream_close,
-        "__request_stream_create" => op_request_stream_create, // SHIELD
-        "__request_stream_write" => op_request_stream_write, // SHIELD
-        "__op_timer" => op_timer,
-        "__op_timer_unrefed" => op_timer_unrefed, // SHIELD
-        "__isolate_condemn" => op_isolate_condemn,
-        "__timer_alloc" => op_timer_alloc,
-        "__io_context_id" => op_io_context_id,
-        "__with_input_gate_context" => op_with_input_gate_context,
-        "__with_origin_context" => op_with_origin_context, // SHIELD
-        "__origin_lives" => op_origin_lives, // SHIELD
-        "__hold_origin" => op_hold_origin, // SHIELD
-        "__release_origin" => op_release_origin, // SHIELD
-        "__gate_acquire" => op_gate_acquire,
-        "__gate_wait" => op_gate_wait,
-        "__gate_waits_for_others" => op_gate_waits_for_others, // SHIELD
-        "__gate_outermost" => op_gate_outermost, // SHIELD
-        "__gate_release" => op_gate_release,
-        "__gate_stands" => op_gate_stands, // SHIELD
-        "__gate_section" => op_gate_section, // SHIELD
-        "__hangup_held" => op_hangup_held, // SHIELD
-        "__timer_cancel" => op_timer_cancel,
-        "__crypto_operation" => crypto::op_crypto_operation,
-        "$$randomValues" => crypto::op_webcrypto_random,
-        "$$digest" => crypto::op_webcrypto_digest,
-        "$$hmacSign" => crypto::op_webcrypto_hmac_sign,
-        "$$hmacVerify" => crypto::op_webcrypto_hmac_verify,
-        "$$aesEncrypt" => crypto::op_webcrypto_aes_encrypt,
-        "$$aesDecrypt" => crypto::op_webcrypto_aes_decrypt,
-        "$$pbkdf2" => crypto::op_node_pbkdf2,
-        "$$hkdf" => crypto::op_node_hkdf,
-        "$$timingSafeEqual" => crypto::op_timing_safe_equal,
-        "__event_begin" => op_event_begin,
-        "__event_end" => op_event_end,
-        "__pending_event_begin" => op_pending_event_begin,
-        "__pending_event_end" => op_pending_event_end,
-        "__vfs_mkdir" => op_vfs_mkdir,
-        "__vfs_read_file" => op_vfs_read_file,
-        "__vfs_stat" => op_vfs_stat,
-        "__wait_until" => op_wait_until,
-        "__wait_until_active" => op_wait_until_active,
-        "__event_depth" => op_event_depth,
-        "__als_get" => op_als_get,
-        "__als_set" => op_als_set,
-        "__util_type_flags" => op_util_type_flags,
-        "__util_constructor_name" => op_util_constructor_name,
-        "__util_proxy_details" => op_util_proxy_details,
-        "__util_promise_details" => op_util_promise_details,
-        "__util_preview_entries" => op_util_preview_entries,
-        "__builtin_module" => op_builtin_module,
-        "__zlib" => zlib::op_zlib,
-        "__zlib_stream_new" => zlib::op_zlib_stream_new,
-        "__zlib_stream_push" => zlib::op_zlib_stream_push,
-        "__zlib_stream_end" => zlib::op_zlib_stream_end,
-        "__zlib_stream_drop" => zlib::op_zlib_stream_drop,
+        "__json_cut" => Calculates op_json_cut, // SHIELD
+        "__json_plain_names" => Calculates op_json_plain_names, // SHIELD
+        "__json_piece" => Calculates op_json_piece, // SHIELD
+        "__ws_send" => Sends websocket::op_ws_send, // SHIELD
+        "__ws_send_binary" => Sends websocket::op_ws_send_binary, // SHIELD
+        "__ws_close" => Sends websocket::op_ws_close, // SHIELD
+        "__ws_ended" => Ends websocket::op_ws_ended, // SHIELD
+        "__ws_alloc" => Counts websocket::op_ws_alloc, // SHIELD
+        "__ws_prepare_worker_handoff" => Counts websocket::op_ws_prepare_worker_handoff, // SHIELD
+        "__ws_accept" => Sends websocket::op_ws_accept, // SHIELD
+        "__ws_accept_regular" => Sends websocket::op_ws_accept_regular, // SHIELD
+        "__ws_list" => Reads websocket::op_ws_list, // SHIELD
+        "__ws_attachment_set" => Sends websocket::op_ws_attachment_set, // SHIELD
+        "__ws_auto_response_set" => Sends websocket::op_ws_auto_response_set, // SHIELD
+        "__ws_auto_response_get" => Reads websocket::op_ws_auto_response_get, // SHIELD
+        "__ws_auto_response_ts" => Reads websocket::op_ws_auto_response_ts, // SHIELD
+        "__ws_connect" => Starts websocket::op_ws_connect, // SHIELD
+        "__ws_dial_scope" => Reads websocket::op_ws_dial_scope, // SHIELD
+        "__ws_check_owner" => Reads websocket::op_ws_check_owner, // SHIELD
+        "__ws_request_context" => Reads websocket::op_ws_request_context, // SHIELD
+        "__ws_bind_target" => Sends websocket::op_ws_bind_target, // SHIELD
+        "__ws_next" => Starts websocket::op_ws_next, // SHIELD
+        "__ws_upgrade" => Starts websocket::op_ws_upgrade, // SHIELD
+        "__hr_create" => Calculates html_rewriter::op_hr_create, // SHIELD
+        "__hr_write" => Calculates html_rewriter::op_hr_write, // SHIELD
+        "__hr_end" => Calculates html_rewriter::op_hr_end, // SHIELD
+        "__hr_cmd" => Calculates html_rewriter::op_hr_cmd, // SHIELD
+        "__hr_event" => Starts html_rewriter::op_hr_event, // SHIELD
+        "__hr_take" => Calculates html_rewriter::op_hr_take, // SHIELD
+        "__hr_free" => Calculates html_rewriter::op_hr_free, // SHIELD
+        "__tcp_connect" => Sends tcp::op_tcp_connect, // SHIELD
+        "__tcp_read" => Starts tcp::op_tcp_read, // SHIELD
+        "__tcp_write" => Sends tcp::op_tcp_write, // SHIELD
+        "__tcp_end" => Sends tcp::op_tcp_end, // SHIELD
+        "__tcp_starttls" => Sends tcp::op_tcp_starttls, // SHIELD
+        "__tcp_closed" => Starts tcp::op_tcp_closed, // SHIELD
+        "__tcp_cancel" => Ends tcp::op_tcp_cancel, // SHIELD
+        "__tcp_abort" => Ends tcp::op_tcp_abort, // SHIELD
+        "__tcp_refusal" => Reads tcp::op_tcp_refusal, // SHIELD
+        "__tcp_let_go" => Ends tcp::op_tcp_let_go, // SHIELD
+        "__container_running" => Reads container::op_container_running, // SHIELD
+        "__container_address" => Reads container::op_container_address, // SHIELD
+        "__container_start" => Unserved container::op_container_no_container, // SHIELD
+        "__container_monitor" => Unserved container::op_container_no_container, // SHIELD
+        "__container_destroy" => Unserved container::op_container_no_container, // SHIELD
+        "__container_signal" => Unserved container::op_container_no_container, // SHIELD
+        "__container_inactivity" => Unserved container::op_container_no_container, // SHIELD
+        "__container_exec" => Unserved container::op_container_no_container, // SHIELD
+        "__container_exec_read" => Unserved container::op_container_process_closed, // SHIELD
+        "__container_exec_write" => Unserved container::op_container_process_closed, // SHIELD
+        "__container_exec_close" => Unserved container::op_container_process_closed, // SHIELD
+        "__container_exec_wait" => Unserved container::op_container_process_closed, // SHIELD
+        "__container_exec_kill" => Unserved container::op_container_process_closed, // SHIELD
+        "__container_exec_drop" => Unserved container::op_container_exec_drop, // SHIELD
+        "__storage_get" => Stores storage_ops::op_storage_get, // SHIELD
+        "__storage_get_many" => Stores storage_ops::op_storage_get_many, // SHIELD
+        "__sql_ingest" => Stores storage_ops::op_sql_ingest, // SHIELD
+        "__sql_cursor_start" => Stores storage_ops::op_sql_cursor_start, // SHIELD
+        "__sql_cursor_next" => Stores storage_ops::op_sql_cursor_next, // SHIELD
+        "__sql_cursor_close" => Ends storage_ops::op_sql_cursor_close, // SHIELD
+        "__sql_database_size" => Stores storage_ops::op_sql_database_size, // SHIELD
+        "__d1_run" => Stores storage_ops::op_d1_run, // SHIELD
+        "__storage_transaction_control" => Stores storage_ops::op_storage_transaction_control, // SHIELD
+        "__transaction_sync" => Counts storage_ops::op_transaction_sync, // SHIELD
+        "__log" => Calculates op_log, // SHIELD
+        "__storage_put" => Stores storage_ops::op_storage_put, // SHIELD
+        "__storage_queue_put" => Stores storage_ops::op_storage_queue_put, // SHIELD
+        "__storage_queue_put_many" => Stores storage_ops::op_storage_queue_put_many, // SHIELD
+        "__storage_put_serialized" => Stores storage_ops::op_storage_put_serialized, // SHIELD
+        "__storage_flush_pending_puts" => Stores storage_ops::op_storage_flush_pending_puts, // SHIELD
+        "__storage_sync" => Stores storage_ops::op_storage_sync, // SHIELD
+        "__storage_cancel_pending_puts" => Ends storage_ops::op_storage_cancel_pending_puts, // SHIELD
+        "__actor_abort" => Ends op_actor_abort, // SHIELD
+        "__instance_reset" => Ends op_instance_reset, // SHIELD
+        "__instance_open" => Counts op_instance_open, // SHIELD
+        "__invocation_begin" => Counts op_invocation_begin, // SHIELD
+        "__invocation_failed" => Counts op_invocation_failed, // SHIELD
+        "__wf_run" => Reads workflows::op_wf_run, // SHIELD
+        "__wf_trace" => Calculates workflows::op_wf_trace, // SHIELD
+        "__cron_plan" => Calculates op_cron_plan, // SHIELD
+        "__kv_blob" => Starts op_kv_blob, // SHIELD
+        "__process_exit" => Ends op_process_exit, // SHIELD
+        "__storage_delete" => Stores storage_ops::op_storage_delete, // SHIELD
+        "__storage_queue_delete" => Stores storage_ops::op_storage_queue_delete, // SHIELD
+        "__storage_list" => Stores storage_ops::op_storage_list, // SHIELD
+        "__storage_sync_list_start" => Stores storage_ops::op_storage_sync_list_start, // SHIELD
+        "__storage_sync_list_next" => Stores storage_ops::op_storage_sync_list_next, // SHIELD
+        "__storage_delete_all" => Stores storage_ops::op_storage_delete_all, // SHIELD
+        "$$urlParse" => Calculates op_url_parse, // SHIELD
+        "$$urlPatternParse" => Calculates op_urlpattern_parse, // SHIELD
+        "$$urlPatternMatchInput" => Calculates op_urlpattern_match_input, // SHIELD
+        "$$atob" => Calculates op_atob, // SHIELD
+        "$$btoa" => Calculates op_btoa, // SHIELD
+        "$$textDecoderLabel" => Calculates op_text_decoder_label, // SHIELD
+        "$$textDecoderNew" => Calculates op_text_decoder_new, // SHIELD
+        "$$textDecoderDecode" => Calculates op_text_decoder_decode, // SHIELD
+        "$$textDecoderDecodeOnce" => Calculates op_text_decoder_decode_once, // SHIELD
+        "$$textDecoderFree" => Calculates op_text_decoder_free, // SHIELD
+        "__alarm_set" => Stores op_alarm_set, // SHIELD
+        "__queue_alarm_set_wait" => Stores op_queue_alarm_set_wait, // SHIELD
+        "__host_request_token" => Reads op_host_request_token, // SHIELD
+        "__alarm_get" => Stores op_alarm_get, // SHIELD
+        "__alarm_delete" => Stores op_alarm_delete, // SHIELD
+        "__loader_load" => Starts loader::op_loader_load, // SHIELD
+        "__loader_fetch" => Starts loader::op_loader_fetch, // SHIELD
+        "__loader_rpc" => Starts loader::op_loader_rpc, // SHIELD
+        "__loader_drop" => Ends loader::op_loader_drop, // SHIELD
+        "__facet_fetch" => Stores op_facet_fetch, // SHIELD
+        "__facet_rpc" => Stores op_facet_rpc, // SHIELD
+        "__stub_event" => Enters op_stub_event, // SHIELD
+        "__facet_caller" => Reads op_facet_caller, // SHIELD
+        "__running_object" => Reads op_running_object, // SHIELD
+        "__facet_abort" => Ends op_facet_abort, // SHIELD
+        "__facet_delete" => Stores op_facet_delete, // SHIELD
+        "__do_call" => Starts op_do_call, // SHIELD
+        "__svc_call" => Starts op_svc_call, // SHIELD
+        "__svc_call_cancellable" => Starts op_svc_call_cancellable, // SHIELD
+        "__svc_rpc" => Starts op_svc_rpc, // SHIELD
+        "__queue_dispatch" => Sends op_queue_dispatch, // SHIELD
+        "__queue_policy" => Calculates op_queue_policy, // SHIELD
+        "__do_call_cancellable" => Starts op_do_call_cancellable, // SHIELD
+        "__do_call_cancel" => Ends op_do_call_cancel, // SHIELD
+        "__rpc_signal_new" => Calculates op_rpc_signal_new, // SHIELD
+        "__rpc_signal_abort" => Ends op_rpc_signal_abort, // SHIELD
+        "__rpc_signal_release" => Ends op_rpc_signal_release, // SHIELD
+        "__rpc_signal_poll" => Reads op_rpc_signal_poll, // SHIELD
+        "__rpc_signal_wait" => Starts op_rpc_signal_wait, // SHIELD
+        "__rpc_signal_unsubscribe" => Ends op_rpc_signal_unsubscribe, // SHIELD
+        "__do_id" => Calculates op_do_id, // SHIELD
+        "__rpc_call" => Starts op_rpc_call, // SHIELD
+        "__sc_encode" => Calculates storage_ops::op_sc_encode, // SHIELD
+        "__sc_decode" => Calculates storage_ops::op_sc_decode, // SHIELD
+        "__structured_clone" => Calculates storage_ops::op_structured_clone, // SHIELD
+        "__op_fetch" => Starts op_fetch, // SHIELD
+        "__r2_head" => Starts r2_ops::op_r2_head, // SHIELD
+        "__r2_get" => Starts r2_ops::op_r2_get, // SHIELD
+        "__r2_put" => Starts r2_ops::op_r2_put, // SHIELD
+        "__r2_put_begin" => Starts r2_ops::op_r2_put_begin, // SHIELD
+        "__r2_put_chunk" => Starts r2_ops::op_r2_put_chunk, // SHIELD
+        "__r2_put_end" => Starts r2_ops::op_r2_put_end, // SHIELD
+        "__r2_delete" => Starts r2_ops::op_r2_delete, // SHIELD
+        "__r2_list" => Starts r2_ops::op_r2_list, // SHIELD
+        "__r2_mp_begin" => Starts r2_ops::op_r2_mp_begin, // SHIELD
+        "__r2_mp_resume" => Starts r2_ops::op_r2_mp_resume, // SHIELD
+        "__r2_mp_part" => Starts r2_ops::op_r2_mp_part, // SHIELD
+        "__r2_mp_complete" => Starts r2_ops::op_r2_mp_complete, // SHIELD
+        "__r2_mp_abort" => Starts r2_ops::op_r2_mp_abort, // SHIELD
+        "__r2_remote_open" => Starts r2_ops::op_r2_remote_open, // SHIELD
+        "__asset_fetch" => Starts op_asset_fetch, // SHIELD
+        "__http_stream_read" => Starts op_http_stream_read, // SHIELD
+        "__http_stream_cancel" => Ends op_http_stream_cancel, // SHIELD
+        "__http_stream_tee" => Starts op_http_stream_tee, // SHIELD
+        "__response_stream_create" => Starts op_response_stream_create, // SHIELD
+        "__response_stream_write" => Starts op_response_stream_write, // SHIELD
+        "__response_stream_closed" => Starts op_response_stream_closed, // SHIELD
+        "__response_stream_close" => Starts op_response_stream_close, // SHIELD
+        "__request_stream_create" => Starts op_request_stream_create, // SHIELD
+        "__request_stream_write" => Starts op_request_stream_write, // SHIELD
+        "__op_timer" => Starts op_timer, // SHIELD
+        "__op_timer_unrefed" => Starts op_timer_unrefed, // SHIELD
+        "__isolate_condemn" => Ends op_isolate_condemn, // SHIELD
+        "__timer_alloc" => Counts op_timer_alloc, // SHIELD
+        "__io_context_id" => Counts op_io_context_id, // SHIELD
+        "__with_input_gate_context" => Counts op_with_input_gate_context, // SHIELD
+        "__with_origin_context" => Counts op_with_origin_context, // SHIELD
+        "__origin_lives" => Counts op_origin_lives, // SHIELD
+        "__hold_origin" => Counts op_hold_origin, // SHIELD
+        "__release_origin" => Counts op_release_origin, // SHIELD
+        "__gate_acquire" => Enters op_gate_acquire, // SHIELD
+        "__gate_wait" => Starts op_gate_wait, // SHIELD
+        "__gate_waits_for_others" => Counts op_gate_waits_for_others, // SHIELD
+        "__gate_outermost" => Counts op_gate_outermost, // SHIELD
+        "__gate_release" => Counts op_gate_release, // SHIELD
+        "__gate_stands" => Counts op_gate_stands, // SHIELD
+        "__gate_section" => Counts op_gate_section, // SHIELD
+        "__hangup_held" => Counts op_hangup_held, // SHIELD
+        "__timer_cancel" => Ends op_timer_cancel, // SHIELD
+        "__crypto_operation" => Calculates crypto::op_crypto_operation, // SHIELD
+        "$$randomValues" => Calculates crypto::op_webcrypto_random, // SHIELD
+        "$$digest" => Calculates crypto::op_webcrypto_digest, // SHIELD
+        "$$hmacSign" => Calculates crypto::op_webcrypto_hmac_sign, // SHIELD
+        "$$hmacVerify" => Calculates crypto::op_webcrypto_hmac_verify, // SHIELD
+        "$$aesEncrypt" => Calculates crypto::op_webcrypto_aes_encrypt, // SHIELD
+        "$$aesDecrypt" => Calculates crypto::op_webcrypto_aes_decrypt, // SHIELD
+        "$$pbkdf2" => Calculates crypto::op_node_pbkdf2, // SHIELD
+        "$$hkdf" => Calculates crypto::op_node_hkdf, // SHIELD
+        "$$timingSafeEqual" => Calculates crypto::op_timing_safe_equal, // SHIELD
+        "__event_begin" => Counts op_event_begin, // SHIELD
+        "__event_end" => Counts op_event_end, // SHIELD
+        "__charge_subrequest" => Enters op_charge_subrequest, // SHIELD
+        "__pending_event_begin" => Counts op_pending_event_begin, // SHIELD
+        "__pending_event_end" => Counts op_pending_event_end, // SHIELD
+        "__vfs_mkdir" => Calculates op_vfs_mkdir, // SHIELD
+        "__vfs_read_file" => Calculates op_vfs_read_file, // SHIELD
+        "__vfs_stat" => Calculates op_vfs_stat, // SHIELD
+        "__wait_until" => Counts op_wait_until, // SHIELD
+        "__wait_until_active" => Counts op_wait_until_active, // SHIELD
+        "__wait_until_take" => Counts op_wait_until_take, // SHIELD
+        "__event_depth" => Counts op_event_depth, // SHIELD
+        "__als_get" => Calculates op_als_get, // SHIELD
+        "__als_set" => Calculates op_als_set, // SHIELD
+        "__util_type_flags" => Calculates op_util_type_flags, // SHIELD
+        "__util_constructor_name" => Calculates op_util_constructor_name, // SHIELD
+        "__util_proxy_details" => Calculates op_util_proxy_details, // SHIELD
+        "__util_promise_details" => Calculates op_util_promise_details, // SHIELD
+        "__util_preview_entries" => Calculates op_util_preview_entries, // SHIELD
+        "__builtin_module" => Calculates op_builtin_module, // SHIELD
+        "__zlib" => Calculates zlib::op_zlib, // SHIELD
+        "__zlib_stream_new" => Calculates zlib::op_zlib_stream_new, // SHIELD
+        "__zlib_stream_push" => Calculates zlib::op_zlib_stream_push, // SHIELD
+        "__zlib_stream_end" => Calculates zlib::op_zlib_stream_end, // SHIELD
+        "__zlib_stream_drop" => Calculates zlib::op_zlib_stream_drop, // SHIELD
 }
 
 fn op_kv_blob(
@@ -5651,10 +6862,9 @@ fn op_kv_blob(
         await_egress_gate(gate).await?;
         if let Some(host) = crate::host_channels::KV_BLOB_TX.get() { // SHIELD
             let (reply, answer) = tokio::sync::oneshot::channel(); // SHIELD
-            let mode = serde_json::from_str::<serde_json::Value>(&request) // SHIELD
-                .ok() // SHIELD
-                .and_then(|request| request.get("mode")?.as_str().map(str::to_string)) // SHIELD
-                .unwrap_or_default();
+            let mode = from_js::text::<serde_json::Value>(&request) // SHIELD
+                .map_err(|error| format!("the KV blob request is not JSON: {error}"))?; // SHIELD
+            let mode = mode["mode"].as_str().unwrap_or("").to_string(); // SHIELD
             let request = crate::host_channels::KvBlobReq { // SHIELD
                 caller, // SHIELD
                 mode, // SHIELD
@@ -5695,7 +6905,7 @@ fn rejected_promise<'s>(
 ) -> v8::Local<'s, v8::Value> {
     let resolver = v8::PromiseResolver::new(scope).unwrap();
     let promise = resolver.get_promise(scope);
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::words(scope, message); // SHIELD
     let exception = v8::Exception::error(scope, message);
     resolver.reject(scope, exception);
     promise.into()
@@ -5709,38 +6919,29 @@ fn op_queue_dispatch(
     let script = args.get(0).to_rust_string_lossy(scope);
     let queue = args.get(1).to_rust_string_lossy(scope);
     let envelope = args.get(2).to_rust_string_lossy(scope);
-    let gate = egress_gate_request(
-        &event_context(scope),
-        cellobjects_engine_logic::Channel::Queue, // SHIELD
-    );
-    let cell = gate.cell_scope().map(str::to_string).unwrap_or_default();
-    let caller = event_context(scope).host_request(); // SHIELD
+    let context = event_context(scope);
+    let Some(frame) = current_cell_event(&context) else {
+        return loader_throw(scope, "Queue dispatch requires a cell event"); // SHIELD
+    }; // SHIELD
     let (handed, taken) = tokio::sync::oneshot::channel(); // SHIELD
     let request = match crate::queue_policy::dispatch_request(
         current_generation(scope),
-        cell,
+        frame.storage, // SHIELD
         script,
         queue,
         &envelope,
     ) {
         Ok(request) => QueueDispatchReq { // SHIELD
-            caller, // SHIELD
+            caller: context.host_request(), // SHIELD
             handed: Some(handed), // SHIELD
             ..request // SHIELD
         }, // SHIELD
         Err(error) => return loader_throw(scope, &format!("{error:#}")),
     };
+    if !QUEUE_DISPATCH_TX.get().is_some_and(|tx| tx.send(request).is_ok()) { // SHIELD
+        return loader_throw(scope, "no Queue dispatch channel"); // SHIELD
+    } // SHIELD
     let id = asyncrt::enqueue(async move {
-        if request.scope.is_empty() {
-            return Err("Queue dispatch requires a cell event".to_string());
-        }
-        gated_channel_send(
-            gate,
-            &QUEUE_DISPATCH_TX,
-            request,
-            "no Queue dispatch channel",
-        )
-        .await?;
         let refusal = match taken.await { // SHIELD
             Ok(Err(why)) if why.is_empty() => "refused".to_string(), // SHIELD
             Ok(Err(why)) => why, // SHIELD
@@ -5754,20 +6955,17 @@ fn op_queue_dispatch(
 fn op_queue_policy(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     let request: serde_json::Value =
-        match serde_json::from_str(&args.get(0).to_rust_string_lossy(scope)) {
+        match from_js::value(scope, args.get(0)) { // SHIELD
             Ok(request) => request,
             Err(error) => {
                 return loader_throw(scope, &format!("invalid Queue policy input: {error}"))
             }
         };
     match crate::queue_policy::run(&request) {
-        Ok(value) => {
-            let value = v8::String::new(scope, &value.to_string()).unwrap();
-            rv.set(value.into());
-        }
+        Ok(value) => v8_strings::answer(scope, rv, &value.to_string()), // SHIELD
         Err(error) => loader_throw(scope, &error.to_string()),
     }
 }
@@ -5779,18 +6977,34 @@ fn current_generation(scope: &mut v8::PinScope) -> crate::generation::Generation
         .unwrap_or(0)
 }
 
+fn service_target( // SHIELD
+    scope: &mut v8::PinScope,
+    binding: v8::Local<v8::Value>, // SHIELD
+    export: v8::Local<v8::Value>, // SHIELD
+    props: v8::Local<v8::Value>, // SHIELD
+) -> ServiceTarget { // SHIELD
+    if binding.is_string() { // SHIELD
+        return ServiceTarget::Binding(binding.to_rust_string_lossy(scope)); // SHIELD
+    } // SHIELD
+    ServiceTarget::OwnExport { // SHIELD
+        name: export.to_rust_string_lossy(scope), // SHIELD
+        props: view_bytes(props).unwrap_or_default(), // SHIELD
+    } // SHIELD
+}
+
 fn op_svc_rpc(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let context = event_context(scope);
-    if let Err(error) = context.charge_subrequest() {
+    if let Err(error) = charge_subrequest(scope) { // SHIELD
         return loader_throw(scope, &error);
     }
-    let script = args.get(0).to_rust_string_lossy(scope);
-    let entrypoint = args.get(1).to_rust_string_lossy(scope);
-    let path = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
+    let target = match loader::target(scope, args.get(0), args.get(1), args.get(4)) { // SHIELD
+        Ok(target) => target, // SHIELD
+        Err(error) => return loader_throw(scope, &error),
+    };
+    let path = match from_js::value(scope, args.get(2)) { // SHIELD
         Ok(path) => path,
         Err(error) => return loader_throw(scope, &format!("service RPC path is invalid: {error}")),
     };
@@ -5803,16 +7017,13 @@ fn op_svc_rpc(
             args: view_bytes(call_args).unwrap_or_default(),
         }
     };
-    let props = view_bytes(args.get(4)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let event = event_context(scope); // SHIELD
     let gate = egress_gate_request(&event, cellobjects_engine_logic::Channel::Service); // SHIELD
     let request = SvcRpcReq {
         caller: event.host_request(), // SHIELD
         generation: current_generation(scope),
-        script,
-        entrypoint,
-        props,
+        target,
         operation,
         reply: tx,
     };
@@ -5849,23 +7060,21 @@ fn op_svc_call_impl(
     rv: &mut v8::ReturnValue<v8::Value>,
     cancellable: bool,
 ) {
-    if let Err(error) = event_context(scope).charge_subrequest() {
+    if let Err(error) = charge_subrequest(scope) { // SHIELD
         return loader_throw(scope, &error);
     }
-    let script = args.get(0).to_rust_string_lossy(scope);
+    let target = match loader::target(scope, args.get(0), args.get(6), args.get(7)) { // SHIELD
+        Ok(target) => target, // SHIELD
+        Err(error) => return loader_throw(scope, &error),
+    };
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
     let stream_arg = args.get(5);
-    let entrypoint_arg = args.get(6);
-    let props = view_bytes(args.get(7)).unwrap_or_default();
-    let entrypoint = entrypoint_arg
-        .is_string()
-        .then(|| crate::WorkerFetchEntrypoint {
-            name: entrypoint_arg.to_rust_string_lossy(scope),
-            props,
-        });
     let body = if stream_arg.is_number() {
-        RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
+        match body_named(scope, stream_arg, BodyEnd::Read) { // SHIELD
+            Ok(body) => RequestBody::Stream(body), // SHIELD
+            Err(error) => return loader_throw(scope, &format!("service binding: {error}")), // SHIELD
+        } // SHIELD
     } else {
         let Some(bytes) = view_bytes(args.get(3)) else {
             return loader_throw(
@@ -5876,7 +7085,7 @@ fn op_svc_call_impl(
         RequestBody::Bytes(bytes.into())
     };
     let headers: Vec<(String, String)> =
-        match serde_json::from_str(&args.get(4).to_rust_string_lossy(scope)) {
+        match from_js::value(scope, args.get(4)) { // SHIELD
             Ok(headers) => headers,
             Err(error) => {
                 return loader_throw(
@@ -5888,7 +7097,7 @@ fn op_svc_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match body_to_hand_on(scope, stream_id) { // SHIELD
+        Some(stream_id) => match hand_on(scope, stream_id) { // SHIELD
             Ok(guard) => guard,
             Err(error) => return loader_throw(scope, &format!("service binding: {error}")), // SHIELD
         },
@@ -5896,17 +7105,8 @@ fn op_svc_call_impl(
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (request_id, cancel, cancel_guard) = if cancellable {
-        let request_id = next_do_request_id();
-        let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-        do_call_cancels()
-            .lock()
-            .unwrap()
-            .insert(request_id, cancel_sender);
-        (
-            Some(request_id),
-            Some(cancel_receiver),
-            Some(DoCallCancelGuard::new(request_id)),
-        )
+        let (request_id, cancelled, guard) = cancellable_call(scope); // SHIELD
+        (Some(request_id), Some(cancelled), Some(guard)) // SHIELD
     } else {
         (None, None, None)
     };
@@ -5914,17 +7114,17 @@ fn op_svc_call_impl(
     let gate = egress_gate_request(&event, cellobjects_engine_logic::Channel::Service); // SHIELD
     let request = SvcCallReq {
         caller: event.host_request(), // SHIELD
-        cancel,
+        cancel, // SHIELD
         generation: current_generation(scope),
-        script,
-        entrypoint,
+        target,
         url,
         method,
         body,
         body_guard,
         headers,
-        reply: tx,
-    };
+        cf: args.get(8).to_rust_string_lossy(scope), // SHIELD
+        reply: tx, // SHIELD
+    }; // SHIELD
     let answers = answer_bodies(scope); // SHIELD
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
@@ -5946,697 +7146,125 @@ fn op_svc_call_impl(
     rv.set(promise);
 }
 
-const DEFAULT_MAX_DYNAMIC_WORKER_CODE_SIZE: usize = 64 * 1024 * 1024;
-const MAX_DYNAMIC_WORKER_ENV_SIZE: usize = 1024 * 1024;
-
-fn dynamic_worker_code_limit() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        crate::env_vars::positive_or(
-            "CELLOBJECTS_MAX_DYNAMIC_WORKER_CODE_BYTES",
-            DEFAULT_MAX_DYNAMIC_WORKER_CODE_SIZE,
-        )
-        .expect("validated CELLOBJECTS_MAX_DYNAMIC_WORKER_CODE_BYTES")
-    })
-}
-
-const MAX_DYNAMIC_WORKER_PROPS_SIZE: usize = 1024 * 1024;
-
-fn loader_props_bytes(value: v8::Local<v8::Value>) -> Result<Vec<u8>, String> {
-    let props = if value.is_undefined() {
-        Vec::new()
-    } else {
-        view_bytes(value)
-            .ok_or_else(|| "worker loader: the props are not a typed array".to_string())?
-    };
-    if props.len() > MAX_DYNAMIC_WORKER_PROPS_SIZE {
-        return Err(format!(
-            "Dynamic Worker props size ({} bytes) exceeds the maximum \
-             allowed size of {MAX_DYNAMIC_WORKER_PROPS_SIZE} bytes.",
-            props.len()
-        ));
-    }
-    Ok(props)
-}
-
-#[derive(Clone)]
-enum LoaderState {
-    Loading,
-    Ready(Arc<crate::pool::Slot>),
-    Failed(Arc<str>),
-}
-
-#[derive(Clone, Eq, PartialEq)]
-struct LoaderPrincipal {
-    script: Arc<str>,
-    generation: crate::generation::GenerationId,
-}
-
-#[derive(Clone, Eq, PartialEq)]
-struct LoaderOwner {
-    id: u64,
-    principal: LoaderPrincipal,
-}
-
-impl LoaderOwner {
-    fn fresh(script: &str, generation: crate::generation::GenerationId) -> Self {
-        Self {
-            id: LOADER_NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
-            principal: LoaderPrincipal {
-                script: Arc::from(script),
-                generation,
-            },
-        }
-    }
-}
-
-#[doc(hidden)]
-pub struct LoaderEntry {
-    owner: LoaderOwner,
-    state: tokio::sync::watch::Receiver<LoaderState>,
-}
-
-type LoaderRegistry = HashMap<u64, LoaderEntry>;
-static LOADER_REGISTRY: OnceLock<std::sync::Mutex<LoaderRegistry>> = OnceLock::new();
-static LOADER_NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static LOADER_NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
-
-#[doc(hidden)]
-pub fn loader_registry() -> &'static std::sync::Mutex<LoaderRegistry> {
-    LOADER_REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn take_loader_owner(owner: &LoaderOwner) -> Vec<tokio::sync::watch::Receiver<LoaderState>> {
-    let mut registry = loader_registry().lock().unwrap();
-    let ids: Vec<u64> = registry
-        .iter()
-        .filter_map(|(id, entry)| (&entry.owner == owner).then_some(*id))
-        .collect();
-    ids.into_iter()
-        .filter_map(|id| registry.remove(&id).map(|entry| entry.state))
-        .collect()
-}
-
-const MAX_LOADED_WORKERS: usize = 256;
-const MAX_LOADED_WORKERS_PER_PRINCIPAL: usize = MAX_LOADED_WORKERS - 1;
-
-fn admit_loaded_worker(
-    owner: LoaderOwner,
-    state: tokio::sync::watch::Receiver<LoaderState>,
-) -> Result<u64, String> {
-    let mut registry = loader_registry().lock().unwrap();
-    let principal_limit = MAX_LOADED_WORKERS_PER_PRINCIPAL;
-    let principal_count = registry
-        .values()
-        .filter(|entry| entry.owner.principal == owner.principal)
-        .count();
-    if principal_count >= principal_limit {
-        return Err(format!(
-            "worker loader: too many loaded workers for script \"{}\" in generation {} (limit {principal_limit})",
-            owner.principal.script, owner.principal.generation
-        ));
-    }
-    if registry.len() >= MAX_LOADED_WORKERS {
-        return Err(format!(
-            "worker loader: too many loaded workers (limit {MAX_LOADED_WORKERS})"
-        ));
-    }
-
-    let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    registry.insert(id, LoaderEntry { owner, state });
-    Ok(id)
-}
-
 fn loader_throw(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::words(scope, message); // SHIELD
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
 
-fn loader_invocation_limits(
-    scope: &mut v8::PinScope,
-    value: v8::Local<v8::Value>,
-) -> Result<Option<ResourceLimits>, String> {
-    let json = value.to_rust_string_lossy(scope);
-    serde_json::from_str(&json)
-        .map_err(|error| format!("worker loader: invalid invocation limits: {error}"))
-}
-
-async fn loaded_worker_slot(
-    mut state: tokio::sync::watch::Receiver<LoaderState>,
-) -> Result<Arc<crate::pool::Slot>, String> {
-    loop {
-        match state.borrow().clone() {
-            LoaderState::Ready(slot) => return Ok(slot),
-            LoaderState::Failed(error) => return Err(error.to_string()),
-            LoaderState::Loading => {}
-        }
-        state
-            .changed()
-            .await
-            .map_err(|_| "worker loader: load task dropped".to_string())?;
-    }
-}
-
-fn op_loader_load(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
-) {
-    let generation = current_generation(scope);
-    let code_json = args.get(0).to_rust_string_lossy(scope);
-    let code: serde_json::Value = match serde_json::from_str(&code_json) {
-        Ok(code) => code,
-        Err(e) => return loader_throw(scope, &format!("worker loader: {e}")),
-    };
-    if code.get("allowExperimental").is_some() {
-        return loader_throw(
-            scope,
-            "worker loader: WorkerCode field `allowExperimental` is not supported",
-        );
-    }
-    let limits = match code.get("limits") {
-        Some(value) => match serde_json::from_value::<ResourceLimits>(value.clone()) {
-            Ok(limits) => Some(limits),
-            Err(error) => {
-                return loader_throw(scope, &format!("worker loader: invalid limits: {error}"));
-            }
-        },
-        None => None,
-    };
-    let tail_reporting = args.get(6).boolean_value(scope);
-    let Some(main) = code.get("mainModule").and_then(|v| v.as_str()) else {
-        return loader_throw(scope, "worker loader: missing mainModule");
-    };
-    let Some(src) = code
-        .get("modules")
-        .and_then(|m| m.get(main))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-    else {
-        return loader_throw(
-            scope,
-            &format!("worker loader: module {main:?} missing or not a string"),
-        );
-    };
-    let mut modules: Vec<(String, ModuleSource)> = Vec::new();
-    if let Some(map) = code.get("modules").and_then(|m| m.as_object()) {
-        for (name, value) in map.iter().filter(|(name, _)| name.as_str() != main) {
-            let Some(source) = value.as_str() else {
-                return loader_throw(
-                    scope,
-                    &format!("worker loader: module {name:?} must be a string or wasm bytes"),
-                );
-            };
-            modules.push((name.clone(), ModuleSource::EsModule(source.to_string())));
-        }
-    }
-    let sideband = args.get(1);
-    if !sideband.is_undefined() {
-        let Ok(entries) = v8::Local::<v8::Array>::try_from(sideband) else {
-            return loader_throw(scope, "worker loader: wasm modules must be an array");
-        };
-        for index in 0..entries.length() {
-            let entry = entries
-                .get_index(scope, index)
-                .and_then(|entry| v8::Local::<v8::Array>::try_from(entry).ok())
-                .and_then(|pair| Some((pair.get_index(scope, 0)?, pair.get_index(scope, 1)?)))
-                .filter(|(name, _)| name.is_string())
-                .and_then(|(name, value)| {
-                    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok()?;
-                    Some((name.to_rust_string_lossy(scope), view))
-                });
-            let Some((name, view)) = entry else {
-                return loader_throw(scope, "worker loader: malformed wasm module entry");
-            };
-            if name == main || modules.iter().any(|(existing, _)| *existing == name) {
-                return loader_throw(
-                    scope,
-                    &format!("worker loader: duplicate module name {name:?}"),
-                );
-            }
-            let mut bytes = vec![0u8; view.byte_length()];
-            view.copy_contents(&mut bytes);
-            modules.push((name, ModuleSource::Wasm(bytes.into())));
-        }
-    }
-    let code_size: usize = src.len()
-        + modules
-            .iter()
-            .map(|(_, source)| match source {
-                ModuleSource::Text(source) | ModuleSource::EsModule(source) => source.len(),
-                ModuleSource::Wasm(bytes) => bytes.len(),
-            })
-            .sum::<usize>();
-    let max_code_bytes = dynamic_worker_code_limit();
-    if code_size > max_code_bytes {
-        return loader_throw(
-            scope,
-            &format!(
-                "Dynamic Worker code size ({code_size} bytes) exceeds the \
-                 maximum allowed size of {max_code_bytes} bytes."
-            ),
-        );
-    }
-    let env_arg = args.get(4);
-    let loader_env = if env_arg.is_undefined() {
-        None
-    } else {
-        let Some(bytes) = view_bytes(env_arg) else {
-            return loader_throw(scope, "worker loader: env is not a typed array");
-        };
-        let routes_arg = args.get(5);
-        let Ok(route_entries) = v8::Local::<v8::Array>::try_from(routes_arg) else {
-            return loader_throw(scope, "worker loader: env routes are not an array");
-        };
-        let mut routes = Vec::with_capacity(route_entries.length() as usize);
-        let mut total_size = bytes.len();
-        for index in 0..route_entries.length() {
-            let Some(entry) = route_entries
-                .get_index(scope, index)
-                .and_then(|value| v8::Local::<v8::Array>::try_from(value).ok())
-            else {
-                return loader_throw(scope, "worker loader: malformed env capability route");
-            };
-            let Some(script_value) = entry.get_index(scope, 0).filter(|value| value.is_string())
-            else {
-                return loader_throw(scope, "worker loader: malformed env capability script");
-            };
-            let Some(entrypoint_value) = entry.get_index(scope, 1) else {
-                return loader_throw(scope, "worker loader: malformed env capability entrypoint");
-            };
-            let entrypoint = if entrypoint_value.is_null_or_undefined() {
-                None
-            } else if entrypoint_value.is_string() {
-                Some(entrypoint_value.to_rust_string_lossy(scope))
-            } else {
-                return loader_throw(scope, "worker loader: malformed env capability entrypoint");
-            };
-            let Some(props_value) = entry.get_index(scope, 2) else {
-                return loader_throw(scope, "worker loader: malformed env capability props");
-            };
-            let Some(props) = view_bytes(props_value) else {
-                return loader_throw(scope, "worker loader: env capability props are not bytes");
-            };
-            total_size = total_size.saturating_add(props.len());
-            routes.push(LoaderEnvRoute {
-                script: script_value.to_rust_string_lossy(scope),
-                entrypoint,
-                props,
-            });
-        }
-        if total_size > MAX_DYNAMIC_WORKER_ENV_SIZE {
-            return loader_throw(
-                scope,
-                &format!(
-                    "Dynamic Worker env size ({total_size} bytes) exceeds the maximum \
-                     allowed size of {MAX_DYNAMIC_WORKER_ENV_SIZE} bytes.",
-                ),
-            );
-        }
-        Some(LoaderEnv { bytes, routes })
-    };
-    #[derive(serde::Deserialize)]
-    struct BrokerRoute {
-        script: String,
-        entrypoint: Option<String>,
-    }
-    let outbound = args.get(2);
-    let outbound_props = args.get(3);
-    let egress = if outbound.is_undefined() {
-        actor_runtime_state(scope).egress.clone()
-    } else if outbound.is_null() {
-        EgressPolicy::Deny
-    } else {
-        let route: BrokerRoute = match serde_json::from_str(&outbound.to_rust_string_lossy(scope)) {
-            Ok(route) => route,
-            Err(error) => {
-                return loader_throw(
-                    scope,
-                    &format!("worker loader: malformed globalOutbound route: {error}"),
-                )
-            }
-        };
-        let props = match view_bytes(outbound_props) {
-            Some(props) => props,
-            None => {
-                return loader_throw(
-                    scope,
-                    "worker loader: globalOutbound props are not a typed array",
-                )
-            }
-        };
-        let entrypoint = match route.entrypoint {
-            Some(name) => Some(crate::WorkerFetchEntrypoint { name, props }),
-            None if props.is_empty() => None,
-            None => {
-                return loader_throw(
-                    scope,
-                    "worker loader: globalOutbound props require an entrypoint",
-                )
-            }
-        };
-        EgressPolicy::Broker(OutboundBroker {
-            generation,
-            script: route.script,
-            entrypoint,
-        })
-    };
-    let owner = scope
-        .get_slot::<LoaderOwner>()
-        .expect("Worker isolate has a Loader owner")
-        .clone();
-    let mut compat = crate::worker_compat(&serde_json::json!({
-        "compatibility_date": code.get("compatibilityDate"),
-        "compatibility_flags": code.get("compatibilityFlags"),
-    }));
-    compat.js_rpc = true;
-    let handle = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle,
-        Err(error) => return loader_throw(scope, &format!("worker loader: {error}")),
-    };
-    let app_waits = scope // SHIELD
-        .get_slot::<Arc<ActorRuntimeState>>()
-        .map(|state| state.app_waits) // SHIELD
-        .unwrap_or_default();
-    let (loaded, state) = tokio::sync::watch::channel(LoaderState::Loading);
-    let id = match admit_loaded_worker(owner, state) {
-        Ok(id) => id,
-        Err(error) => return loader_throw(scope, &error),
-    };
-    let config = Arc::new(
-        WorkerConfig::new(WorkerConfigOptions {
-            src,
-            script_name: format!("__loader:{id}"),
-            tenant: String::new(), // SHIELD
-            do_classes: Vec::new(),
-            bindings: Vec::new(),
-            r2_bindings: Vec::new(),
-            d1_bindings: Vec::new(),
-            kv_bindings: Vec::new(),
-            queue_bindings: Vec::new(),
-            queue_consumers: Vec::new(),
-            workflow_bindings: Vec::new(),
-            vars: Vec::new(),
-            node: String::new(),
-            modules,
-            compat,
-        })
-        .into_dynamic_worker()
-        .with_main_module_name(main.to_string())
-        .with_generation(generation)
-        .with_egress(egress)
-        .with_resource_limits(limits)
-        .with_app_waits(app_waits) // SHIELD
-        .with_tail_reporting(tail_reporting)
-        .with_loader_env(loader_env),
-    );
-    handle.spawn(async move {
-        let state = match tokio::task::spawn_blocking(move || Worker::load_config(config)).await {
-            Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(worker)),
-            Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
-            Err(error) => LoaderState::Failed(Arc::from(format!(
-                "worker loader: load task failed: {error}"
-            ))),
-        };
-        loaded.send_replace(state);
-    });
-    rv.set(v8::Number::new(scope, id as f64).into());
-}
-
-fn op_loader_fetch(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
-) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let url = args.get(1).to_rust_string_lossy(scope);
-    let method = args.get(2).to_rust_string_lossy(scope);
-    let entrypoint = args.get(6);
-    if !entrypoint.is_string() {
-        return loader_throw(scope, "worker loader: the entrypoint is not a string");
-    }
-    let entrypoint = entrypoint.to_rust_string_lossy(scope);
-    let props = match loader_props_bytes(args.get(7)) {
-        Ok(props) => props,
-        Err(error) => return loader_throw(scope, &error),
-    };
-    let invocation_limits = match loader_invocation_limits(scope, args.get(8)) {
-        Ok(limits) => limits,
-        Err(error) => return loader_throw(scope, &error),
-    };
-    let entrypoint =
-        (entrypoint != "default" || !props.is_empty()).then_some(crate::WorkerFetchEntrypoint {
-            name: entrypoint,
-            props,
-        });
-    let stream_arg = args.get(5);
-    let body = if stream_arg.is_number() {
-        RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
-    } else {
-        let Some(bytes) = view_bytes(args.get(3)) else {
-            return loader_throw(
-                scope,
-                "worker loader: the request body is not a typed array",
-            );
-        };
-        RequestBody::Bytes(bytes.into())
-    };
-    let headers: Vec<(String, String)> =
-        match serde_json::from_str(&args.get(4).to_rust_string_lossy(scope)) {
-            Ok(headers) => headers,
-            Err(error) => {
-                return loader_throw(
-                    scope,
-                    &format!(
-                        "worker loader: the request headers are not a name/value list: {error}"
-                    ),
-                )
-            }
-        };
-    let want_tail_report = args.get(9).boolean_value(scope);
-    let cancellable = args.get(10).boolean_value(scope);
-    let (cancel_id, cancel, cancel_guard) = if cancellable {
-        let request_id = next_do_request_id();
-        let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-        do_call_cancels()
-            .lock()
-            .unwrap()
-            .insert(request_id, cancel_sender);
-        (
-            Some(request_id),
-            Some(cancel_receiver),
-            Some(DoCallCancelGuard::new(request_id)),
-        )
-    } else {
-        (None, None, None)
-    };
-    let (tail_report, tail_receive) = if want_tail_report {
-        let (send, receive) = tokio::sync::oneshot::channel();
-        (Some(send), Some(receive))
-    } else {
-        (None, None)
-    };
-    let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match body_to_hand_on(scope, stream_id) { // SHIELD
-            Ok(guard) => guard,
-            Err(error) => return loader_throw(scope, &format!("worker loader: {error}")),
-        },
-        None => RequestBodyGuard::of(&body),
-    };
-    let loaded = loader_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|entry| entry.state.clone());
-    let gate = egress_gate_request(
-        &event_context(scope),
-        cellobjects_engine_logic::Channel::Service, // SHIELD
-    ); // SHIELD
-    let answers = answer_bodies(scope); // SHIELD
-    let async_id = asyncrt::enqueue(async move {
-        let mut cancel_guard = cancel_guard;
-        await_egress_gate(gate).await?;
-        let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
-        let slot = loaded_worker_slot(state).await?;
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        let job = crate::WorkerJob::Fetch {
-            queued_at: Instant::now(),
-            entrypoint,
-            invocation_limits,
-            url,
-            method,
-            body,
-            headers,
-            request_id: None,
-            tail_report,
-            reply,
-        };
-        let cancellation = crate::runtime::RequestCancellationLifetime::stateless();
-        let driving = tokio::spawn(cancellation.clone().drive_fetch_job(slot, job));
-        let response = async {
-            match receive.await {
-                Ok(response) => response,
-                Err(_) => Err(match driving.await {
-                    Err(error) => anyhow::anyhow!("loaded worker task died: {error}"),
-                    Ok(()) => anyhow::anyhow!("loaded worker dropped response"),
-                }),
-            }
-        };
-        let response =
-            crate::runtime::receive_service_fetch_response(response, cancellation, cancel).await;
-        if let Some(cancel_guard) = cancel_guard.as_mut() {
-            cancel_guard.disarm();
-        }
-        let response = response.map_err(|error| format!("{error}"))?;
-        body_guard.disarm();
-        encode_http_response(response, false, &answers) // SHIELD
-    });
-    let response = promise_for(scope, async_id);
-    if let Some(request_id) = cancel_id {
-        attach_cancel_id(scope, response, request_id);
-    }
-    let Some(tail_receive) = tail_receive else {
-        rv.set(response);
-        return;
-    };
-    let report_id = asyncrt::enqueue(async move {
-        tail_receive
-            .await
-            .map_err(|error| format!("loaded worker dropped tail report: {error}"))
-    });
-    let report = promise_for(scope, report_id);
-    let pair = v8::Array::new_with_elements(scope, &[response, report]);
-    rv.set(pair.into());
-}
-
-fn op_loader_rpc(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
-) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let entrypoint = args.get(1).to_rust_string_lossy(scope);
-    let method = args.get(2).to_rust_string_lossy(scope);
-    let call_args = view_bytes(args.get(3)).unwrap_or_default();
-    let props = match loader_props_bytes(args.get(4)) {
-        Ok(props) => props,
-        Err(error) => return loader_throw(scope, &error),
-    };
-    let invocation_limits = match loader_invocation_limits(scope, args.get(5)) {
-        Ok(limits) => limits,
-        Err(error) => return loader_throw(scope, &error),
-    };
-    let loaded = loader_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|entry| entry.state.clone());
-    let gate = egress_gate_request(
-        &event_context(scope),
-        cellobjects_engine_logic::Channel::Service, // SHIELD
-    );
-    let async_id = asyncrt::enqueue(async move {
-        await_egress_gate(gate).await?;
-        let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
-        let slot = loaded_worker_slot(state).await?;
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        let job = crate::WorkerJob::Rpc {
-            host_request: None, // SHIELD
-            entrypoint,
-            operation: crate::WorkerRpcOperation::Call {
-                path: vec![method],
-                args: call_args,
-            },
-            props,
-            invocation_limits,
-            reply,
-        };
-        let driving = tokio::spawn(crate::runtime::drive(slot, job, None));
-        match receive.await {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(format!("{error}")),
-            Err(_) => match driving.await {
-                Err(error) => Err(format!("loaded worker task died: {error}")),
-                Ok(()) => Err("loaded worker dropped RPC result".to_string()),
-            },
-        }
-    });
-    rv.set(promise_for(scope, async_id));
-}
-
-fn facet_scope(class_name: &str, parent_scope: &str, owner: &str, name: &str) -> String {
+fn facet_scope(class_name: &str, place: &str) -> String { // SHIELD
     use sha2::Digest as _;
-    let mut digest = sha2::Sha256::new();
-    digest.update(parent_scope.as_bytes());
-    digest.update([0]);
-    digest.update(owner.as_bytes());
-    digest.update([0]);
-    digest.update(name.as_bytes());
-    let digest: [u8; 32] = digest.finalize().into();
+    let digest: [u8; 32] = sha2::Sha256::digest(place).into(); // SHIELD
     format!("{class_name}:{}", durable_object_id_hex(&digest))
 }
 
-async fn open_facet_file(
+fn running_object(scope: &mut v8::PinScope) -> Option<String> { // SHIELD
+    let event = match reaction_continuation_id(scope) { // SHIELD
+        Some(id) => actor_runtime_state(scope).io_context(id)?, // SHIELD
+        None => current_context(), // SHIELD
+    }; // SHIELD
+    event.cell() // SHIELD
+} // SHIELD
+
+fn running_or_named(scope: &mut v8::PinScope, named: v8::Local<v8::Value>) -> Option<String> { // SHIELD
+    running_object(scope).or_else(|| Some(named.to_rust_string_lossy(scope))) // SHIELD
+} // SHIELD
+
+fn op_running_object( // SHIELD
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let object = match args.length() { // SHIELD
+        0 => running_object(scope), // SHIELD
+        _ => running_or_named(scope, args.get(0)), // SHIELD
+    };
+    rv.set(v8::String::new(scope, &object.unwrap_or_default()).unwrap().into()); // SHIELD
+}
+
+fn open_event(scope: &mut v8::PinScope, id: Option<u64>) -> Option<Arc<IoContext>> { // SHIELD
+    let turn = current_context(); // SHIELD
+    let event = actor_runtime_state(scope).io_context(id?)?; // SHIELD
+    (event.accepts_handed_ops() || turn.continuation_id() == id).then_some(event) // SHIELD
+} // SHIELD
+
+fn calling_event(scope: &mut v8::PinScope) -> (Arc<IoContext>, Option<Duration>) { // SHIELD
+    let (own, driver) = (reaction_continuation_id(scope), operation_continuation_id(scope)); // SHIELD
+    if let Some(event) = open_event(scope, own).or_else(|| open_event(scope, driver)) { // SHIELD
+        return (event, None); // SHIELD
+    } // SHIELD
+    let app = crate::pool::current_slot().map(|slot| slot.app_waits()).unwrap_or_default(); // SHIELD
+    (current_context(), Some(LATE_CALL.min(crate::runtime::nobody_waits(app)))) // SHIELD
+} // SHIELD
+
+const LATE_CALL: Duration = Duration::from_secs(30); // SHIELD
+
+fn facet_parent( // SHIELD
+    scope: &mut v8::PinScope,
+    named: v8::Local<v8::Value>, // SHIELD
+    running: Option<String>, // SHIELD
+) -> Result<String, &'static str> { // SHIELD
+    let named = named.to_rust_string_lossy(scope); // SHIELD
+    running.filter(|running| *running == named).ok_or(NO_PARENT) // SHIELD
+} // SHIELD
+
+const NO_PARENT: &str = "facets are available only inside a Durable Object event"; // SHIELD
+
+fn facet_name(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<u8> { // SHIELD
+    let Ok(name) = v8::Local::<v8::String>::try_from(value) else { // SHIELD
+        return Vec::new();
+    };
+    let mut units = vec![0; name.length()]; // SHIELD
+    name.write_v2(scope, 0, &mut units, v8::WriteFlags::empty()); // SHIELD
+    crate::facet_table::name_of(&units) // SHIELD
+} // SHIELD
+
+fn facet_of( // SHIELD
+    parent_scope: &str, // SHIELD
+    name: &[u8], // SHIELD
+) -> anyhow::Result<(String, storage::StorageIdentity)> { // SHIELD
+    anyhow::ensure!(FACET_TX.get().is_some(), "open the facet database: {NO_FACETS}"); // SHIELD
+    anyhow::ensure!(
+        storage::activation_epoch(parent_scope).is_some(), // SHIELD
+        NO_PARENT // SHIELD
+    ); // SHIELD
+    let number = crate::facet_table::find_or_create(parent_scope, name)?; // SHIELD
+    let parent = storage::storage_identity(parent_scope)?.expect("the parent's database is open"); // SHIELD
+    Ok((number, parent)) // SHIELD
+} // SHIELD
+
+async fn open_facet( // SHIELD
     parent: &storage::StorageIdentity,
-    name: &str,
-) -> Result<(std::path::PathBuf, bool), String> {
-    let mut names = parent.facet_path.clone();
-    names.push(name.to_string());
-    let Some(sender) = FACET_TX.get() else {
-        let stream = crate::engine_api::facet_cell(&parent.root_scope, &names);
-        let facet = stream[parent.root_scope.len()..]
-            .trim_start_matches('/')
-            .replace('/', "-");
-        let root = std::path::Path::new(&parent.root_path);
-        let file = root.file_name().unwrap().to_string_lossy();
-        return Ok((root.with_file_name(format!("{file}.{facet}.sqlite")), false));
-    };
-    let (reply, receive) = tokio::sync::oneshot::channel();
-    let request = FacetReq::Open {
-        root: parent.root_scope.clone(),
+    number: &str, // SHIELD
+) -> Result<storage::OpenFile, String> { // SHIELD
+    ask_facets(|reply| FacetReq::Open { // SHIELD
+        room: parent.root_scope.clone(), // SHIELD
         epoch: parent.epoch,
-        names,
-        reply,
-    };
-    sender
-        .send(request)
-        .map_err(|_| "the facet channel closed".to_string())?;
-    receive
-        .await
-        .map_err(|_| "the facet open was dropped".to_string())?
-        .map_err(|error| format!("open the facet database: {error:#}"))
+        parent: parent.place.clone(), // SHIELD
+        number: number.to_string(), // SHIELD
+        reply, // SHIELD
+    }) // SHIELD
+    .await // SHIELD
+    .and_then(|facet| storage::OpenFile::of_facet(facet, format!("{}/facets/{number}", parent.place))) // SHIELD
+    .map_err(|error| format!("open the facet database: {error:#}"))
 }
 
-struct FacetStart {
-    class_name: String,
-    parent_scope: String,
-    owner: String,
-    name: String,
-    id_sc: Vec<u8>,
-    props_sc: Vec<u8>,
-    parent: storage::StorageIdentity,
-}
-
-struct LoadedFacet {
-    slot: Arc<crate::pool::Slot>,
-    scope: String,
-    root: String,
-    stream: String,
-    epoch: u64,
+struct CalledFacet { // SHIELD
+    run: Arc<facet_runs::Run>, // SHIELD
+    heard: Option<Arc<storage::Heard>>, // SHIELD
     opening: u64,
 }
 
-impl LoadedFacet {
+impl CalledFacet { // SHIELD
     fn attach_websocket(&self, response: &HttpResponse) {
         if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
             ws_attach_facet(
                 target.id,
-                &self.scope,
+                &self.run.scope, // SHIELD
                 FacetSocket {
-                    root: self.root.clone(),
-                    stream: self.stream.clone(),
-                    epoch: self.epoch,
+                    root: self.run.root.clone(), // SHIELD
+                    stream: self.run.place.clone(), // SHIELD
+                    epoch: self.run.epoch, // SHIELD
                     opening: self.opening,
                 },
             );
@@ -6646,15 +7274,17 @@ impl LoadedFacet {
     async fn gate_response(&self, socket: Option<u64>) -> Result<(), String> {
         let gated = self.gate_reply().await;
         if let (Err(_), Some(id)) = (&gated, socket) {
-            ws_release_unanswered(id, &self.scope);
+            ws_release_unanswered(id, &self.run.scope); // SHIELD
         }
         gated
     }
 
     async fn gate_reply(&self) -> Result<(), String> {
-        prove_facet(self.stream.clone(), self.epoch)
-            .await
-            .map_err(|refusal| format!("facet reply: {refusal}"))
+        self.run.prove_answer(facet_proofs::Upto::Itself).await?; // SHIELD
+        if let Some(heard) = &self.heard { // SHIELD
+            heard.hear(self.run.heard.saves()); // SHIELD
+        } // SHIELD
+        Ok(()) // SHIELD
     }
 }
 
@@ -6662,224 +7292,260 @@ const OWN_SCRIPT_LOADER: u64 = 0;
 
 enum FacetHost {
     Loaded(tokio::sync::watch::Receiver<LoaderState>),
-    Own(Arc<crate::pool::Slot>),
-}
+    Own(crate::pool::Affiliation), // SHIELD
+} // SHIELD
 
 impl FacetHost {
-    fn of(loader: u64) -> Result<Self, String> {
+    fn of(scope: &mut v8::PinScope, loader: u64) -> Result<Self, String> { // SHIELD
         if loader == OWN_SCRIPT_LOADER {
             return crate::pool::current_slot()
-                .map(Self::Own)
+                .map(|slot| Self::Own(slot.affiliate())) // SHIELD
                 .ok_or_else(|| "facet: no isolate runs this turn".to_string());
         }
-        loader_registry()
-            .lock()
-            .unwrap()
-            .get(&loader)
-            .map(|entry| Self::Loaded(entry.state.clone()))
+        loaded_worker_state(scope, loader) // SHIELD
+            .map(Self::Loaded) // SHIELD
             .ok_or_else(|| "worker loader: unknown worker".to_string())
     }
 
-    async fn slot(self) -> Result<Arc<crate::pool::Slot>, String> {
+    async fn slot(self) -> Result<crate::pool::Affiliation, String> { // SHIELD
         match self {
-            Self::Loaded(loaded) => loaded_worker_slot(loaded).await,
-            Self::Own(slot) => Ok(slot),
-        }
-    }
+            Self::Loaded(loaded) => Ok(loaded_worker_slot(loaded).await?.affiliate()), // SHIELD
+            Self::Own(claimed) => Ok(claimed), // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
 
-    fn is_loaded_worker(&self) -> bool {
-        match self {
-            Self::Loaded(_) => true,
-            Self::Own(slot) => slot.is_loaded_worker(),
-        }
-    }
+fn end_facets( // SHIELD
+    tc: &mut v8::PinScope,
+    state: &Arc<ActorRuntimeState>, // SHIELD
+    parent: &storage::StorageIdentity,
+    numbers: Option<&HashSet<&str>>, // SHIELD
+    cut: &turn_watch::Cut, // SHIELD
+) { // SHIELD
+    let own = crate::pool::current_slot(); // SHIELD
+    for run in facet_runs::end_below(&parent.place, numbers, cut) { // SHIELD
+        let beside = own.as_ref().zip(run.slot()).is_some_and(|(own, its)| Arc::ptr_eq(own, &its)); // SHIELD
+        if beside { // SHIELD
+            end_facet(tc, state, &run.scope, cut); // SHIELD
+        } // SHIELD
+        run.close(cut.clone(), beside); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn end_facet( // SHIELD
+    tc: &mut v8::PinScope,
+    state: &Arc<ActorRuntimeState>, // SHIELD
+    scope: &str, // SHIELD
+    cut: &turn_watch::Cut, // SHIELD
+) { // SHIELD
+    storage::end_facet_opening(scope); // SHIELD
+    if let Some(instance) = turn_watch::open_instance(state, scope) { // SHIELD
+        end_instance(tc, state, &instance, cut); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn release_facets(tc: &mut v8::PinScope, state: &Arc<ActorRuntimeState>, parent: &str) { // SHIELD
+    if let Some(parent) = storage::place_of(parent) { // SHIELD
+        end_facets(tc, state, &parent, None, &released()); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn released() -> turn_watch::Cut { // SHIELD
+    turn_watch::Cut::Stop("The parent Durable Object was released.".into()) // SHIELD
 }
 
-static ROOT_FACETS: OnceLock<Mutex<HashMap<(String, u64), RootFacets>>> = OnceLock::new();
+pub(crate) async fn release_root_facets(root: &str, how: facet_proofs::Left) { // SHIELD
+    for run in facet_runs::end_below(root, None, &released()) { // SHIELD
+        run.close(released(), false); // SHIELD
+    } // SHIELD
+    facet_runs::closed_below(root, None).await; // SHIELD
+    facet_proofs::leave(root, how); // SHIELD
+} // SHIELD
 
-fn root_facets() -> std::sync::MutexGuard<'static, HashMap<(String, u64), RootFacets>> {
-    ROOT_FACETS
-        .get_or_init(Mutex::default)
-        .lock()
-        .expect("root facets poisoned")
-}
+fn forget_facets(parent: storage::StorageIdentity, numbers: Vec<String>) { // SHIELD
+    asyncrt::spawn(async move {
+        let deleted = numbers.iter().map(String::as_str).collect(); // SHIELD
+        facet_runs::closed_below(&parent.place, Some(&deleted)).await; // SHIELD
+        facet_proofs::forget(&parent.place, &deleted); // SHIELD
+        drop(deleted); // SHIELD
+        let told = ask_facets(|reply| FacetReq::Delete { // SHIELD
+            room: parent.root_scope, // SHIELD
+            epoch: parent.epoch,
+            parent: parent.place.clone(), // SHIELD
+            numbers, // SHIELD
+            reply, // SHIELD
+        }); // SHIELD
+        if let Err(error) = told.await { // SHIELD
+            tracing::debug!(parent = %parent.place, %error, "the node did not take a delete"); // SHIELD
+        } // SHIELD
+    }); // SHIELD
+} // SHIELD
 
-#[derive(Default)]
-struct RootFacets {
-    pending: usize,
-    stopped: bool,
-    open: Vec<RecordedFacet>,
-}
+struct FacetStart {
+    host: FacetHost, // SHIELD
+    number: String, // SHIELD
+    parent: storage::StorageIdentity,
+    made_with: Arc<MadeWith>, // SHIELD
+} // SHIELD
 
-struct RecordedFacet {
-    slot: Arc<crate::pool::Slot>,
-    scope: String,
-    path: Vec<String>,
-}
-
-struct PendingFacet {
-    key: (String, u64),
-}
-
-impl PendingFacet {
-    fn begin(root: &str, epoch: u64) -> Result<Self, String> {
-        let key = (root.to_string(), epoch);
-        let mut roots = root_facets();
-        let entry = roots.entry(key.clone()).or_default();
-        if entry.stopped {
-            return Err(format!("{root} epoch {epoch} stopped"));
-        }
-        entry.pending += 1;
-        Ok(Self { key })
-    }
-
-    fn record(
-        &self,
-        slot: &Arc<crate::pool::Slot>,
-        scope: &str,
-        path: &[String],
-    ) -> Result<(), String> {
-        let mut roots = root_facets();
-        let entry = roots
-            .get_mut(&self.key)
-            .expect("a pending facet keeps its entry");
-        if entry.stopped {
-            return Err(format!("{} epoch {} stopped", self.key.0, self.key.1));
-        }
-        if !entry
-            .open
-            .iter()
-            .any(|open| Arc::ptr_eq(&open.slot, slot) && open.scope == scope)
-        {
-            entry.open.push(RecordedFacet {
-                slot: slot.clone(),
-                scope: scope.to_string(),
-                path: path.to_vec(),
-            });
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PendingFacet {
-    fn drop(&mut self) {
-        let mut roots = root_facets();
-        if let Some(entry) = roots.get_mut(&self.key) {
-            entry.pending -= 1;
-            if entry.pending == 0 && entry.open.is_empty() {
-                roots.remove(&self.key);
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum RootRelease {
-    Stop,
-    Swap,
-}
-
-pub(crate) async fn release_root_facets(root: &str, epoch: u64, release: RootRelease) {
-    let key = (root.to_string(), epoch);
-    let open = {
-        let mut roots = root_facets();
-        let Some(entry) = roots.get_mut(&key) else {
-            return;
-        };
-        if matches!(release, RootRelease::Stop) {
-            entry.stopped = true;
-        }
-        let open = std::mem::take(&mut entry.open);
-        if entry.pending == 0 {
-            roots.remove(&key);
-        }
-        open
-    };
-    for RecordedFacet { slot, scope, .. } in open.into_iter().rev() {
-        if let Err(error) = slot.turn(|worker| worker.own_cell(&scope, None)).await {
-            tracing::warn!(root, epoch, facet = %scope, %error, "a facet did not close with its root");
-        }
-        ws_close_facet(&scope, "the parent Durable Object was released");
+impl FacetStart { // SHIELD
+    async fn open(self, run: Arc<facet_runs::Run>) -> Result<(), String> { // SHIELD
+        let slot = self.host.slot().await?; // SHIELD
+        let file = open_facet(&self.parent, &self.number).await?; // SHIELD
+        let startup = EmbeddedStartup { // SHIELD
+            number: self.number, // SHIELD
+            heard: run.heard.clone(), // SHIELD
+            file, // SHIELD
+            made_with: self.made_with.clone(), // SHIELD
+        }; // SHIELD
+        slot.slot() // SHIELD
+            .turn(|worker| {
+                if run.ended().is_none() { // SHIELD
+                    let opening = worker.own_embedded_cell(&run.scope, &self.parent, startup)?; // SHIELD
+                    run.is_opened(facet_runs::Open { // SHIELD
+                        slot: slot.slot().clone(), // SHIELD
+                        opening, // SHIELD
+                        made_with: self.made_with, // SHIELD
+                    }); // SHIELD
+                } // SHIELD
+                anyhow::Ok(())
+            })
+            .await
+            .map_err(|error| format!("worker loader facet: {error}"))
     }
 }
 
-fn take_recorded_facets_below(root: &str, epoch: u64, path: &[String]) -> Vec<RecordedFacet> {
-    let key = (root.to_string(), epoch);
-    let mut roots = root_facets();
-    let Some(entry) = roots.get_mut(&key) else {
-        return Vec::new();
-    };
-    let (mut below, kept) = std::mem::take(&mut entry.open)
-        .into_iter()
-        .partition::<Vec<_>, _>(|open| open.path.len() > path.len() && open.path.starts_with(path));
-    entry.open = kept;
-    if entry.pending == 0 && entry.open.is_empty() {
-        roots.remove(&key);
-    }
-    below.sort_by_key(|open| std::cmp::Reverse(open.path.len()));
-    below
-}
-
-fn forget_root_facet(root: &str, epoch: u64, slot: &Arc<crate::pool::Slot>, scope: &str) {
-    let key = (root.to_string(), epoch);
-    let mut roots = root_facets();
-    if let Some(entry) = roots.get_mut(&key) {
-        entry
-            .open
-            .retain(|open| !(Arc::ptr_eq(&open.slot, slot) && open.scope == scope));
-        if entry.pending == 0 && entry.open.is_empty() {
-            roots.remove(&key);
-        }
+fn take_over_cell(tc: &mut v8::PinScope, cell: &str) -> Result<()> { // SHIELD
+    finish_cell_adoption(tc, cell, true)?; // SHIELD
+    let facet = storage::facet_opening(cell).zip(storage::place_of(cell)); // SHIELD
+    match facet.and_then(|(opening, facet)| facet_runs::made_with(&facet.place, opening)) { // SHIELD
+        Some(made_with) => configure_facet(tc, cell, &made_with), // SHIELD
+        None => Ok(()),
     }
 }
 
-async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet, String> {
-    let pending = if host.is_loaded_worker() {
-        Some(PendingFacet::begin(
-            &start.parent.root_scope,
-            start.parent.epoch,
-        )?)
-    } else {
-        None
-    };
-    let slot = host.slot().await?;
-    let file = open_facet_file(&start.parent, &start.name).await?;
-    let mut names = start.parent.facet_path.clone();
-    names.push(start.name.clone());
-    let stream = crate::engine_api::facet_cell(&start.parent.root_scope, &names);
-    let epoch = start.parent.epoch;
-    let scope = facet_scope(
-        &start.class_name,
-        &start.parent_scope,
-        &start.owner,
-        &start.name,
-    );
-    let opening = slot
-        .turn(|worker| {
-            if let Some(pending) = &pending {
-                pending.record(&slot, &scope, &names)?;
-            }
-            worker
-                .own_embedded_cell(
-                    &scope,
-                    &start.parent,
-                    &start.name,
-                    start.id_sc,
-                    start.props_sc,
-                    file,
-                )
-                .map_err(|error| format!("{error}"))
-        })
-        .await
-        .map_err(|error| format!("worker loader facet: {error}"))?;
-    Ok(LoadedFacet {
-        slot,
-        scope,
-        root: start.parent.root_scope,
-        stream,
-        epoch,
-        opening,
-    })
+pub fn facet_is_open(place: &str, epoch: u64) -> bool { // SHIELD
+    facet_runs::is_open(place, epoch) // SHIELD
+} // SHIELD
+
+#[derive(Clone)]
+pub struct Calling { // SHIELD
+    request: Option<RequestId>, // SHIELD
+    sections: Vec<(String, cellobjects_engine_logic::gate::EventId)>, // SHIELD
+    open: Vec<EventOpen>, // SHIELD
+} // SHIELD
+
+type EventOpen = Arc<tokio::sync::watch::Sender<()>>; // SHIELD
+
+pub(crate) struct Visitor(Vec<EventOpen>); // SHIELD
+
+impl Visitor { // SHIELD
+    pub(crate) const NONE: Self = Self(Vec::new()); // SHIELD
+
+    pub(crate) fn has_left(&self) -> bool { // SHIELD
+        !self.0.is_empty() && self.0.iter().all(|open| open.is_closed()) // SHIELD
+    } // SHIELD
+
+    pub(crate) async fn leaves(&self) { // SHIELD
+        if self.0.is_empty() || self.has_left() { // SHIELD
+            return std::future::pending().await; // SHIELD
+        } // SHIELD
+        for open in &self.0 { // SHIELD
+            open.closed().await; // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+struct Called { // SHIELD
+    sections: Vec<(String, cellobjects_engine_logic::gate::EventId)>, // SHIELD
+    open: Vec<Weak<tokio::sync::watch::Sender<()>>>, // SHIELD
+} // SHIELD
+
+impl Calling { // SHIELD
+    fn of( // SHIELD
+        caller: &Arc<IoContext>, // SHIELD
+        section: Option<cellobjects_engine_logic::gate::EventId>, // SHIELD
+        at_most: Option<Duration>, // SHIELD
+    ) -> Self { // SHIELD
+        let called = caller.called.get(); // SHIELD
+        let mut sections = called.map(|called| called.sections.clone()).unwrap_or_default(); // SHIELD
+        sections.extend(caller.cell().zip(section)); // SHIELD
+        let above = called.into_iter().filter(|_| at_most.is_none()).flat_map(|called| &called.open); // SHIELD
+        let mut open: Vec<_> = above.filter_map(Weak::upgrade).filter(|open| !open.is_closed()).collect(); // SHIELD
+        open.push(Arc::new(asyncrt::enqueue_facet_event(caller.continuation_id(), at_most))); // SHIELD
+        Self { request: caller.host_request(), sections, open } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub struct FacetCall { // SHIELD
+    calling: Calling, // SHIELD
+    run: Arc<facet_runs::Run>, // SHIELD
+} // SHIELD
+
+struct FacetCaller { // SHIELD
+    call: FacetCall, // SHIELD
+    heard: Option<Arc<storage::Heard>>, // SHIELD
+    order: CallOrder, // SHIELD
+} // SHIELD
+
+impl FacetCaller { // SHIELD
+    fn of( // SHIELD
+        scope: &mut v8::PinScope,
+        args: &v8::FunctionCallbackArguments,
+    ) -> Result<Self, String> { // SHIELD
+        let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+        let class_name = args.get(1).to_rust_string_lossy(scope);
+        let running = running_object(scope); // SHIELD
+        let parent_scope = facet_parent(scope, args.get(2), running)?; // SHIELD
+        let name = facet_name(scope, args.get(3)); // SHIELD
+        let id_sc = view_bytes(args.get(4)).ok_or("facet identity is not a typed array")?; // SHIELD
+        let props_sc = loader_props_bytes(args.get(5))?; // SHIELD
+        let section = entered_section(scope, args.get(6)); // SHIELD
+        let (number, parent) = // SHIELD
+            facet_of(&parent_scope, &name).map_err(|error| error.to_string())?; // SHIELD
+        let host = FacetHost::of(scope, loader)?; // SHIELD
+        let run = facet_runs::join( // SHIELD
+            &parent, // SHIELD
+            storage::facet_opening(&parent_scope), // SHIELD
+            &number, // SHIELD
+            |place| facet_scope(&class_name, place), // SHIELD
+            |run| { // SHIELD
+                let start = FacetStart { // SHIELD
+                    host, // SHIELD
+                    number: number.clone(), // SHIELD
+                    parent: parent.clone(), // SHIELD
+                    made_with: Arc::new(MadeWith { id_sc, props_sc }), // SHIELD
+                }; // SHIELD
+                start.open(run) // SHIELD
+            }, // SHIELD
+        )?; // SHIELD
+        let caller = event_context(scope); // SHIELD
+        Ok(Self { // SHIELD
+            call: FacetCall { // SHIELD
+                calling: Calling::of(&caller, section, None), // SHIELD
+                run: run.clone(), // SHIELD
+            }, // SHIELD
+            heard: parent.heard, // SHIELD
+            order: enter_call_order(&caller, &run.scope), // SHIELD
+        }) // SHIELD
+    } // SHIELD
+
+    async fn drive( // SHIELD
+        self, // SHIELD
+        job: impl FnOnce(FacetCall, CallOrder) -> CellJob, // SHIELD
+    ) -> Result<(CalledFacet, tokio::task::JoinHandle<()>), String> { // SHIELD
+        let Self { call, heard, order } = self; // SHIELD
+        let run = call.run.clone(); // SHIELD
+        let callers = call.calling.open.clone(); // SHIELD
+        let (working, open) = run.opened().await?; // SHIELD
+        let slot = open.slot.affiliate(); // SHIELD
+        let job = job(call, order); // SHIELD
+        let driving = tokio::spawn(async move { // SHIELD
+            crate::runtime::drive_cell(slot, job, None).await; // SHIELD
+            drop((working, callers)); // SHIELD
+        }); // SHIELD
+        Ok((CalledFacet { run, heard, opening: open.opening }, driving)) // SHIELD
+    } // SHIELD
 }
 
 fn op_facet_rpc(
@@ -6887,69 +7553,32 @@ fn op_facet_rpc(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let class_name = args.get(1).to_rust_string_lossy(scope);
-    let parent_scope = args.get(2).to_rust_string_lossy(scope);
-    let owner = args.get(3).to_rust_string_lossy(scope);
-    let name = args.get(4).to_rust_string_lossy(scope);
-    let Some(id_sc) = view_bytes(args.get(5)) else {
-        return loader_throw(scope, "facet identity is not a typed array");
-    };
-    let props_sc = match loader_props_bytes(args.get(6)) {
-        Ok(props) => props,
-        Err(error) => return loader_throw(scope, &error),
-    };
     let method = args.get(7).to_rust_string_lossy(scope);
     let call_args = view_bytes(args.get(8)).unwrap_or_default();
-    let parent = match storage::storage_identity(&parent_scope) {
-        Ok(Some(parent)) => parent,
-        Ok(None) => {
-            return loader_throw(
-                scope,
-                "facets are available only inside a Durable Object event",
-            )
-        }
-        Err(error) => return loader_throw(scope, &error.to_string()),
+    let caller = match FacetCaller::of(scope, &args) { // SHIELD
+        Ok(caller) => caller, // SHIELD
+        Err(error) => return loader_throw(scope, &error),
     };
-    let host = FacetHost::of(loader);
-    let async_id = asyncrt::enqueue(async move {
-        let facet = prepare_facet(
-            host?,
-            FacetStart {
-                class_name,
-                parent_scope,
-                owner,
-                name,
-                id_sc,
-                props_sc,
-                parent,
-            },
-        )
-        .await?;
+    let async_id = asyncrt::enqueue_on_own_task(async move { // SHIELD
         let (reply, receive) = tokio::sync::oneshot::channel();
-        let job = CellJob::Rpc {
+        let job = |call: FacetCall, order| CellJob::Rpc { // SHIELD
             request_id: None,
-            scope: facet.scope.clone(),
+            scope: call.run.scope.clone(), // SHIELD
+            facet: Some(call), // SHIELD
+            order: Some(order), // SHIELD
             name: None,
             method,
             args: RpcData::V8(call_args.into()),
             reply,
         };
-        let driving = tokio::spawn(crate::runtime::drive_cell(
-            facet.slot.affiliate(),
-            job,
-            None,
-        ));
+        let (facet, driving) = caller.drive(job).await?; // SHIELD
         let replied = receive.await;
         if replied.is_ok() {
             facet.gate_reply().await?;
         }
         match replied {
             Ok(Ok(outcome)) => match outcome.data {
-                RpcData::V8(bytes) => {
-                    facet.gate_reply().await?;
-                    Ok(Vec::<u8>::from(bytes))
-                }
+                RpcData::V8(bytes) => Ok(Vec::<u8>::from(bytes)),
                 RpcData::Json(_) => Err("facet RPC answered JSON".to_string()),
             },
             Ok(Err(error)) => Err(format!("{error}")),
@@ -6967,23 +7596,14 @@ fn op_facet_fetch(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let class_name = args.get(1).to_rust_string_lossy(scope);
-    let parent_scope = args.get(2).to_rust_string_lossy(scope);
-    let owner = args.get(3).to_rust_string_lossy(scope);
-    let name = args.get(4).to_rust_string_lossy(scope);
-    let Some(id_sc) = view_bytes(args.get(5)) else {
-        return loader_throw(scope, "facet identity is not a typed array");
-    };
-    let props_sc = match loader_props_bytes(args.get(6)) {
-        Ok(props) => props,
-        Err(error) => return loader_throw(scope, &error),
-    };
     let url = args.get(7).to_rust_string_lossy(scope);
     let method = args.get(8).to_rust_string_lossy(scope);
     let stream_arg = args.get(11);
     let body = if stream_arg.is_number() {
-        RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
+        match body_named(scope, stream_arg, BodyEnd::Read) { // SHIELD
+            Ok(body) => RequestBody::Stream(body), // SHIELD
+            Err(error) => return loader_throw(scope, &format!("facet: {error}")), // SHIELD
+        } // SHIELD
     } else {
         let Some(bytes) = view_bytes(args.get(9)) else {
             return loader_throw(scope, "facet: the request body is not a typed array");
@@ -6991,60 +7611,37 @@ fn op_facet_fetch(
         RequestBody::Bytes(bytes.into())
     };
     let headers: Vec<(String, String)> =
-        match serde_json::from_str(&args.get(10).to_rust_string_lossy(scope)) {
+        match from_js::value(scope, args.get(10)) { // SHIELD
             Ok(headers) => headers,
             Err(error) => return loader_throw(scope, &format!("facet headers: {error}")),
         };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match body_to_hand_on(scope, stream_id) { // SHIELD
+        Some(stream_id) => match hand_on(scope, stream_id) { // SHIELD
             Ok(guard) => guard,
             Err(error) => return loader_throw(scope, &format!("facet: {error}")), // SHIELD
         },
         None => RequestBodyGuard::of(&body),
     };
-    let parent = match storage::storage_identity(&parent_scope) {
-        Ok(Some(parent)) => parent,
-        Ok(None) => {
-            return loader_throw(
-                scope,
-                "facets are available only inside a Durable Object event",
-            )
-        }
-        Err(error) => return loader_throw(scope, &error.to_string()),
+    let caller = match FacetCaller::of(scope, &args) { // SHIELD
+        Ok(caller) => caller, // SHIELD
+        Err(error) => return loader_throw(scope, &error),
     };
-    let host = FacetHost::of(loader);
     let answers = answer_bodies(scope); // SHIELD
-    let async_id = asyncrt::enqueue(async move {
-        let facet = prepare_facet(
-            host?,
-            FacetStart {
-                class_name,
-                parent_scope,
-                owner,
-                name,
-                id_sc,
-                props_sc,
-                parent,
-            },
-        )
-        .await?;
+    let async_id = asyncrt::enqueue_on_own_task(async move { // SHIELD
         let (reply, receive) = tokio::sync::oneshot::channel();
-        let job = CellJob::Fetch {
+        let job = |call: FacetCall, order| CellJob::Fetch { // SHIELD
             request_id: None,
-            scope: facet.scope.clone(),
+            scope: call.run.scope.clone(), // SHIELD
             name: None,
             url,
             method,
             body,
             headers,
             reply,
-            order: None,
-        };
-        let driving = tokio::spawn(crate::runtime::drive_cell(
-            facet.slot.affiliate(),
-            job,
-            None,
-        ));
+            order: Some(order), // SHIELD
+            facet: Some(call), // SHIELD
+        }; // SHIELD
+        let (facet, driving) = caller.drive(job).await?; // SHIELD
         let replied = receive.await;
         if let Ok(Err(_)) = &replied {
             facet.gate_reply().await?;
@@ -7070,125 +7667,265 @@ fn op_facet_fetch(
     rv.set(promise_for(scope, async_id));
 }
 
-fn op_facet_abort(
+fn facet_tells( // SHIELD
+    cell: &str, // SHIELD
+    position: fn(&str) -> anyhow::Result<Option<u64>>, // SHIELD
+) -> anyhow::Result<Option<impl std::future::Future<Output = Result<(), GateRefusal>> + Send + 'static>> { // SHIELD
+    let Some(facet) = storage::place_of(cell).filter(|it| !it.facet_path.is_empty()) else { // SHIELD
+        return Ok(None);
+    };
+    position(cell)?; // SHIELD
+    let proof = once_committed(cell, move |cell| { // SHIELD
+        let _ = position(cell); // SHIELD
+        facet_proofs::prove(&facet.root_scope, facet.epoch, &facet.place, facet_proofs::Upto::Above) // SHIELD
+    }); // SHIELD
+    Ok(Some(async move { proof.await.map_err(|_| GateRefusal::Dropped)?.await })) // SHIELD
+} // SHIELD
+
+fn once_committed<T: Send + 'static>( // SHIELD
+    cell: &str, // SHIELD
+    say: impl FnOnce(&str) -> T + Send + 'static, // SHIELD
+) -> tokio::sync::oneshot::Receiver<T> { // SHIELD
+    let (tell, said) = tokio::sync::oneshot::channel(); // SHIELD
+    let own = cell.to_string(); // SHIELD
+    let then = move || drop(tell.send(say(&own))); // SHIELD
+    if storage::has_writes_to_commit(cell) { // SHIELD
+        storage::after_writes(cell, Box::new(then)); // SHIELD
+    } else { // SHIELD
+        then(); // SHIELD
+    } // SHIELD
+    said // SHIELD
+} // SHIELD
+
+fn op_stub_event( // SHIELD
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let class_name = args.get(1).to_rust_string_lossy(scope);
-    let parent_scope = args.get(2).to_rust_string_lossy(scope);
-    let owner = args.get(3).to_rust_string_lossy(scope);
-    let name = args.get(4).to_rust_string_lossy(scope);
-    let host = FacetHost::of(loader);
-    let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
-    let root = storage::storage_identity(&parent_scope)
-        .ok()
-        .flatten()
-        .map(|parent| {
-            let mut path = parent.facet_path;
-            path.push(name.clone());
-            (parent.root_scope, parent.epoch, path)
-        });
-    let async_id = asyncrt::enqueue(async move {
-        let host = host?;
-        let recorded = host.is_loaded_worker();
-        let slot = host.slot().await?;
-        const ABORTED: &str = "the Durable Object facet was aborted";
-        let below = match &root {
-            Some((root, epoch, path)) => take_recorded_facets_below(root, *epoch, path),
-            None => Vec::new(),
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let call = args.get(1).to_rust_string_lossy(scope); // SHIELD
+    let made_in = entered_section(scope, args.get(2)); // SHIELD
+    let section = entered_section(scope, args.get(3)); // SHIELD
+    let (caller, at_most) = calling_event(scope); // SHIELD
+    let (Some(slot), Some(own)) = (crate::pool::current_slot(), storage::place_of(&cell)) else { // SHIELD
+        return loader_throw(scope, "the Durable Object of this RPC stub is not open"); // SHIELD
+    }; // SHIELD
+    let calling_cell = running_or_named(scope, args.get(5)).filter(|cell| !cell.is_empty()); // SHIELD
+    let telling = calling_cell.as_deref().map(storage::place_of); // SHIELD
+    if let Some(None) = telling { // SHIELD
+        return loader_throw(scope, "the Durable Object whose code calls this RPC stub has ended"); // SHIELD
+    } // SHIELD
+    let of_the_room = |it: &storage::StorageIdentity| it.root_scope == own.root_scope; // SHIELD
+    let beside = telling.flatten().filter(of_the_room); // SHIELD
+    let teller = calling_cell.as_deref().filter(|_| beside.is_some()); // SHIELD
+    let state = actor_runtime_state(scope);
+    let saved = teller.and_then(|teller| turn_watch::open_instance(&state, teller)); // SHIELD
+    let teller_ends = saved.map(|it| turn_watch::EventEnd::of(&state, &it)).unwrap_or_default(); // SHIELD
+    let told = match teller.map(|teller| facet_tells(teller, storage::write_position)).transpose() { // SHIELD
+        Ok(told) => told.flatten(), // SHIELD
+        Err(error) => return loader_throw(scope, &error.to_string()),
+    };
+    let facet = match storage::facet_opening(&cell) { // SHIELD
+        None => None, // SHIELD
+        Some(opening) => { // SHIELD
+            let Some((run, working)) = facet_runs::at_work(&own.place, opening) else { // SHIELD
+                return loader_throw(scope, "the parent Durable Object stopped"); // SHIELD
+            }; // SHIELD
+            match storage::storage_identity(&own.root_scope) { // SHIELD
+                Ok(room) => { // SHIELD
+                    if let Some(caller) = room.as_ref().or(beside.as_ref()) { // SHIELD
+                        run.heard.hear(caller.root_saves); // SHIELD
+                    } // SHIELD
+                }
+                Err(error) => return loader_throw(scope, &error.to_string()),
+            }
+            Some((run, working)) // SHIELD
+        } // SHIELD
+    }; // SHIELD
+    let mut stays = None; // SHIELD
+    let goes_with = caller.cell().as_deref().and_then(storage::place_of); // SHIELD
+    let calling = if goes_with.as_ref().is_some_and(of_the_room) { // SHIELD
+        Calling::of(&caller, section, at_most) // SHIELD
+    } else { // SHIELD
+        let maker = origin_arg(scope, args.get(4)).and_then(|id| actor_runtime_state(scope).io_context(id)); // SHIELD
+        let request = maker.and_then(|maker| maker.host_request()); // SHIELD
+        let (visitor, waits) = tokio::sync::watch::channel(()); // SHIELD
+        stays = Some(waits); // SHIELD
+        Calling { request, sections: Vec::new(), open: vec![Arc::new(visitor)] } // SHIELD
+    }; // SHIELD
+    let section = sections::entered(&cell, &calling.sections, made_in); // SHIELD
+    let order = enter_call_order(&caller, &format!("{cell} by a stub {section:?}")); // SHIELD
+    let (facet, working) = facet.unzip(); // SHIELD
+    let called = facet.clone(); // SHIELD
+    let heard = beside.and_then(|beside| beside.heard); // SHIELD
+    let callers = calling.open.clone(); // SHIELD
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let job = CellJob::Stub { // SHIELD
+        scope: cell, // SHIELD
+        call, // SHIELD
+        section, // SHIELD
+        calling, // SHIELD
+        facet, // SHIELD
+        order: Some(order), // SHIELD
+        reply, // SHIELD
+    }; // SHIELD
+    let slot = slot.affiliate(); // SHIELD
+    tokio::spawn(async move {
+        let told = match told { // SHIELD
+            Some(told) => told.await.inspect_err(|why| end_refused(&teller_ends, &own.root_scope, why)), // SHIELD
+            None => Ok(()),
         };
-        for RecordedFacet { slot, scope, .. } in below {
-            if let Err(error) = slot.turn(|worker| worker.own_cell(&scope, None)).await {
-                tracing::warn!(facet = %scope, %error, "a facet did not close with its parent");
-            }
-            ws_close_facet(&scope, ABORTED);
+        match told {
+            Ok(()) => drop(crate::runtime::drive_cell(slot, job, None).await), // SHIELD
+            Err(refusal) => job.fail(anyhow!("facet call: {refusal}")), // SHIELD
+        } // SHIELD
+        drop((working, callers)); // SHIELD
+    }); // SHIELD
+    let before = asyncrt::spawn_count();
+    let answer = async move { // SHIELD
+        let _stays = stays; // SHIELD
+        let replied = receive.await;
+        if let (Ok(_), Some(facet)) = (&replied, &called) { // SHIELD
+            facet.prove_answer(facet_proofs::Upto::Above).await?; // SHIELD
+        } // SHIELD
+        if let (Some(heard), Ok(reply)) = (heard, &replied) { // SHIELD
+            heard.hear(match called { // SHIELD
+                Some(facet) => facet.heard.saves(), // SHIELD
+                None => { // SHIELD
+                    let positions = crate::engine_api::answer_positions(reply); // SHIELD
+                    let saves = positions.and_then(|(save, observed)| save.map(AskedSave::position).max(observed)); // SHIELD
+                    storage::RootSaves { position: saves.unwrap_or(0), observed: saves } // SHIELD
+                } // SHIELD
+            }); // SHIELD
         }
-        let (closed, outcome) = match &root {
-            Some((root, _, path)) => {
-                slot.turn(|worker| worker.close_facet_tree(&facet_scope, root, path))
-                    .await
-            }
-            None => {
-                let outcome = slot
-                    .turn(|worker| worker.own_cell(&facet_scope, None))
-                    .await
-                    .map(|_| ());
-                (vec![facet_scope.clone()], outcome)
-            }
-        };
-        for scope in &closed {
-            ws_close_facet(scope, ABORTED);
-        }
-        if let (true, Some((root, epoch, _))) = (recorded, &root) {
-            forget_root_facet(root, *epoch, &slot, &facet_scope);
-        }
-        outcome.map_err(|error| format!("abort facet: {error}"))?;
-        Ok(Vec::new())
-    });
+        match replied {
+            Ok(Ok(outcome)) => match outcome.data {
+                RpcData::V8(bytes) => Ok(Vec::<u8>::from(bytes)),
+                RpcData::Json(_) => Err("the RPC stub answered JSON".to_string()), // SHIELD
+            },
+            Ok(Err(error)) => Err(format!("{error}")),
+            Err(_) => Err("the Durable Object of this RPC stub has ended".to_string()), // SHIELD
+        } // SHIELD
+    }; // SHIELD
+    let async_id = match at_most { // SHIELD
+        None => asyncrt::enqueue_on_own_task(answer), // SHIELD
+        Some(at_most) => asyncrt::enqueue_on_own_task_at_most(at_most, unanswered(at_most), answer), // SHIELD
+    }; // SHIELD
+    let driver = operation_continuation_id(scope); // SHIELD
+    if let (None, Some(event)) = (open_event(scope, driver), caller.continuation_id()) { // SHIELD
+        asyncrt::attribute_spawns(before, event); // SHIELD
+    } // SHIELD
     rv.set(promise_for(scope, async_id));
+}
+
+fn op_facet_abort(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let running = running_or_named(scope, args.get(0)); // SHIELD
+    let parent_scope = match facet_parent(scope, args.get(0), running) { // SHIELD
+        Ok(parent) => parent, // SHIELD
+        Err(error) => return loader_throw(scope, error), // SHIELD
+    }; // SHIELD
+    let name = facet_name(scope, args.get(1)); // SHIELD
+    let number = match crate::facet_table::find(&parent_scope, &name) { // SHIELD
+        Ok(number) => number, // SHIELD
+        Err(error) => return loader_throw(scope, &error.to_string()),
+    };
+    if let (Some(number), Some(parent)) = (number, storage::place_of(&parent_scope)) { // SHIELD
+        let reason = args.get(2).to_rust_string_lossy(scope);
+        end_facets_for(scope, &parent, &[number], &reason); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn end_facets_for( // SHIELD
+    scope: &mut v8::PinScope,
+    parent: &storage::StorageIdentity,
+    numbers: &[String], // SHIELD
+    reason: &str,
+) {
+    let cut = turn_watch::Cut::Reset { // SHIELD
+        reason: reason.into(), // SHIELD
+        mark: "".into(), // SHIELD
+        own: true, // SHIELD
+    }; // SHIELD
+    let state = actor_runtime_state(scope);
+    let numbers = numbers.iter().map(String::as_str).collect(); // SHIELD
+    end_facets(scope, &state, parent, Some(&numbers), &cut); // SHIELD
+} // SHIELD
+
+fn end_deleted_facets( // SHIELD
+    scope: &mut v8::PinScope,
+    parent: storage::StorageIdentity,
+    numbers: Vec<String>, // SHIELD
+) { // SHIELD
+    end_facets_for(scope, &parent, &numbers, "Facet was deleted."); // SHIELD
+    forget_facets(parent, numbers); // SHIELD
 }
 
 fn op_facet_delete(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
-) {
-    let parent_scope = args.get(0).to_rust_string_lossy(scope);
-    let name = args.get(1).to_rust_string_lossy(scope);
-    let parent = match storage::storage_identity(&parent_scope) {
-        Ok(Some(parent)) => parent,
-        Ok(None) => {
-            return loader_throw(
-                scope,
-                "facets are available only inside a Durable Object event",
-            )
-        }
-        Err(error) => return loader_throw(scope, &error.to_string()),
-    };
-    if let Err(error) = storage::delete_legacy_facet(&parent, &name) {
-        return loader_throw(scope, &format!("delete facet storage: {error}"));
-    }
-    let mut names = parent.facet_path.clone();
-    names.push(name);
-    let async_id = asyncrt::enqueue(async move {
-        let Some(sender) = FACET_TX.get() else {
-            let (path, _) = open_facet_file(&parent, names.last().unwrap()).await?;
-            for suffix in ["", "-wal", "-shm"] {
-                let mut file = path.clone().into_os_string();
-                file.push(suffix);
-                let _ = asyncrt::fs().remove_file(std::path::Path::new(&file));
-            }
-            return Ok(Vec::new());
-        };
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        let request = FacetReq::Delete {
-            root: parent.root_scope,
-            epoch: parent.epoch,
-            names,
-            reply,
-        };
-        sender
-            .send(request)
-            .map_err(|_| "the facet channel closed".to_string())?;
-        receive
-            .await
-            .map_err(|_| "the facet delete was dropped".to_string())?
-            .map_err(|error| format!("delete facet storage: {error:#}"))?;
-        Ok(Vec::new())
-    });
-    rv.set(promise_for(scope, async_id));
-}
-
-fn op_loader_drop(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    if let Some(entry) = loader_registry().lock().unwrap().remove(&id) {
-        asyncrt::op_handle().spawn(async move { drop(entry.state) });
+    let running = running_or_named(scope, args.get(0)); // SHIELD
+    let parent_scope = match facet_parent(scope, args.get(0), running) { // SHIELD
+        Ok(parent) => parent, // SHIELD
+        Err(error) => return loader_throw(scope, error), // SHIELD
+    }; // SHIELD
+    let name = facet_name(scope, args.get(1)); // SHIELD
+    if FACET_TX.get().is_none() { // SHIELD
+        return loader_throw(scope, &format!("delete facet storage: {NO_FACETS}")); // SHIELD
+    } // SHIELD
+    let Some(parent) = storage::place_of(&parent_scope) else { // SHIELD
+        return loader_throw(scope, NO_PARENT); // SHIELD
+    }; // SHIELD
+    match crate::facet_table::delete(&parent_scope, &name) { // SHIELD
+        Ok(Some(number)) => end_deleted_facets(scope, parent, vec![number]), // SHIELD
+        Ok(None) => {}
+        Err(error) => loader_throw(scope, &error.to_string()),
+    }
+}
+
+impl Worker {
+    pub(crate) fn begin_sweep(&mut self, scope: &str, parent: &storage::StorageIdentity) -> bool { // SHIELD
+        let (_locker, _cells) = self.lock();
+        crate::facet_table::begin_sweep(scope, parent) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn sweep_facets( // SHIELD
+        &mut self, // SHIELD
+        scope: &str, // SHIELD
+        parent: storage::StorageIdentity,
+        stored: Vec<String>, // SHIELD
+    ) { // SHIELD
+        let (_locker, _cells) = self.lock();
+        match crate::facet_table::dead(scope, &parent, stored) { // SHIELD
+            Ok(dead) => { // SHIELD
+                let Some(first) = dead.first() else { // SHIELD
+                    return;
+                };
+                tracing::info!(parent = %parent.place, count = dead.len(), %first, "facets without a line are deleted"); // SHIELD
+                forget_facets(parent, dead); // SHIELD
+            }
+            Err(error) => {
+                tracing::warn!(parent = %parent.place, %error, "no sweep of an object's facets"); // SHIELD
+            } // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn all_facets_deleted(scope: &mut v8::PinScope, parent_scope: &str, numbers: Vec<String>) { // SHIELD
+    if let Some(parent) = storage::place_of(parent_scope) { // SHIELD
+        end_deleted_facets(scope, parent, numbers); // SHIELD
+    } // SHIELD
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    let parent = v8::String::new(tc, parent_scope).unwrap().into(); // SHIELD
+    let _ = call_whole(tc, "__allFacetsDeleted", &[parent]); // SHIELD
+    if tc.has_terminated() { // SHIELD
+        tc.rethrow(); // SHIELD
     }
 }
 
@@ -7221,7 +7958,10 @@ fn op_do_call_impl(
     let method = args.get(3).to_rust_string_lossy(scope);
     let stream_arg = args.get(6);
     let body = if stream_arg.is_number() {
-        RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
+        match body_named(scope, stream_arg, BodyEnd::Read) { // SHIELD
+            Ok(body) => RequestBody::Stream(body), // SHIELD
+            Err(error) => return loader_throw(scope, &format!("durable object: {error}")), // SHIELD
+        } // SHIELD
     } else {
         let Some(bytes) = view_bytes(args.get(4)) else {
             return loader_throw(
@@ -7232,7 +7972,7 @@ fn op_do_call_impl(
         RequestBody::Bytes(bytes.into())
     };
     let headers: Vec<(String, String)> =
-        match serde_json::from_str(&args.get(5).to_rust_string_lossy(scope)) {
+        match from_js::value(scope, args.get(5)) { // SHIELD
             Ok(headers) => headers,
             Err(error) => {
                 return loader_throw(
@@ -7244,26 +7984,19 @@ fn op_do_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match body_to_hand_on(scope, stream_id) { // SHIELD
+        Some(stream_id) => match hand_on(scope, stream_id) { // SHIELD
             Ok(guard) => guard,
             Err(error) => return loader_throw(scope, &format!("durable object: {error}")), // SHIELD
         },
         None => RequestBodyGuard::of(&body),
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let order = Some(enter_call_order(current_context(), &cell));
-    let request_id = next_do_request_id();
-    let (cancel_sender, cancel) = tokio::sync::oneshot::channel();
-    do_call_cancels()
-        .lock()
-        .unwrap()
-        .insert(request_id, cancel_sender);
-    let mut cancel_guard = DoCallCancelGuard::new(request_id);
     let event = event_context(scope); // SHIELD
+    let order = Some(enter_call_order(&event, &cell)); // SHIELD
+    let (request_id, cancel, mut cancel_guard) = cancellable_call(scope); // SHIELD
     let gate = egress_gate_request(&event, cellobjects_engine_logic::Channel::CellRpc); // SHIELD
     let request = DoCallReq {
         caller: event.host_request(), // SHIELD
-        request_id: Some(request_id),
         cancel: Some(cancel),
         deliver_abort_to_handler: cancellable,
         scope: cell,
@@ -7317,9 +8050,16 @@ fn op_do_call_cancel(
     let Some(request_id) = parse_request_id(&request_id) else {
         return;
     };
-    if let Some(cancel) = do_call_cancels().lock().unwrap().remove(&request_id) {
+    let id = CancelId::new(isolate_holder(scope), request_id); // SHIELD
+    if let Some(cancel) = do_call_cancels().lock().unwrap().remove(&id) {
         let _ = cancel.send(Withdrawal::Aborted); // SHIELD
-    }
+    } // SHIELD
+} // SHIELD
+
+fn random_signal_number() -> RequestId { // SHIELD
+    let mut number = [0; 16]; // SHIELD
+    getrandom::fill(&mut number).expect("OS random source unavailable"); // SHIELD
+    RequestId::from_ne_bytes(number) // SHIELD
 }
 
 fn op_rpc_signal_new(
@@ -7327,11 +8067,13 @@ fn op_rpc_signal_new(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let signal = next_request_id();
-    rpc_signals()
-        .lock()
-        .unwrap()
-        .insert(signal, RpcSignalState::Live(HashMap::new()));
+    let signal = random_signal_number(); // SHIELD
+    let made = RpcSignal { // SHIELD
+        source: isolate_holder(scope), // SHIELD
+        state: RpcSignalState::Live(LiveSignal::default()), // SHIELD
+    }; // SHIELD
+    let id = (application(scope), signal); // SHIELD
+    rpc_signals().lock().unwrap().insert(id, made); // SHIELD
     let signal = v8::String::new(scope, &request_id_string(signal)).unwrap();
     rv.set(signal.into());
 }
@@ -7341,26 +8083,43 @@ fn op_rpc_signal_abort(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
+    let Some(signal) = rpc_signal(scope, args.get(0)) else { // SHIELD
         return;
     };
+    let source = isolate_holder(scope); // SHIELD
     let reason = view_bytes(args.get(1)).unwrap_or_default();
-    let subscribers = {
-        let mut signals = rpc_signals().lock().unwrap();
-        let Some(state) = signals.get_mut(&signal) else {
-            return;
-        };
-        match std::mem::replace(state, RpcSignalState::Aborted(reason.clone())) {
-            RpcSignalState::Live(subscribers) => subscribers,
-            RpcSignalState::Aborted(prior) => {
-                *state = RpcSignalState::Aborted(prior);
-                return;
-            }
-        }
+    if own_live_signal(&mut rpc_signals().lock().unwrap(), &signal, &source).is_none() { // SHIELD
+        return; // SHIELD
+    } // SHIELD
+    let cell = running_or_named(scope, args.get(2)).filter(|cell| !cell.is_empty()); // SHIELD
+    let cell = cell.or_else(|| event_context(scope).cell()); // SHIELD
+    let told = match cell.as_deref().map(|cell| facet_tells(cell, storage::position_so_far)).transpose() { // SHIELD
+        Ok(told) => told.flatten(), // SHIELD
+        Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    for subscriber in subscribers.into_values() {
-        let _ = subscriber.send(Some(reason.clone()));
-    }
+    let by = cell.map(|cell| { // SHIELD
+        once_committed(&cell, |cell| { // SHIELD
+            let saves = storage::position_so_far(cell).ok().and_then(|sample| storage::identity(cell, sample)); // SHIELD
+            Some((storage::place_of(cell)?.root_scope, saves.map(|teller| teller.root_saves))) // SHIELD
+        }) // SHIELD
+    }); // SHIELD
+    let mut abort = Box::pin(async move { // SHIELD
+        if let Some(told) = told { // SHIELD
+            told.await.ok()?; // SHIELD
+        } // SHIELD
+        let by = match by { // SHIELD
+            Some(by) => by.await.ok()?, // SHIELD
+            None => None, // SHIELD
+        }; // SHIELD
+        Some(SignalAbort { reason, by }) // SHIELD
+    }); // SHIELD
+    if let Some(abort) = futures_util::FutureExt::now_or_never(&mut abort) { // SHIELD
+        return settle_signal(&signal, abort); // SHIELD
+    } // SHIELD
+    if let Some(live) = own_live_signal(&mut rpc_signals().lock().unwrap(), &signal, &source) { // SHIELD
+        live.aborting = true; // SHIELD
+    } // SHIELD
+    asyncrt::op_handle().spawn(async move { settle_signal(&signal, abort.await) }); // SHIELD
 }
 
 fn op_rpc_signal_release(
@@ -7368,12 +8127,23 @@ fn op_rpc_signal_release(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
+    let Some(signal) = rpc_signal(scope, args.get(0)) else { // SHIELD
         return;
     };
-    let state = rpc_signals().lock().unwrap().remove(&signal);
-    if let Some(RpcSignalState::Live(subscribers)) = state {
-        for subscriber in subscribers.into_values() {
+    let source = isolate_holder(scope); // SHIELD
+    let released = { // SHIELD
+        let mut signals = rpc_signals().lock().unwrap();
+        if let Some(live) = own_live_signal(&mut signals, &signal, &source).filter(|live| live.aborting) { // SHIELD
+            live.released = true; // SHIELD
+            return; // SHIELD
+        } // SHIELD
+        let its_own = signals // SHIELD
+            .get(&signal) // SHIELD
+            .is_some_and(|signal| signal.source == source); // SHIELD
+        its_own.then(|| signals.remove(&signal)).flatten() // SHIELD
+    }; // SHIELD
+    if let Some(RpcSignalState::Live(live)) = released.map(|signal| signal.state) { // SHIELD
+        for subscriber in live.subscribers.into_values() { // SHIELD
             let _ = subscriber.send(None);
         }
     }
@@ -7384,16 +8154,13 @@ fn op_rpc_signal_unsubscribe(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
+    let Some(signal) = rpc_signal(scope, args.get(0)) else { // SHIELD
         return;
     };
     let Some(subscription) = parse_request_id(&args.get(1).to_rust_string_lossy(scope)) else {
         return;
     };
-    if let Some(RpcSignalState::Live(subscribers)) = rpc_signals().lock().unwrap().get_mut(&signal)
-    {
-        subscribers.remove(&subscription);
-    }
+    unsubscribe_rpc_signal(&signal, subscription); // SHIELD
 }
 
 fn op_rpc_signal_poll(
@@ -7401,15 +8168,21 @@ fn op_rpc_signal_poll(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
+    let Some(signal) = rpc_signal(scope, args.get(0)) else { // SHIELD
         return;
     };
-    let signals = rpc_signals().lock().unwrap();
-    match signals.get(&signal) {
-        Some(RpcSignalState::Aborted(reason)) => {
-            rv.set(bytes_value(scope, reason.clone()));
+    let abort = match rpc_signals().lock().unwrap().get(&signal).map(|signal| &signal.state) { // SHIELD
+        Some(RpcSignalState::Aborted(abort)) => Some(abort.clone()), // SHIELD
+        Some(RpcSignalState::Live(_)) => return, // SHIELD
+        None => None, // SHIELD
+    }; // SHIELD
+    match abort { // SHIELD
+        Some(abort) => { // SHIELD
+            let reason = abort.tell(&signal_hearer(scope, &args)); // SHIELD
+            if !reason.is_empty() { // SHIELD
+                rv.set(bytes_value(scope, reason)); // SHIELD
+            } // SHIELD
         }
-        Some(RpcSignalState::Live(_)) => {}
         None => rv.set(v8::null(scope).into()),
     }
 }
@@ -7419,33 +8192,31 @@ fn op_rpc_signal_wait(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let signal_text = args.get(0).to_rust_string_lossy(scope);
-    let Some(signal) = parse_request_id(&signal_text) else {
+    let Some(signal) = rpc_signal(scope, args.get(0)) else { // SHIELD
         return loader_throw(scope, "invalid RPC AbortSignal id");
     };
-    let subscription = next_request_id();
+    let hearer = signal_hearer(scope, &args); // SHIELD
+    let subscription = random_signal_number(); // SHIELD
     let (tx, rx) = tokio::sync::oneshot::channel();
     let immediate = {
         let mut signals = rpc_signals().lock().unwrap();
-        match signals.get_mut(&signal) {
-            Some(RpcSignalState::Live(subscribers)) => {
-                subscribers.insert(subscription, tx);
+        match signals.get_mut(&signal).map(|signal| &mut signal.state) { // SHIELD
+            Some(RpcSignalState::Live(live)) => { // SHIELD
+                live.subscribers.insert(subscription, tx); // SHIELD
                 None
             }
-            Some(RpcSignalState::Aborted(reason)) => Some(Some(reason.clone())),
+            Some(RpcSignalState::Aborted(abort)) => Some(Some(abort.clone())), // SHIELD
             None => Some(None),
         }
     };
+    let guard = RpcSignalSubscriptionGuard { signal, subscription }; // SHIELD
     let id = asyncrt::enqueue_unrefed(async move {
-        let _guard = RpcSignalSubscriptionGuard {
-            signal,
-            subscription,
-        };
-        let reason = match immediate {
-            Some(reason) => reason,
+        let _guard = guard;
+        let abort = match immediate { // SHIELD
+            Some(abort) => abort, // SHIELD
             None => rx.await.unwrap_or(None),
         };
-        Ok(reason.unwrap_or_default())
+        Ok(abort.map(|abort| abort.tell(&hearer)).unwrap_or_default()) // SHIELD
     });
     let promise = promise_for(scope, id);
     if let Some(object) = promise.to_object(scope) {
@@ -7470,6 +8241,7 @@ fn op_rpc_call(
     let event = event_context(scope); // SHIELD
     let gate = egress_gate_request(&event, cellobjects_engine_logic::Channel::CellRpc); // SHIELD
     let request = RpcCallReq {
+        order: enter_call_order(&event, &cell), // SHIELD
         caller: event.host_request(), // SHIELD
         scope: cell,
         name,
@@ -7495,8 +8267,10 @@ fn op_fetch(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let context = event_context(scope);
-    if let Err(error) = context.charge_subrequest() {
+    if let Some(refusal) = tcp::refused_at_top_level() { // SHIELD
+        return loader_throw(scope, refusal); // SHIELD
+    } // SHIELD
+    if let Err(error) = charge_subrequest(scope) { // SHIELD
         return loader_throw(scope, &error);
     }
     let egress = actor_runtime_state(scope).egress.clone();
@@ -7515,17 +8289,17 @@ fn op_fetch(
     let body: Option<RequestBody> = if body_arg.is_undefined() || body_arg.is_null() {
         None
     } else if stream_arg.is_number() {
-        Some(RequestBody::Stream(
-            stream_arg.number_value(scope).unwrap_or(0.0) as u64,
-        ))
+        match body_named(scope, stream_arg, BodyEnd::Read) { // SHIELD
+            Ok(body) => Some(RequestBody::Stream(body)), // SHIELD
+            Err(error) => return loader_throw(scope, &format!("fetch: {error}")), // SHIELD
+        } // SHIELD
     } else {
         match view_bytes(body_arg) {
             Some(bytes) => Some(RequestBody::Bytes(bytes.into())),
             None => return loader_throw(scope, "fetch: the request body is not a typed array"),
         }
     };
-    let raw_headers = args.get(3).to_rust_string_lossy(scope);
-    let headers: Vec<(String, String)> = match serde_json::from_str(&raw_headers) {
+    let headers: Vec<(String, String)> = match from_js::value(scope, args.get(3)) { // SHIELD
         Ok(headers) => headers,
         Err(error) => {
             return loader_throw(
@@ -7543,7 +8317,7 @@ fn op_fetch(
         .filter(|length| (0.0..=9_007_199_254_740_991.0).contains(length) && length.fract() == 0.0) // SHIELD
         .map(|length| length as u64); // SHIELD
     let body_guard = match body.as_ref().and_then(RequestBody::stream_id) { // SHIELD
-        Some(stream_id) => match body_to_hand_on(scope, stream_id) { // SHIELD
+        Some(stream_id) => match hand_on(scope, stream_id) { // SHIELD
             Ok(guard) => guard,
             Err(error) => return loader_throw(scope, &format!("fetch: {error}")), // SHIELD
         },
@@ -7555,17 +8329,8 @@ fn op_fetch(
     }
     if egress == EgressPolicy::Channel { // SHIELD
         let (request_id, cancel, cancel_guard) = if cancellable {
-            let request_id = next_do_request_id();
-            let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-            do_call_cancels()
-                .lock()
-                .unwrap()
-                .insert(request_id, cancel_sender);
-            (
-                Some(request_id),
-                Some(cancel_receiver),
-                Some(DoCallCancelGuard::new(request_id)),
-            )
+            let (request_id, cancelled, guard) = cancellable_call(scope); // SHIELD
+            (Some(request_id), Some(cancelled), Some(guard)) // SHIELD
         } else {
             (None, None, None)
         };
@@ -7624,17 +8389,8 @@ fn op_fetch(
     }
     if let EgressPolicy::Broker(broker) = egress {
         let (request_id, cancel, cancel_guard) = if cancellable {
-            let request_id = next_do_request_id();
-            let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-            do_call_cancels()
-                .lock()
-                .unwrap()
-                .insert(request_id, cancel_sender);
-            (
-                Some(request_id),
-                Some(cancel_receiver),
-                Some(DoCallCancelGuard::new(request_id)),
-            )
+            let (request_id, cancelled, guard) = cancellable_call(scope); // SHIELD
+            (Some(request_id), Some(cancelled), Some(guard)) // SHIELD
         } else {
             (None, None, None)
         };
@@ -7643,17 +8399,17 @@ fn op_fetch(
         let gate = egress_gate_request(&event, cellobjects_engine_logic::Channel::Fetch); // SHIELD
         let request = SvcCallReq {
             caller: event.host_request(), // SHIELD
-            cancel,
+            cancel, // SHIELD
             generation: broker.generation,
-            script: broker.script,
-            entrypoint: broker.entrypoint,
+            target: broker.target, // SHIELD
             url,
             method,
             body: body.unwrap_or_else(|| RequestBody::Bytes(Vec::new().into())),
             body_guard,
             headers,
-            reply: tx,
-        };
+            cf: args.get(8).to_rust_string_lossy(scope), // SHIELD
+            reply: tx, // SHIELD
+        }; // SHIELD
         let answers = answer_bodies(scope); // SHIELD
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
@@ -7682,11 +8438,10 @@ fn op_asset_fetch(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let script = args.get(0).to_rust_string_lossy(scope);
-    let method = args.get(1).to_rust_string_lossy(scope);
-    let url = args.get(2).to_rust_string_lossy(scope);
+    let method = args.get(0).to_rust_string_lossy(scope);
+    let url = args.get(1).to_rust_string_lossy(scope);
     let headers: Vec<(String, String)> =
-        match serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)) {
+        match from_js::value(scope, args.get(2)) { // SHIELD
             Ok(headers) => headers,
             Err(error) => {
                 return loader_throw(
@@ -7698,21 +8453,20 @@ fn op_asset_fetch(
     let generation = current_generation(scope);
     let caller = event_context(scope).host_request(); // SHIELD
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let sent = ASSET_CALL_TX.get().is_some_and(|sender| {
-        sender
-            .send(AssetCallReq {
-                caller,
-                generation,
-                script,
-                url,
-                method,
-                headers,
-                reply: tx,
-            })
-            .is_ok()
-    });
     let answers = answer_bodies(scope); // SHIELD
     let id = asyncrt::enqueue(async move {
+        let sent = ASSET_CALL_TX.get().is_some_and(|sender| {
+            sender
+                .send(AssetCallReq {
+                    caller,
+                    generation,
+                    url,
+                    method,
+                    headers,
+                    reply: tx,
+                })
+                .is_ok()
+        });
         if !sent {
             return Err("no asset resolver channel".to_string());
         }
@@ -7728,7 +8482,7 @@ fn op_asset_fetch(
 fn tee_http_stream(
     service: &Arc<HttpStreamService>,
     source: HttpTransferredStream,
-) -> Result<(u64, u64), &'static str> {
+) -> Result<(BodyRef, BodyRef), &'static str> { // SHIELD
     let (ids, pump) = prepare_http_stream_tee(service, source)?;
     asyncrt::op_handle().spawn(pump);
     Ok(ids)
@@ -7739,12 +8493,12 @@ fn op_http_stream_read(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let service = http_stream_service();
-    event_context(scope).reads_body(stream_id); // SHIELD
-    let read = http_stream_read(service, stream_id);
+    let read = body_named(scope, args.get(0), BodyEnd::Read).map(|body| { // SHIELD
+        event_context(scope).reads_body(body); // SHIELD
+        http_stream_read(http_stream_service(), body) // SHIELD
+    }); // SHIELD
     let id = asyncrt::enqueue(async move {
-        match read.await? {
+        match read?.await? { // SHIELD
             Some(bytes) => Ok(asyncrt::OpOut::Bytes(bytes)),
             None => Ok(asyncrt::OpOut::Str(HTTP_STREAM_DONE.into())),
         }
@@ -7755,16 +8509,19 @@ fn op_http_stream_read(
 fn op_http_stream_tee(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
-    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let service = http_stream_service();
-    let source = service.checkout_transfer(stream_id, None).ok();
-    let Some(source) = source else {
-        let message = v8::String::new(scope, "response stream is no longer available").unwrap();
-        let exception = v8::Exception::type_error(scope, message);
-        scope.throw_exception(exception);
-        return;
+    let taken = body_named(scope, args.get(0), BodyEnd::Read) // SHIELD
+        .and_then(|body| Ok((body, service.checkout_transfer(body, None)?))); // SHIELD
+    let (stream_id, source) = match taken { // SHIELD
+        Ok(taken) => taken, // SHIELD
+        Err(why) => { // SHIELD
+            let message = v8_strings::words(scope, &why); // SHIELD
+            let exception = v8::Exception::type_error(scope, message);
+            scope.throw_exception(exception);
+            return;
+        }
     };
     let ids = match tee_http_stream(&service, source) {
         Ok(ids) => ids,
@@ -7775,9 +8532,9 @@ fn op_http_stream_tee(
             return;
         }
     };
-    current_context().replace_body_stream(stream_id, &service, ids);
-    let json = serde_json::to_string(&ids).unwrap();
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    event_context(scope).replace_body_stream(stream_id, &service, ids); // SHIELD
+    let json = serde_json::to_string(&(ids.0.number(), ids.1.number())).unwrap(); // SHIELD
+    v8_strings::answer(scope, rv, &json); // SHIELD
 }
 
 fn op_http_stream_cancel(
@@ -7785,8 +8542,9 @@ fn op_http_stream_cancel(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    http_stream_service().cancel_source(stream_id);
+    if let Ok(body) = body_named(scope, args.get(0), BodyEnd::GiveUp) { // SHIELD
+        http_stream_service().cancel_source(body); // SHIELD
+    } // SHIELD
 }
 
 fn op_response_stream_create(
@@ -7796,42 +8554,50 @@ fn op_response_stream_create(
 ) {
     let (writer, receiver) = tokio::sync::mpsc::channel(1);
     let (finished, _) = tokio::sync::watch::channel(false);
-    let Some(stream_id) = http_stream_service()
-        .register_response_pair(receiver, ResponseStreamWriter::new(writer, finished))
-    else {
+    let holder = holder(scope); // SHIELD
+    let Some(stream_id) = http_stream_service().register_response_pair(
+        receiver,
+        ResponseStreamWriter::new(writer, finished), // SHIELD
+        holder, // SHIELD
+    ) else {
         let message = v8::String::new(scope, HTTP_STREAM_REGISTRATION_CLOSED).unwrap();
         let exception = v8::Exception::type_error(scope, message);
         scope.throw_exception(exception);
         return;
     };
     current_context()
-        .response_streams // SHIELD
-        .lock() // SHIELD
-        .unwrap() // SHIELD
+        .produced
+        .lock()
+        .unwrap()
         .push(stream_id); // SHIELD
-    rv.set(v8::Number::new(scope, stream_id as f64).into());
+    rv.set(v8::Number::new(scope, stream_id.number() as f64).into()); // SHIELD
 }
 
-const RESPONSE_STREAM_ABANDONED: &str = // SHIELD
-    "the Worker's request ended before it finished the response body"; // SHIELD
+const BODY_ABANDONED: &str = "the Worker's request ended before it finished the body"; // SHIELD
 
-fn fail_open_response_streams(stream_ids: Vec<u64>) { // SHIELD
+fn fail_open_bodies(stream_ids: Vec<BodyRef>) { // SHIELD
     let service = http_stream_service();
     for stream_id in stream_ids { // SHIELD
-        let Some((writer, finished)) = service.writer_close_watch(stream_id) else { // SHIELD
+        let Some((writer, _)) = service.writer_close_watch(stream_id) else { // SHIELD
             continue; // SHIELD
         }; // SHIELD
-        if *finished.borrow() { // SHIELD
-            continue; // SHIELD
-        } // SHIELD
         if let Err(tokio::sync::mpsc::error::TrySendError::Full(failure)) = // SHIELD
-            writer.try_send(Err(RESPONSE_STREAM_ABANDONED.to_string())) // SHIELD
+            writer.try_send(Err(BODY_ABANDONED.to_string())) // SHIELD
         { // SHIELD
             drop(asyncrt::spawn(async move { // SHIELD
                 let _ = writer.send(failure).await; // SHIELD
             })); // SHIELD
         } // SHIELD
     } // SHIELD
+} // SHIELD
+
+async fn write_body( // SHIELD
+    service: Arc<HttpStreamService>,
+    body: Result<BodyRef, String>, // SHIELD
+    bytes: Option<Vec<u8>>,
+) -> Result<(), String> {
+    let body = body.map_err(|_| HttpStreamActivityError::Gone.write_message())?; // SHIELD
+    response_stream_write(service, body, bytes).await // SHIELD
 }
 
 fn op_response_stream_write(
@@ -7839,7 +8605,7 @@ fn op_response_stream_write(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let body = body_named(scope, args.get(0), BodyEnd::Write); // SHIELD
     let bytes = args
         .get(1)
         .try_cast::<v8::ArrayBufferView>()
@@ -7855,8 +8621,13 @@ fn op_response_stream_write(
     let held = context.holds_what_it_passes_on(&service); // SHIELD
     let id = asyncrt::enqueue(async move {
         let _held = held; // SHIELD
-        await_egress_gate(gate).await?;
-        response_stream_write(service, stream_id, bytes).await?;
+        if let Err(error) = await_egress_gate(gate).await { // SHIELD
+            if let Ok(body) = body { // SHIELD
+                let _ = response_stream_close(service, body, error.clone()).await; // SHIELD
+            }
+            return Err(error);
+        }
+        write_body(service, body, bytes).await?; // SHIELD
         Ok(String::new())
     });
     rv.set(promise_for(scope, id));
@@ -7867,9 +8638,9 @@ fn op_response_stream_closed(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let (writer, mut finished) = http_stream_service()
-        .writer_close_watch(stream_id)
+    let (writer, mut finished) = body_named(scope, args.get(0), BodyEnd::Write) // SHIELD
+        .ok() // SHIELD
+        .and_then(|body| http_stream_service().writer_close_watch(body)) // SHIELD
         .map(|(writer, finished)| (Some(writer), Some(finished)))
         .unwrap_or((None, None));
     let id = asyncrt::enqueue(async move {
@@ -7895,11 +8666,17 @@ fn op_response_stream_close(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let body = body_named(scope, args.get(0), BodyEnd::Write); // SHIELD
     let error = args.get(1).to_rust_string_lossy(scope);
-    let close = response_stream_close(http_stream_service(), stream_id, error);
+    let context = event_context(scope);
+    let gate = egress_gate_request(&context, cellobjects_engine_logic::Channel::Response); // SHIELD
+    let service = http_stream_service();
+    let held = context.holds_what_it_passes_on(&service); // SHIELD
     let id = asyncrt::enqueue(async move {
-        close.await?;
+        let _held = held; // SHIELD
+        let Ok(body) = body else { return Ok(String::new()) }; // SHIELD
+        let error = await_egress_gate(gate).await.err().unwrap_or(error); // SHIELD
+        response_stream_close(service, body, error).await?; // SHIELD
         Ok(String::new())
     });
     rv.set(promise_for(scope, id));
@@ -7912,16 +8689,21 @@ fn op_request_stream_create( // SHIELD
 ) {
     let (writer, receiver) = tokio::sync::mpsc::channel(1);
     let (finished, _) = tokio::sync::watch::channel(false);
-    let Some(stream_id) = http_stream_service()
-        .register_response_pair(receiver, ResponseStreamWriter::new(writer, finished))
-    else {
+    let holder = holder(scope); // SHIELD
+    let Some(stream_id) = http_stream_service().register_response_pair(
+        receiver,
+        ResponseStreamWriter::new(writer, finished), // SHIELD
+        holder, // SHIELD
+    ) else {
         let message = v8::String::new(scope, HTTP_STREAM_REGISTRATION_CLOSED).unwrap();
         let exception = v8::Exception::type_error(scope, message);
         scope.throw_exception(exception);
         return;
     };
-    current_context().own_body_stream(stream_id); // SHIELD
-    rv.set(v8::Number::new(scope, stream_id as f64).into());
+    let context = event_context(scope);
+    context.own_body_stream(stream_id);
+    context.produced.lock().unwrap().push(stream_id); // SHIELD
+    rv.set(v8::Number::new(scope, stream_id.number() as f64).into()); // SHIELD
 }
 
 fn op_request_stream_write( // SHIELD
@@ -7929,7 +8711,7 @@ fn op_request_stream_write( // SHIELD
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let body = body_named(scope, args.get(0), BodyEnd::Write); // SHIELD
     let bytes = args
         .get(1)
         .try_cast::<v8::ArrayBufferView>()
@@ -7946,10 +8728,12 @@ fn op_request_stream_write( // SHIELD
     let id = asyncrt::enqueue(async move {
         let _held = held; // SHIELD
         if let Err(error) = await_egress_gate(gate).await { // SHIELD
-            let _ = response_stream_close(service, stream_id, error.clone()).await; // SHIELD
+            if let Ok(body) = body { // SHIELD
+                let _ = response_stream_close(service, body, error.clone()).await; // SHIELD
+            }
             return Err(error);
         }
-        response_stream_write(service, stream_id, bytes).await?;
+        write_body(service, body, bytes).await?; // SHIELD
         Ok(String::new())
     });
     rv.set(promise_for(scope, id));
@@ -7973,6 +8757,14 @@ fn op_timer(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    if turn_watch::refuses_timer(&actor_runtime_state(scope), || event_context(scope)) { // SHIELD
+        return loader_throw(scope, STOPPING); // SHIELD
+    } // SHIELD
+    if let Err(why) = operation_driver(scope) { // SHIELD
+        if turn_watch::tells_again(&actor_runtime_state(scope), reaction_continuation_id(scope)) { // SHIELD
+            return loader_throw(scope, why); // SHIELD
+        } // SHIELD
+    } // SHIELD
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let traced = if ms == 0 && tracing::enabled!(target: "cotrace::js", tracing::Level::INFO) { // SHIELD
@@ -7986,8 +8778,15 @@ fn op_timer(
         None // SHIELD
     }; // SHIELD
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-    timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
-    let id = asyncrt::enqueue_timer(timer_id, async move { // SHIELD
+    let timer = isolate_handle(scope, args.get(0)); // SHIELD
+    timer_cancels().lock().unwrap().insert(timer, cancel_tx); // SHIELD
+    let entry = TimerEntry(timer); // SHIELD
+    let lifetime = match args.get(2).is_true() { // SHIELD
+        true => asyncrt::OpLifetime::IoContext, // SHIELD
+        false => asyncrt::OpLifetime::Handler, // SHIELD
+    }; // SHIELD
+    let id = asyncrt::enqueue_timer(timer, lifetime, async move { // SHIELD
+        let _entry = entry; // SHIELD
         if let Some(caller) = traced { // SHIELD
             tracing::info!(target: "cotrace::js", ev = "timer.zero.polled", caller = %caller, timer_id); // SHIELD
         } // SHIELD
@@ -8007,9 +8806,8 @@ fn op_timer(
                 if let Some(caller) = positive { // SHIELD
                     tracing::info!(target: "cotrace::js", ev = "timer.positive.completed", %caller, timer_id, outcome = "cancelled"); // SHIELD
                 } // SHIELD
-            }
+            } // SHIELD
         }
-        timer_cancels().lock().unwrap().remove(&timer_id);
         Ok(String::new())
     });
     if let Some(caller) = traced { // SHIELD
@@ -8026,7 +8824,7 @@ fn op_timer(
 fn op_io_context_id(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     let driver = args.get(0).boolean_value(scope);
     let id = if driver {
@@ -8039,7 +8837,7 @@ fn op_io_context_id(
         current_reaction_io_context(scope).and_then(|context| context.continuation_id())
     };
     let id = id.map(|id| id.to_string()).unwrap_or_default();
-    rv.set(v8::String::new(scope, &id).unwrap().into());
+    v8_strings::answer(scope, rv, &id); // SHIELD
 }
 
 fn return_gate_acquisition(
@@ -8063,8 +8861,12 @@ fn op_gate_acquire(
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
     let event = NEXT_GATE_EVENT.fetch_add(1, Ordering::Relaxed);
+    let Some(cell) = loader::named_object(scope, args.get(0)) else { // SHIELD
+        let promise = rejected_promise(scope, ENDED_INSTANCE_BLOCK); // SHIELD
+        return_gate_acquisition(scope, rv, event, None, false, promise); // SHIELD
+        return; // SHIELD
+    }; // SHIELD
     let asked = Asked { // SHIELD
         kind: if args.get(1).is_true() { // SHIELD
             cellobjects_engine_logic::gate::Kind::Transaction // SHIELD
@@ -8225,9 +9027,9 @@ fn op_gate_wait(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let cell = loader::named_object(scope, args.get(0)); // SHIELD
     let section = args.get(1).to_rust_string_lossy(scope).parse().ok(); // SHIELD
-    let Some(ended) = sections::wait_for(&cell, section) else { // SHIELD
+    let Some(ended) = cell.and_then(|cell| cell_gate_wait(&cell, section)) else { // SHIELD
         rv.set(v8::null(scope).into());
         return;
     };
@@ -8246,9 +9048,9 @@ fn op_gate_waits_for_others( // SHIELD
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let cell = loader::named_object(scope, args.get(0)); // SHIELD
     let section = args.get(1).number_value(scope).unwrap_or_default() as u64; // SHIELD
-    rv.set_bool(sections::waits_for_others(&cell, section)); // SHIELD
+    rv.set_bool(cell.is_some_and(|cell| sections::waits_for_others(&cell, section))); // SHIELD
 } // SHIELD
 
 fn op_gate_outermost( // SHIELD
@@ -8256,18 +9058,15 @@ fn op_gate_outermost( // SHIELD
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let cell = loader::named_object(scope, args.get(0)); // SHIELD
     let section = args // SHIELD
         .get(1)
         .to_rust_string_lossy(scope)
         .parse()
         .unwrap_or_default();
-    let outermost = cell_gates() // SHIELD
-        .lock()
-        .unwrap()
-        .get(&cell)
-        .is_none_or(|gate| gate.gate.is_outermost(section)); // SHIELD
-    rv.set_bool(outermost); // SHIELD
+    let gates = cell_gates().lock().unwrap();
+    let gate = cell.and_then(|cell| gates.get(&cell)); // SHIELD
+    rv.set_bool(gate.is_none_or(|gate| gate.gate.is_outermost(section))); // SHIELD
 }
 
 fn op_gate_release(
@@ -8287,6 +9086,7 @@ fn op_gate_release(
         Err(GateFailure { // SHIELD
             why: failure.to_rust_string_lossy(scope), // SHIELD
             stopping: open.is_some_and(|open| open.is_stopping()), // SHIELD
+            isolate_full: false, // SHIELD
         }) // SHIELD
     };
     let Some(owner) = owner else {
@@ -8298,9 +9098,9 @@ fn op_gate_release(
     } else {
         actor_runtime_state(scope).io_context(owner)
     };
-    let Some(context) = context else {
-        return;
-    };
+    let Some(context) = context.filter(|context| context.holds_input_gate(&cell, event)) else { // SHIELD
+        return; // SHIELD
+    }; // SHIELD
     let alone = outcome.is_ok() && args.length() > 4 && args.get(4).is_true(); // SHIELD
     if alone { // SHIELD
         let inside = cell_gates() // SHIELD
@@ -8333,9 +9133,9 @@ fn op_gate_stands( // SHIELD
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let cell = loader::named_object(scope, args.get(0)); // SHIELD
     let entered = entered_section(scope, args.get(1)); // SHIELD
-    rv.set_bool(sections::stands(&cell, entered)); // SHIELD
+    rv.set_bool(cell.is_some_and(|cell| sections::stands(&cell, entered))); // SHIELD
 } // SHIELD
 
 fn op_gate_section( // SHIELD
@@ -8343,9 +9143,9 @@ fn op_gate_section( // SHIELD
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let cell = loader::named_object(scope, args.get(0)); // SHIELD
     let entered = entered_section(scope, args.get(1)); // SHIELD
-    match sections::standing(&cell, entered) { // SHIELD
+    match cell.and_then(|cell| sections::standing(&cell, entered)) { // SHIELD
         Some(section) => rv.set(v8::Number::new(scope, section as f64).into()), // SHIELD
         None => rv.set(v8::null(scope).into()),
     }
@@ -8366,12 +9166,15 @@ fn op_hangup_held( // SHIELD
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let id = args.get(1).to_rust_string_lossy(scope);
+    let cell = loader::named_object(scope, args.get(0)); // SHIELD
+    let id = args.get(1).to_rust_string_lossy(scope); // SHIELD
     let Some(request_id) = crate::engine_api::parse_request_id(&id) else { // SHIELD
         return;
     };
-    if !hangup_pending(request_id) || sections::transaction_open(&cell) { // SHIELD
+    if !hangup_pending(request_id) // SHIELD
+        || cell.is_some_and(|cell| sections::transaction_open(&cell)) // SHIELD
+        || !loader::works_for(scope, request_id) // SHIELD
+    { // SHIELD
         return; // SHIELD
     } // SHIELD
     let _ = take_disconnect_signal(Some(request_id)); // SHIELD
@@ -8394,14 +9197,14 @@ fn op_timer_cancel(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    if let Some(cancel) = timer_cancels().lock().unwrap().remove(&timer_id) {
+    let timer = isolate_handle(scope, args.get(0)); // SHIELD
+    if let Some(cancel) = timer_cancels().lock().unwrap().remove(&timer) { // SHIELD
         let _ = cancel.send(());
     }
 }
 
 fn throw_durable_object_id_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::words(scope, message); // SHIELD
     let exception = v8::Exception::type_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -8543,22 +9346,15 @@ fn webcrypto_return_bytes(
     mut rv: v8::ReturnValue<v8::Value>,
     bytes: &[u8],
 ) {
-    let buffer = v8::ArrayBuffer::new(scope, bytes.len());
-    if !bytes.is_empty() {
-        let store = buffer.get_backing_store();
-        let destination = unsafe {
-            std::slice::from_raw_parts_mut(store.data().unwrap().as_ptr() as *mut u8, bytes.len())
-        };
-        destination.copy_from_slice(bytes);
-    }
-    let view = v8::Uint8Array::new(scope, buffer, 0, bytes.len()).unwrap();
-    rv.set(view.into());
+    rv.set(bytes_value(scope, bytes.to_vec())); // SHIELD
 }
 
 mod container;
 mod crypto;
 mod html_rewriter;
+mod loader;
 mod tcp;
+mod workflows; // SHIELD
 mod zlib;
 
 fn op_actor_abort(
@@ -8572,11 +9368,6 @@ fn op_actor_abort(
     let cell = args.get(0).to_rust_string_lossy(scope);
     let reason = args.get(1).to_rust_string_lossy(scope);
     let state = actor_runtime_state(scope);
-    state
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .remove(&cell);
     *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
         error: format!("__CELLOBJECTS_ACTOR_ABORT__:{reason}"),
         actor_scope: Some(cell),
@@ -8606,9 +9397,9 @@ fn op_instance_reset( // SHIELD
     let id = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u64;
     let reason = args.get(2).to_rust_string_lossy(scope);
     let mark = args.get(3).to_rust_string_lossy(scope); // SHIELD
-    let own = !args.get(4).is_true(); // SHIELD
-    tracing::info!(target: "cotrace::cell", ev = "cell.reset", cell, instance = id, reason, own); // SHIELD
     let state = actor_runtime_state(scope);
+    let own = !args.get(4).is_true() && !turn_watch::is_ending(&state, &event_context(scope)); // SHIELD
+    tracing::info!(target: "cotrace::cell", ev = "cell.reset", cell, instance = id, reason, own); // SHIELD
     let Some(instance) = turn_watch::open_instance(&state, &cell).filter(|open| open.id() == id) // SHIELD
     else { // SHIELD
         rv.set_bool(false); // SHIELD
@@ -8629,6 +9420,14 @@ fn op_invocation_begin( // SHIELD
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     turn_watch::restart(&actor_runtime_state(scope)); // SHIELD
+} // SHIELD
+
+fn op_invocation_failed( // SHIELD
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    event_context(scope).breaks_off(); // SHIELD
 }
 
 fn op_process_exit(
@@ -8637,7 +9436,7 @@ fn op_process_exit(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let code = args.get(0).integer_value(scope).unwrap_or(0);
-    let Some(context) = current_reaction_or_untracked_io_context(scope) else {
+    let Some(context) = reaction_or_current_context(scope) else { // SHIELD
         tracing::warn!(
             code,
             "process.exit called without an active request; ignoring"
@@ -8651,20 +9450,15 @@ fn op_process_exit(
         );
         return;
     }
+    let state = actor_runtime_state(scope);
+    if turn_watch::is_ending(&state, &context) { // SHIELD
+        return;
+    }
     let actor_scope = args.get(1).to_rust_string_lossy(scope);
     let actor_scope = (!actor_scope.is_empty()).then_some(actor_scope);
-    let state = actor_runtime_state(scope);
-    if let Some(actor_scope) = actor_scope.as_deref() {
-        state
-            .pending_puts
-            .lock()
-            .expect("pending puts lock poisoned")
-            .remove(actor_scope);
-    }
+    let mark = actor_scope.as_ref().map_or("", |_| "__CELLOBJECTS_PROCESS_EXIT__:"); // SHIELD
     *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
-        error: format!(
-            "__CELLOBJECTS_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."
-        ),
+        error: format!("{mark}The Node.js process.exit({code}) API was called."), // SHIELD
         actor_scope,
         context_id: context.continuation_id(),
     });
@@ -8689,7 +9483,7 @@ fn op_log(
         "log".to_string()
     };
     let body = msg.join(" ");
-    if let Some(context) = current_reaction_or_untracked_io_context(scope) {
+    if let Some(context) = reaction_or_current_context(scope) {
         context.record_tail_log(&level, &body);
     }
     if let Some(caller) = traced_native_caller(scope) { // SHIELD
@@ -8698,7 +9492,9 @@ fn op_log(
             turn_sql_us = crate::storage::traced_turn_sql_us()); // SHIELD
     } // SHIELD
     if let Some(sink) = CONSOLE_SINK.get() { // SHIELD
-        sink(&level, &body); // SHIELD
+        let state = actor_runtime_state(scope);
+        let (script, loaded_worker) = state.whose_code(); // SHIELD
+        sink(ConsoleLine { level: &level, text: &body, script, loaded_worker }); // SHIELD
         return; // SHIELD
     }
     let displayed = match level.as_str() {
@@ -8709,7 +9505,14 @@ fn op_log(
     tracing::info!(target: "cell_console", "{}", displayed);
 }
 
-pub type ConsoleSink = Box<dyn Fn(&str, &str) + Send + Sync>; // SHIELD
+pub struct ConsoleLine<'a> { // SHIELD
+    pub level: &'a str, // SHIELD
+    pub text: &'a str, // SHIELD
+    pub script: &'a str, // SHIELD
+    pub loaded_worker: &'a str, // SHIELD
+} // SHIELD
+
+pub type ConsoleSink = Box<dyn Fn(ConsoleLine) + Send + Sync>; // SHIELD
 
 static CONSOLE_SINK: OnceLock<ConsoleSink> = OnceLock::new(); // SHIELD
 
@@ -8732,33 +9535,40 @@ fn op_isolate_condemn(
 
 const MAX_CONDEMN_REASON_CHARS: usize = 256;
 
-fn op_heap_limit_excessively_exceeded(
+fn op_json_piece( // SHIELD
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let exceeded = scope
-        .get_slot::<Arc<HeapLimitState>>()
-        .is_some_and(|state| state.excessively_exceeded.load(Ordering::Relaxed));
-    rv.set(v8::Boolean::new(scope, exceeded).into());
-}
-fn op_heap_over_admission_share(
+    let piece = json_cut::piece(scope); // SHIELD
+    rv.set(v8::Number::new(scope, piece as f64).into()); // SHIELD
+} // SHIELD
+
+fn op_json_cut( // SHIELD
     scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
+    args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let state = scope.get_slot::<Arc<HeapLimitState>>().cloned();
-    let over = match state {
-        Some(state)
-            if state.excessively_exceeded.load(Ordering::Relaxed)
-                || admission_refusal_forced(&state) =>
-        {
-            true
-        }
-        Some(state) => heap_share(scope, state.limit) >= HEAP_ADMISSION_SHARE,
-        None => false,
+    let Ok(text) = v8::Local::<v8::String>::try_from(args.get(0)) else { // SHIELD
+        return;
     };
-    rv.set(v8::Boolean::new(scope, over).into());
+    let from = args.get(1).integer_value(scope).unwrap_or(0) as usize; // SHIELD
+    let most = json_cut::piece(scope); // SHIELD
+    if let Some(parts) = json_cut::cut_for_json_js(scope, text, from, most) { // SHIELD
+        rv.set(parts.into()); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn op_json_plain_names( // SHIELD
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Ok(text) = v8::Local::<v8::String>::try_from(args.get(0)) { // SHIELD
+        if let Some(plain) = json_cut::plain_names_for_json_js(scope, text) { // SHIELD
+            rv.set(plain.into()); // SHIELD
+        } // SHIELD
+    }
 }
 
 pub(crate) mod r2_ops;
@@ -8807,7 +9617,9 @@ fn op_url_parse(
     ];
     for (k, v) in fields {
         let key = static_key(scope, k);
-        let val = v8::String::new(scope, v).unwrap();
+        let Some(val) = v8_strings::text(scope, v) else { // SHIELD
+            return; // SHIELD
+        }; // SHIELD
         match o.set(scope, key.into(), val.into()) {
             Some(true) => {}
             None => return,
@@ -8827,14 +9639,28 @@ fn op_url_parse(
     rv.set(o.into());
 }
 
+fn urlpattern_input(scope: &mut v8::PinScope, json: &str) -> Option<urlpattern::quirks::StringOrInit> { // SHIELD
+    match from_js::text(json) { // SHIELD
+        Ok(input) => Some(input), // SHIELD
+        Err(error) => {
+            let words = v8_strings::words(scope, &format!("Invalid URLPattern input: {error}")); // SHIELD
+            let exception = v8::Exception::type_error(scope, words); // SHIELD
+            scope.throw_exception(exception);
+            None
+        }
+    }
+}
+
 fn op_urlpattern_parse(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     use urlpattern::quirks;
     let input = args.get(0).to_rust_string_lossy(scope);
-    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let Some(input) = urlpattern_input(scope, &input) else { // SHIELD
+        return; // SHIELD
+    }; // SHIELD
     let base = args.get(1);
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let options = urlpattern::UrlPatternOptions {
@@ -8845,7 +9671,7 @@ fn op_urlpattern_parse(
     let p = match pattern {
         Ok(p) => p,
         Err(e) => {
-            let msg = v8::String::new(scope, &e.to_string()).unwrap();
+            let msg = v8_strings::words(scope, &e.to_string()); // SHIELD
             let exc = v8::Exception::type_error(scope, msg);
             scope.throw_exception(exc);
             return;
@@ -8869,7 +9695,7 @@ fn op_urlpattern_parse(
         "hash": component(&p.hash),
         "hasRegexpGroups": p.has_regexp_groups,
     });
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    v8_strings::answer(scope, rv, &out.to_string()); // SHIELD
 }
 
 fn op_urlpattern_match_input(
@@ -8879,7 +9705,9 @@ fn op_urlpattern_match_input(
 ) {
     use urlpattern::quirks;
     let input = args.get(0).to_rust_string_lossy(scope);
-    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let Some(input) = urlpattern_input(scope, &input) else { // SHIELD
+        return; // SHIELD
+    }; // SHIELD
     let base = args.get(1);
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let null = v8::null(scope).into();
@@ -8890,7 +9718,7 @@ fn op_urlpattern_match_input(
         },
         Ok(None) => return rv.set(null),
         Err(e) => {
-            let msg = v8::String::new(scope, &e.to_string()).unwrap();
+            let msg = v8_strings::words(scope, &e.to_string()); // SHIELD
             let exc = v8::Exception::type_error(scope, msg);
             scope.throw_exception(exc);
             return;
@@ -8899,7 +9727,7 @@ fn op_urlpattern_match_input(
     let out = serde_json::json!([
         m.protocol, m.username, m.password, m.hostname, m.port, m.pathname, m.search, m.hash,
     ]);
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    v8_strings::answer(scope, rv, &out.to_string()); // SHIELD
 }
 
 fn op_atob(
@@ -8934,7 +9762,7 @@ fn op_atob(
                 return;
             }
             let s: String = bytes.iter().map(|&b| b as char).collect();
-            rv.set(v8::String::new(scope, &s).unwrap().into());
+            v8_strings::answer(scope, rv, &s); // SHIELD
         }
         Err(_) => {
             let msg = v8::String::new(scope, "Invalid base64").unwrap();
@@ -8994,15 +9822,7 @@ impl BundleTree {
             ENTRY_MODULE_NAME,
             bytes::Bytes::copy_from_slice(config.src.as_bytes()),
         ));
-        let modules = config.modules.iter().map(|(name, source)| {
-            let bytes = match source {
-                ModuleSource::Text(source) | ModuleSource::EsModule(source) => {
-                    bytes::Bytes::copy_from_slice(source.as_bytes())
-                }
-                ModuleSource::Wasm(bytes) => bytes.clone(),
-            };
-            (name.as_str(), bytes)
-        });
+        let modules = config.modules.iter().map(|(name, source)| (name.as_str(), source.content())); // SHIELD
         for (name, bytes) in entry.chain(modules) {
             let segments: Vec<&str> = name.split('/').filter(|part| !part.is_empty()).collect();
             let Some((file, directories)) = segments.split_last() else {
@@ -9113,27 +9933,33 @@ impl RequestVfs {
 
 pub struct IoContext {
     id: u64,
+    holder: Holder, // SHIELD
     continuation: Option<(u64, Weak<ActorRuntimeState>)>,
     host_request: OnceLock<RequestId>, // SHIELD
-    pub call_chains: Mutex<CallChains>,
+    called: OnceLock<Called>, // SHIELD
+    calls_made: Arc<Mutex<CallsMade>>, // SHIELD
     events: Mutex<IoEventState>,
     vfs: OnceLock<Mutex<RequestVfs>>,
     sockets: Mutex<Vec<u64>>,
-    rewriters: Mutex<Vec<u64>>,
-    response_streams: Mutex<Vec<u64>>, // SHIELD
+    rewriters: Mutex<Vec<Handle>>, // SHIELD
+    produced: Mutex<Vec<BodyRef>>, // SHIELD
     input_gates: Mutex<InputGateClaims>,
     reset: Mutex<Option<String>>, // SHIELD
     cross_entry_gates: CrossEntryGateClaims,
-    body_streams: Mutex<HashMap<u64, HttpStreamClaim>>,
+    body_streams: Mutex<HashMap<BodyRef, HttpStreamClaim>>, // SHIELD
+    answers: Arc<RequestAnswers>, // SHIELD
     read_lately: Mutex<ReadLately>, // SHIELD
     ws_capture: Mutex<Vec<websocket::WsCapture>>,
     egress: Mutex<Vec<EgressFrame>>,
-    handed: Mutex<Option<Vec<HandedOp>>>,
+    handed: Mutex<Mailbox>, // SHIELD
     handed_len: AtomicUsize,
-    handed_wake: tokio::sync::Notify,
+    handed_wake: Arc<tokio::sync::Notify>, // SHIELD
+    calls_facets: AtomicBool, // SHIELD
     pending_events: Mutex<HashSet<u64>>,
     subrequest_limit: Option<u32>,
     subrequests: AtomicUsize,
+    broke_off: AtomicBool, // SHIELD
+    answered_elsewhere: AtomicBool, // SHIELD
     allowance: Arc<turn_watch::Allowance>, // SHIELD
     instance: Option<Arc<Instance>>, // SHIELD
     tail_reporting: bool,
@@ -9141,6 +9967,12 @@ pub struct IoContext {
 }
 
 type HandedOp = (u64, asyncrt::OpFuture, asyncrt::OpLifetime);
+
+#[derive(Default)]
+struct Mailbox { // SHIELD
+    closed: bool,
+    ops: Vec<HandedOp>, // SHIELD
+} // SHIELD
 
 impl IoContext {
     fn record_tail_log(&self, level: &str, body: &str) {
@@ -9208,8 +10040,8 @@ impl IoContext {
     #[allow(clippy::new_ret_no_self, clippy::new_without_default)]
     #[doc(hidden)]
     pub fn new() -> Arc<Self> {
-        Self::with_resource_limits(None)
-    }
+        Self::with_resource_limits(IsolateId::default(), None) // SHIELD
+    } // SHIELD
 
     pub fn host_request(&self) -> Option<RequestId> { // SHIELD
         self.host_request.get().copied() // SHIELD
@@ -9219,36 +10051,53 @@ impl IoContext {
         if let Some(request) = request {
             let _ = self.host_request.set(request); // SHIELD
         } // SHIELD
-    }
+    } // SHIELD
 
-    fn with_resource_limits(limits: Option<ResourceLimits>) -> Arc<Self> {
-        Self::with_options(limits, false)
-    }
+    fn run_for_caller(&self, calling: Calling) { // SHIELD
+        let Calling { request, sections, open } = calling; // SHIELD
+        let open = open.iter().map(Arc::downgrade).collect(); // SHIELD
+        let _ = self.called.set(Called { sections, open }); // SHIELD
+        self.set_host_request(request); // SHIELD
+    } // SHIELD
 
-    fn with_options(limits: Option<ResourceLimits>, tail_reporting: bool) -> Arc<Self> {
+    fn with_resource_limits(isolate: IsolateId, limits: Option<ResourceLimits>) -> Arc<Self> { // SHIELD
+        Self::with_options(isolate, limits, false) // SHIELD
+    } // SHIELD
+
+    fn with_options( // SHIELD
+        isolate: IsolateId, // SHIELD
+        limits: Option<ResourceLimits>, // SHIELD
+        tail_reporting: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             id: allocate_io_context_id(), // SHIELD
+            holder: Holder::isolate(isolate), // SHIELD
             continuation: None,
             host_request: OnceLock::new(), // SHIELD
-            call_chains: Mutex::new(CallChains::default()),
+            called: OnceLock::new(), // SHIELD
+            calls_made: Arc::default(), // SHIELD
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
-            response_streams: Mutex::new(Vec::new()), // SHIELD
+            produced: Mutex::new(Vec::new()), // SHIELD
             input_gates: Mutex::new(InputGateClaims::default()),
             reset: Mutex::new(None), // SHIELD
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
+            answers: Arc::default(), // SHIELD
             read_lately: Mutex::default(), // SHIELD
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
-            handed: Mutex::new(Some(Vec::new())),
+            handed: Mutex::default(), // SHIELD
             handed_len: AtomicUsize::new(0),
-            handed_wake: tokio::sync::Notify::new(),
+            handed_wake: Arc::default(), // SHIELD
+            calls_facets: AtomicBool::new(false), // SHIELD
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
+            broke_off: AtomicBool::new(false), // SHIELD
+            answered_elsewhere: AtomicBool::new(false), // SHIELD
             allowance: turn_watch::Allowance::new(limits.and_then(|limits| limits.cpu_ms), false), // SHIELD
             instance: None, // SHIELD
             tail_reporting,
@@ -9256,33 +10105,47 @@ impl IoContext {
         })
     }
 
+    fn with_token(mut self: Arc<Self>, runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> { // SHIELD
+        let id = self.id; // SHIELD
+        Arc::get_mut(&mut self).expect("a new context").continuation = // SHIELD
+            Some((id, Arc::downgrade(runtime_state)));
+        runtime_state.io_contexts.lock().unwrap().insert(id, Arc::downgrade(&self)); // SHIELD
+        self // SHIELD
+    } // SHIELD
+
     fn tracked(runtime_state: &Arc<ActorRuntimeState>, instance: &Arc<Instance>) -> Arc<Self> { // SHIELD
         let id = allocate_io_context_id();
         let context = Arc::new(Self {
             id,
+            holder: Holder::object(runtime_state.isolate, instance.id()), // SHIELD
             continuation: Some((id, Arc::downgrade(runtime_state))),
             host_request: OnceLock::new(), // SHIELD
-            call_chains: Mutex::new(CallChains::default()),
+            called: OnceLock::new(), // SHIELD
+            calls_made: instance.calls_made.clone(), // SHIELD
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
-            response_streams: Mutex::new(Vec::new()), // SHIELD
+            produced: Mutex::new(Vec::new()), // SHIELD
             input_gates: Mutex::new(InputGateClaims::default()),
             reset: Mutex::new(None), // SHIELD
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
+            answers: Arc::default(), // SHIELD
             read_lately: Mutex::default(), // SHIELD
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
-            handed: Mutex::new(Some(Vec::new())),
+            handed: Mutex::default(), // SHIELD
             handed_len: AtomicUsize::new(0),
-            handed_wake: tokio::sync::Notify::new(),
+            handed_wake: Arc::default(), // SHIELD
+            calls_facets: AtomicBool::new(false), // SHIELD
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: runtime_state
                 .resource_limits
                 .and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
+            broke_off: AtomicBool::new(false), // SHIELD
+            answered_elsewhere: AtomicBool::new(false), // SHIELD
             allowance: instance.allowance.clone(), // SHIELD
             instance: Some(instance.clone()), // SHIELD
             tail_reporting: false,
@@ -9296,25 +10159,58 @@ impl IoContext {
         context
     }
 
-    #[must_use]
-    fn hand_op(&self, id: u64, future: asyncrt::OpFuture, lifetime: asyncrt::OpLifetime) -> bool {
+    fn hand_op(
+        &self,
+        id: u64,
+        future: asyncrt::OpFuture,
+        lifetime: asyncrt::OpLifetime,
+    ) -> Result<(), asyncrt::OpFuture> { // SHIELD
         let mut handed = self.handed.lock().unwrap();
-        let Some(queue) = handed.as_mut() else {
-            return false;
-        };
-        queue.push((id, future, lifetime));
-        self.handed_len.store(queue.len(), Ordering::Release);
+        if handed.closed { // SHIELD
+            return Err(future); // SHIELD
+        } // SHIELD
+        handed.ops.push((id, future, lifetime)); // SHIELD
+        self.handed_len.store(handed.ops.len(), Ordering::Release); // SHIELD
         drop(handed);
         self.handed_wake.notify_one();
-        true
+        Ok(())
     }
 
-    fn has_handed_ops(&self) -> bool {
+    pub(crate) fn has_handed_ops(&self) -> bool {
         self.handed_len.load(Ordering::Acquire) != 0
     }
 
     fn accepts_handed_ops(&self) -> bool {
-        self.handed.lock().unwrap().is_some()
+        !self.handed.lock().unwrap().closed // SHIELD
+    } // SHIELD
+
+    fn is_kept_or_closes(&self, keeps: impl Fn(asyncrt::OpLifetime) -> bool) -> bool { // SHIELD
+        let handed = self.handed.lock().unwrap(); // SHIELD
+        let kept = handed.ops.iter().any(|(_, _, lifetime)| keeps(*lifetime)); // SHIELD
+        if !kept && self.instance.is_some() { // SHIELD
+            self.takes_no_more(handed); // SHIELD
+        } // SHIELD
+        kept // SHIELD
+    } // SHIELD
+
+    fn takes_no_more(&self, mut handed: std::sync::MutexGuard<'_, Mailbox>) { // SHIELD
+        let was_closed = std::mem::replace(&mut handed.closed, true); // SHIELD
+        drop(handed);
+        if !was_closed { // SHIELD
+            self.end_connections(); // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    fn breaks_off(&self) { // SHIELD
+        self.broke_off.store(true, Ordering::Release); // SHIELD
+    }
+
+    fn end_connections(&self) { // SHIELD
+        let state = || self.continuation.as_ref()?.1.upgrade(); // SHIELD
+        if let Some(state) = state() { // SHIELD
+            let broke_off = self.broke_off.load(Ordering::Acquire); // SHIELD
+            state.tcp.end_of_request(self.id, broke_off); // SHIELD
+        } // SHIELD
     }
 
     fn register_pending_event(&self, id: u64) {
@@ -9344,14 +10240,16 @@ impl IoContext {
     fn take_handed_ops(&self) -> Vec<HandedOp> {
         let mut handed = self.handed.lock().unwrap();
         self.handed_len.store(0, Ordering::Release);
-        handed.as_mut().map(std::mem::take).unwrap_or_default()
+        std::mem::take(&mut handed.ops) // SHIELD
     }
 
     #[must_use]
     fn close_handed_ops(&self) -> Vec<HandedOp> {
         let mut handed = self.handed.lock().unwrap();
         self.handed_len.store(0, Ordering::Release);
-        handed.take().unwrap_or_default()
+        let left = std::mem::take(&mut handed.ops); // SHIELD
+        self.takes_no_more(handed); // SHIELD
+        left // SHIELD
     }
 
     fn begin_event(&self) {
@@ -9360,6 +10258,10 @@ impl IoContext {
             .unwrap()
             .frames
             .push(IoEventFrame::default());
+    }
+
+    fn holds_input_gate(&self, cell: &str, event: cellobjects_engine_logic::gate::EventId) -> bool { // SHIELD
+        self.input_gates.lock().unwrap().held.get(&event).is_some_and(|owned| owned == cell) // SHIELD
     }
 
     fn release_input_gate(
@@ -9406,6 +10308,15 @@ impl IoContext {
         }
     }
 
+    fn take_wait_until(&self) -> Vec<v8::Global<v8::Promise>> { // SHIELD
+        let mut events = self.events.lock().unwrap();
+        events
+            .frames
+            .last_mut()
+            .map(|frame| std::mem::take(&mut frame.wait_until)) // SHIELD
+            .unwrap_or_default()
+    }
+
     fn accepts_wait_until(&self) -> bool {
         let events = self.events.lock().unwrap();
         !events.frames.is_empty() || events.wait_until_active
@@ -9433,43 +10344,48 @@ impl IoContext {
     fn close_sockets(&self) {
         let opened = self.sockets.lock().unwrap().drain(..).collect();
         ws_close_request_sockets(opened);
-        let rewriters: Vec<u64> = self.rewriters.lock().unwrap().drain(..).collect();
+        if self.instance.is_some() { // SHIELD
+            self.end_connections(); // SHIELD
+        } // SHIELD
+        let rewriters: Vec<Handle> = self.rewriters.lock().unwrap().drain(..).collect(); // SHIELD
         for id in rewriters {
             html_rewriter::free(id);
         }
     }
 
-    fn reads_body(&self, stream_id: u64) { // SHIELD
-        self.read_lately.lock().unwrap().read(stream_id); // SHIELD
+    fn fail_open_bodies(&self) { // SHIELD
+        fail_open_bodies(std::mem::take(&mut *self.produced.lock().unwrap())); // SHIELD
+    } // SHIELD
+
+    fn reads_body(&self, body: BodyRef) { // SHIELD
+        self.read_lately.lock().unwrap().read(body); // SHIELD
     } // SHIELD
 
     fn holds_what_it_passes_on(&self, service: &Arc<HttpStreamService>) -> HttpStreamHold { // SHIELD
         service.hold(self.read_lately.lock().unwrap().writes()) // SHIELD
-    }
+    } // SHIELD
 
-    #[doc(hidden)]
-    pub fn own_body_stream(&self, stream_id: u64) {
-        let Some(claim) = claim_http_stream(stream_id) else {
+    fn own_body_stream(&self, body: BodyRef) { // SHIELD
+        let Some(claim) = http_stream_service().claim_for(body, self.holder) else { // SHIELD
             return;
         };
-        let replaced = self.body_streams.lock().unwrap().insert(stream_id, claim);
+        let replaced = self.body_streams.lock().unwrap().insert(body, claim); // SHIELD
         drop(replaced);
     }
 
-    fn transfer_body_stream(&self, stream_id: u64) -> Option<RequestBodyGuard> {
-        let claim = self.body_streams.lock().unwrap().remove(&stream_id)?;
-        Some(RequestBodyGuard::transferred(claim))
-    }
+    fn take_body_claim(&self, body: BodyRef) -> Option<HttpStreamClaim> { // SHIELD
+        self.body_streams.lock().unwrap().remove(&body) // SHIELD
+    } // SHIELD
 
     fn replace_body_stream(
         &self,
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
         service: &Arc<HttpStreamService>,
-        branches: (u64, u64),
+        branches: (BodyRef, BodyRef), // SHIELD
     ) {
         let original = self.body_streams.lock().unwrap().remove(&stream_id);
         let Some(original) = original else {
-            return;
+            return self.answers.split(stream_id, service, branches); // SHIELD
         };
         debug_assert!(Arc::ptr_eq(&original.service, service));
         let mut branch_claims = Vec::new();
@@ -9495,7 +10411,7 @@ impl Drop for IoContext {
         let already_panicking = std::thread::panicking();
         let _ = abandon_context_input_gates(self);
         self.close_sockets();
-        fail_open_response_streams(std::mem::take(self.response_streams.get_mut().unwrap())); // SHIELD
+        self.fail_open_bodies(); // SHIELD
         let mut claims = self
             .body_streams
             .get_mut()
@@ -9547,13 +10463,18 @@ pub struct CurrentGuard(Option<Arc<IoContext>>);
 
 impl CurrentGuard {
     pub fn enter(context: Arc<IoContext>) -> Self {
-        CurrentGuard(CURRENT.with(|current| current.borrow_mut().replace(context)))
+        CurrentGuard(CURRENT.replace(Some(context))) // SHIELD
+    } // SHIELD
+
+    fn none() -> Self { // SHIELD
+        CurrentGuard(CURRENT.take()) // SHIELD
     }
 }
 
 impl Drop for CurrentGuard {
     fn drop(&mut self) {
-        CURRENT.with(|current| *current.borrow_mut() = self.0.take());
+        let ended = CURRENT.replace(self.0.take()); // SHIELD
+        drop(ended); // SHIELD
     }
 }
 
@@ -9569,8 +10490,9 @@ fn op_event_begin(
     _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let _ = scope;
-    current_context().begin_event();
+    if let Some(context) = reaction_or_current_context(scope) {
+        context.begin_event(); // SHIELD
+    } // SHIELD
 }
 
 fn op_event_end<'s>(
@@ -9578,7 +10500,7 @@ fn op_event_end<'s>(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(frame) = current_context().end_event() else {
+    let Some(frame) = reaction_or_current_context(scope).and_then(|context| context.end_event()) else { // SHIELD
         rv.set_null();
         return;
     };
@@ -9624,11 +10546,11 @@ fn op_pending_event_end(
 fn op_vfs_mkdir(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     let path = args.get(0).to_rust_string_lossy(scope);
     let recursive = args.get(1).boolean_value(scope);
-    let result = current_context()
+    let result = event_context(scope) // SHIELD
         .vfs
         .get_or_init(|| Mutex::new(RequestVfs::default()))
         .lock()
@@ -9639,7 +10561,7 @@ fn op_vfs_mkdir(
         VfsMkdirResult::Created(None) => String::new(),
         VfsMkdirResult::Error(code) => code.to_string(),
     };
-    rv.set(v8::String::new(scope, &result).unwrap().into());
+    v8_strings::answer(scope, rv, &result); // SHIELD
 }
 
 fn op_vfs_stat(
@@ -9648,7 +10570,7 @@ fn op_vfs_stat(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let path = args.get(0).to_rust_string_lossy(scope);
-    let (kind, size) = match current_context()
+    let (kind, size) = match event_context(scope) // SHIELD
         .vfs
         .get_or_init(|| Mutex::new(RequestVfs::default()))
         .lock()
@@ -9696,9 +10618,7 @@ fn op_vfs_read_file(
     let Some(BundleNode::File(bytes)) = tree.nodes.get(&path) else {
         return;
     };
-    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes.to_vec()).make_shared();
-    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
-    rv.set(buffer.into());
+    rv.set(array_buffer(scope, bytes.to_vec()).into()); // SHIELD
 }
 
 fn op_wait_until<'s>(
@@ -9719,6 +10639,21 @@ fn op_wait_until<'s>(
     }
 }
 
+fn op_wait_until_take<'s>( // SHIELD
+    scope: &mut v8::PinScope<'s, '_>,
+    _args: v8::FunctionCallbackArguments<'s>, // SHIELD
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let taken = reaction_or_current_context(scope) // SHIELD
+        .map(|context| context.take_wait_until()) // SHIELD
+        .unwrap_or_default();
+    let promises: Vec<v8::Local<v8::Value>> = taken // SHIELD
+        .iter()
+        .map(|promise| v8::Local::new(scope, promise).into())
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &promises).into()); // SHIELD
+}
+
 fn op_wait_until_active(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
@@ -9729,12 +10664,26 @@ fn op_wait_until_active(
     rv.set(v8::Boolean::new(scope, active).into());
 }
 
+fn charge_subrequest(scope: &mut v8::PinScope) -> Result<(), String> { // SHIELD
+    reaction_or_current_context(scope).map_or(Ok(()), |context| context.charge_subrequest()) // SHIELD
+} // SHIELD
+
+fn op_charge_subrequest( // SHIELD
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Err(error) = charge_subrequest(scope) { // SHIELD
+        loader_throw(scope, &error); // SHIELD
+    } // SHIELD
+}
+
 fn op_event_depth(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let depth = current_context().depth();
+    let depth = reaction_or_current_context(scope).map_or(0, |context| context.depth()); // SHIELD
     rv.set(v8::Integer::new(scope, depth as i32).into());
 }
 
@@ -9882,8 +10831,7 @@ fn op_alarm_set(
     let s = args.get(0).to_rust_string_lossy(scope);
     let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
     let timing_started = (tracing::enabled!(target: "queue_timing", tracing::Level::DEBUG)
-        && s.split_once(':')
-            .is_some_and(|(class, _)| class == crate::reserved::QUEUE_CLASS)) // SHIELD
+        && is_queue(&s)) // SHIELD
     .then(crate::asyncrt::mono_us);
     let result = storage::set_alarm(&s, at);
     if let Some(timing_started) = timing_started {
@@ -9949,7 +10897,7 @@ fn op_host_request_token( // SHIELD
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     if let Some(request) = event_context(scope).host_request() { // SHIELD
-        let token = v8::String::new(scope, &request.to_string()).unwrap(); // SHIELD
+        let token = v8::String::new(scope, &request_id_string(request)).unwrap(); // SHIELD
         rv.set(token.into()); // SHIELD
     } // SHIELD
 } // SHIELD
@@ -9963,9 +10911,7 @@ fn host_request_tokens(scope: &mut v8::PinScope, list: v8::Local<v8::Value>) -> 
         let Some(token) = list.get_index(scope, index) else { // SHIELD
             continue;
         };
-        if let Ok(request) = token.to_rust_string_lossy(scope).parse() { // SHIELD
-            requests.push(request); // SHIELD
-        } // SHIELD
+        requests.extend(parse_request_id(&token.to_rust_string_lossy(scope))); // SHIELD
     } // SHIELD
     requests // SHIELD
 }
@@ -10053,7 +10999,7 @@ fn op_cron_plan(
 fn op_btoa(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     use base64::Engine;
     let bytes = view_bytes(args.get(0)).unwrap_or_else(|| {
@@ -10064,7 +11010,7 @@ fn op_btoa(
             .collect()
     });
     let s = base64::engine::general_purpose::STANDARD.encode(bytes);
-    rv.set(v8::String::new(scope, &s).unwrap().into());
+    v8_strings::answer(scope, rv, &s); // SHIELD
 }
 
 #[derive(Default)]
@@ -10082,14 +11028,16 @@ fn text_decoders<'a>(scope: &'a mut v8::PinScope) -> &'a mut HashMap<u64, encodi
 fn op_text_decoder_label(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     let label = args.get(0).to_rust_string_lossy(scope);
     if let Some(enc) = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()) {
         let name = enc.name().to_ascii_lowercase();
-        rv.set(v8::String::new(scope, &name).unwrap().into());
-    }
-}
+        v8_strings::answer(scope, rv, &name); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+const UNRESOLVED_LABEL: &str = "the encoding label is not supported"; // SHIELD
 
 fn op_text_decoder_new(
     scope: &mut v8::PinScope,
@@ -10098,7 +11046,9 @@ fn op_text_decoder_new(
 ) {
     let name = args.get(0).to_rust_string_lossy(scope);
     let ignore_bom = args.get(1).boolean_value(scope);
-    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let Some(enc) = encoding_rs::Encoding::for_label(name.as_bytes()) else { // SHIELD
+        return loader_throw(scope, UNRESOLVED_LABEL); // SHIELD
+    }; // SHIELD
     let dec = if ignore_bom {
         enc.new_decoder_without_bom_handling()
     } else {
@@ -10109,22 +11059,44 @@ fn op_text_decoder_new(
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
+const LONGEST_TEXT: usize = 128 * 1024 * 1024 - 1; // SHIELD
+
+const LARGE_TEXT: usize = 16 * 1024 * 1024; // SHIELD
+
+fn bytes_of_a_text(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<Vec<u8>> { // SHIELD
+    let length = v8::Local::<v8::ArrayBufferView>::try_from(value).map_or(0, |view| view.byte_length()); // SHIELD
+    if length > LONGEST_TEXT { // SHIELD
+        let error = v8_strings::too_long(scope); // SHIELD
+        scope.throw_exception(error); // SHIELD
+        return None; // SHIELD
+    } // SHIELD
+    if length > LARGE_TEXT { // SHIELD
+        if let Some(heap) = scope.get_slot::<Arc<HeapLimitState>>() { // SHIELD
+            heap.take_room_in_advance(); // SHIELD
+        } // SHIELD
+    } // SHIELD
+    Some(view_bytes(value).unwrap_or_default()) // SHIELD
+}
+
 fn op_text_decoder_decode(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    let Some(bytes) = bytes_of_a_text(scope, args.get(1)) else { // SHIELD
+        return;
+    };
     let fatal = args.get(2).boolean_value(scope);
     let last = args.get(3).boolean_value(scope);
     if bytes.is_empty() && !last {
         rv.set(v8::String::empty(scope).into());
         return;
     }
-    let mut dec = text_decoders(scope)
-        .remove(&id)
-        .expect("JS holds the only live id");
+    let Some(mut dec) = text_decoders(scope).remove(&id) else { // SHIELD
+        throw_invalid_encoded_data(scope);
+        return;
+    };
     let Ok(out) = run_decoder(&mut dec, &bytes, fatal, last) else {
         throw_invalid_encoded_data(scope);
         return;
@@ -10132,26 +11104,30 @@ fn op_text_decoder_decode(
     if !last {
         text_decoders(scope).insert(id, dec);
     }
-    rv.set(v8::String::new(scope, &out).unwrap().into());
+    v8_strings::answer(scope, rv, &out); // SHIELD
 }
 
 fn op_text_decoder_decode_once(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     let name = args.get(0).to_rust_string_lossy(scope);
-    let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    let Some(bytes) = bytes_of_a_text(scope, args.get(1)) else { // SHIELD
+        return;
+    };
     let fatal = args.get(2).boolean_value(scope);
     let ignore_bom = args.get(3).boolean_value(scope);
-    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let Some(enc) = encoding_rs::Encoding::for_label(name.as_bytes()) else { // SHIELD
+        return loader_throw(scope, UNRESOLVED_LABEL); // SHIELD
+    }; // SHIELD
     let mut dec = if ignore_bom {
         enc.new_decoder_without_bom_handling()
     } else {
         enc.new_decoder_with_bom_removal()
     };
     match run_decoder(&mut dec, &bytes, fatal, true) {
-        Ok(out) => rv.set(v8::String::new(scope, &out).unwrap().into()),
+        Ok(out) => v8_strings::answer(scope, rv, &out), // SHIELD
         Err(()) => throw_invalid_encoded_data(scope),
     }
 }
@@ -10199,19 +11175,20 @@ fn op_text_decoder_free(
 
 #[doc(hidden)]
 mod app_start; // SHIELD
+pub mod array_buffers; // SHIELD
 pub mod bootstrap;
 pub mod modules;
 mod v8_strings;
 use bootstrap::{
-    adopt_cell, adopt_embedded_cell, begin_event_context, build_env, end_event_context,
+    adopt_cell, adopt_embedded_cell, begin_event_context, build_env, configure_facet, end_event_context, finish_cell_adoption, // SHIELD
     harness_env, inject_compatibility_flags, inject_containers, inject_crons, inject_kv_limits,
     inject_namespace_keys, inject_queue_config, inject_routing, inject_storage_compatibility,
     inject_workflows, install_harness, install_prelude, populate_cf_exports, register_class,
-    register_entrypoints, validate_workflow_classes, EmbeddedStartup,
-};
+    register_entrypoints, validate_workflow_classes, EmbeddedStartup, MadeWith, // SHIELD
+}; // SHIELD
 use modules::{
-    host_import_module_dynamically, install_lazy_globals, op_builtin_module,
-    register_loader_modules, register_stubs, register_wasm_modules, resolve_external,
+    host_import_module_dynamically, install_lazy_globals, op_builtin_module, // SHIELD
+    register_loader_modules, register_stubs, register_value_modules, resolve_external, // SHIELD
     ModuleRegistry,
 };
 use v8_strings::key as static_key;
@@ -10221,6 +11198,7 @@ fn make_incoming_request<'s>(
     method: &str,
     body: RequestBody,
     headers: &[(String, String)],
+    cf: Option<&str>, // SHIELD
 ) -> Result<v8::Local<'s, v8::Value>> {
     let f = internal_function(tc, "__makeIncomingRequest")?;
     let url = v8::String::new(tc, url).unwrap();
@@ -10236,16 +11214,17 @@ fn make_incoming_request<'s>(
             bytes_value(tc, body.into_held_bytes().unwrap()),
             v8::undefined(tc).into(),
         ),
-        Some(id) => (
+        Some(body) => ( // SHIELD
             v8::undefined(tc).into(),
-            v8::Number::new(tc, id as f64).into(),
+            v8::Number::new(tc, body.number() as f64).into(), // SHIELD
         ),
     };
+    let cf = cf_value(tc, cf); // SHIELD
     let recv = v8::undefined(tc).into();
     f.call(
         tc,
         recv,
-        &[url.into(), method.into(), body, headers.into(), stream_id],
+        &[url.into(), method.into(), body, headers.into(), stream_id, cf], // SHIELD
     )
     .ok_or_else(|| anyhow!("__makeIncomingRequest threw"))
 }
@@ -10279,6 +11258,7 @@ fn make_request<'s>(
     method: &str,
     body: RequestBody,
     headers: &[(String, String)],
+    cf: Option<&str>, // SHIELD
 ) -> Result<v8::Local<'s, v8::Value>> {
     let f = internal_function(tc, "__makeRequest")?;
     let u = v8::String::new(tc, url).unwrap();
@@ -10286,12 +11266,17 @@ fn make_request<'s>(
     let bytes = body.into_held_bytes().unwrap_or_default();
     let b = bytes_value(tc, bytes);
     let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
-    let recv = v8::undefined(tc).into();
-    f.call(tc, recv, &[u.into(), m.into(), b, h.into()])
+    let cf = cf_value(tc, cf); // SHIELD
+    let undefined = v8::undefined(tc).into();
+    f.call(tc, undefined, &[u.into(), m.into(), b, h.into(), undefined, undefined, cf]) // SHIELD
         .ok_or_else(|| anyhow!("makeRequest threw"))
 }
 
-fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<HttpResponse> {
+fn read_response(
+    scope: &mut v8::PinScope,
+    holder: Holder, // SHIELD
+    ret: v8::Local<v8::Value>,
+) -> Result<HttpResponse> {
     let f = internal_function(scope, "__readResponse")?;
     let recv = v8::undefined(scope).into();
     let out = f
@@ -10332,25 +11317,21 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
     let stream = if stream_id == 0 {
         None
     } else {
-        http_stream_service()
-            .checkout_transfer(stream_id, None)
-            .ok()
-            .map(|source| Box::pin(source) as HttpChunkStream)
+        let service = http_stream_service();
+        let source = service
+            .named(stream_id, holder, BodyEnd::Read) // SHIELD
+            .and_then(|body| service.checkout_transfer(body, None)) // SHIELD
+            .map_err(|why| anyhow!(why))?; // SHIELD
+        Some(Box::pin(source) as HttpChunkStream) // SHIELD
     };
-    if stream_id != 0 && stream.is_none() {
-        return Err(anyhow!(
-            "response stream {stream_id} is no longer available"
-        ));
-    }
-    let headers = out
-        .get(scope, hk.into())
-        .and_then(|v| serde_json::from_str(&v.to_rust_string_lossy(scope)).ok())
-        .unwrap_or_default();
+    let headers = out.get(scope, hk.into()).ok_or_else(|| anyhow!("no response headers"))?; // SHIELD
+    let headers = from_js::value(scope, headers) // SHIELD
+        .map_err(|error| anyhow!("the response headers are not a name/value list: {error}"))?; // SHIELD
     let ws_json = out
         .get(scope, wk.into())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "null".into());
-    let ws = serde_json::from_str(&ws_json).ok();
+    let ws = from_js::text(&ws_json).ok(); // SHIELD
     let worker_id = out
         .get(scope, worker_wk.into())
         .and_then(|value| value.integer_value(scope))

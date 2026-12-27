@@ -81,6 +81,16 @@ func (h *Host) Message(ctx context.Context, s wshub.Socket, m wshub.Message) err
 	}
 }
 
+func (h *Host) Room(ctx context.Context, s wshub.Socket) error {
+	h.mu.Lock()
+	sock := h.sockets[s.ID]
+	h.mu.Unlock()
+	if sock == nil {
+		return nil
+	}
+	return h.reserve(ctx, sock, 0)
+}
+
 func (h *Host) Closed(ctx context.Context, s wshub.Socket, end wshub.Close) error {
 	if s.Cell == "" {
 		return h.workerClosed(ctx, s, end)
@@ -226,8 +236,8 @@ func (h *Host) deliverLarge(ctx context.Context, ev *event, node *conn.Node, m *
 	h.work.Go(func() {
 		defer end()
 		o := node.AskWith(life, m, conn.Options[*wire.FromEngine]{
-			Queue:  ctx,
-			Upload: upload,
+			Queue:   ctx,
+			Uploads: []*conn.Upload{upload},
 			Sent: func(uint64) {
 				stream := upload.Stream()
 				h.mu.Lock()

@@ -3,6 +3,7 @@ cellobjects — self-hosted, distributed Durable Objects
 USAGE:
   cellobjects --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   cellobjects deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  cellobjects delete SCRIPT --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   cellobjects dev [PROJECT] [--host IP] [--port PORT] [--logs]
   cellobjects cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   cellobjects cell show CLASS NAME|ID [--table TABLE] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
@@ -50,9 +51,11 @@ OPTIONS:
                          unauthenticated work, eviction, state inspection, and
                          shutdown (set, the token crosses the network in clear)
   --trust-forwarded-headers
-                         Let X-Forwarded-Host and X-Forwarded-Proto set the
-                         scheme and host in request.url. Set this option only
-                         when a trusted proxy replaces both headers
+                         Believe the last value of X-Forwarded-For (the visitor's
+                         address, CF-Connecting-IP for the application), and of
+                         X-Forwarded-Host and X-Forwarded-Proto (the host and the
+                         scheme in request.url). Set this option only when all
+                         visitors come through a proxy that writes all three
   --config PATH          Settings file (JSON: the settings' own names, flat), read
                          once at start; the environment wins over it
   -h, --help             Show this help
@@ -75,14 +78,19 @@ ENVIRONMENT:
                                         route (same value on every node and every
                                         operator command); unset leaves the listener
                                         open, empty refuses to start
-  CELLOBJECTS_TRUST_FORWARDED_HEADERS   `1` trusts X-Forwarded-Host and
-                                        X-Forwarded-Proto
+  CELLOBJECTS_EGRESS                    Where an application may connect to: `public`
+                                        (default) is public addresses only, and of
+                                        this machine's its websites; `open` is
+                                        everything but the node's internal listener
+  CELLOBJECTS_EGRESS_ALLOW              Exceptions to `public`, comma-separated, each
+                                        host as the application writes it:
+                                        localhost:5432, 10.0.0.5:5432 or 10.0.0.0/8
+  CELLOBJECTS_TRUST_FORWARDED_HEADERS   `1` trusts X-Forwarded-For, X-Forwarded-Host
+                                        and X-Forwarded-Proto of a proxy in front
   CELLOBJECTS_NODE                      Node-session ID (default: generated)
   CELLOBJECTS_WATCH                     Local SQLite/replication working directory
   CELLOBJECTS_ESBUILD                   Override esbuild executable path
   CELLOBJECTS_ACTIVATIONS               Concurrent cold activations
-  CELLOBJECTS_ASSET_CACHE_DIR           Downloaded static-asset cache directory
-  CELLOBJECTS_ASSET_CACHE_BYTES         Asset cache limit
 
 TUNING:
   CELLOBJECTS_TTL_MS                    Node lease lifetime (default: 10000)
@@ -106,6 +114,17 @@ TUNING:
   CELLOBJECTS_MAX_DYNAMIC_WORKER_CODE_BYTES  Loaded module total (default: 64 MiB)
   CELLOBJECTS_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
   CELLOBJECTS_MAX_RSS_MB                Active-memory shed threshold (default: 80%; 0 disables)
+  CELLOBJECTS_MAX_VISITOR_CONNECTIONS   Open connections of the public listener, WebSockets included, which get at
+                                        most three quarters (default: a quarter of the memory threshold at 32 KiB
+                                        each, at most half of the open files; 26214 with 4 GB)
+  CELLOBJECTS_MAX_UNFINISHED_MB         Bodies and WebSocket messages held before they are complete, all visitors
+                                        together; the first 16 KiB of each are free (default: an eighth of the
+                                        memory threshold, at least 128)
+  CELLOBJECTS_MAX_UNREAD_MB             Messages held for WebSocket clients that do not keep up, all together; the
+                                        first 16 KiB for each are free (default: an eighth of the memory threshold,
+                                        at least 128)
+  CELLOBJECTS_MAX_UPLOADS               Uploads of 1 MiB or more, or of unknown length, under way at once to
+                                        one engine (default: 500, a quarter of the requests that it takes)
   CELLOBJECTS_ALARM_RESIDENT_MS         Near-alarm residency window
   CELLOBJECTS_WAKER_TICK_MS             Orphan-alarm scan interval
   CELLOBJECTS_ALARM_SUMMARY_S           Alarm single-flight log summary interval (default: 3600)
@@ -126,6 +145,9 @@ TUNING:
                                         A visitor that takes no byte while bytes wait is gone (default: 60)
   CELLOBJECTS_LINE_VISITOR_SILENT_UPLOAD_S
                                         An upload that brings no byte while the Worker reads it gets a 408 (default: 60)
+  CELLOBJECTS_LINE_VISITOR_GIVES_WAY_S  An unfinished upload or message that brings less than 64 KiB in this time,
+                                        or a WebSocket client that takes nothing, is ended, only when others need
+                                        its room (default: 10)
   CELLOBJECTS_LINE_VISITOR_PROBE_IDLE_S Visitor keep-alive: first probe after this much silence (default: 15)
   CELLOBJECTS_LINE_VISITOR_PROBE_EVERY_S
                                         Visitor keep-alive: between probes (default: 15)
@@ -179,7 +201,6 @@ TUNING:
   CELLOBJECTS_LOG_PIPELINE              Fleet log rounds in flight (default: 4)
   CELLOBJECTS_LOG_HEDGE_MS              Duplicate a slow log append (default: adaptive; 0 disables)
   CELLOBJECTS_LTX_TRUNCATE_PAGES        WAL pages before a truncate checkpoint (default: 128; Queues never truncate; 0 disables)
-  CELLOBJECTS_LTX_RETENTION_SECS        Grace in seconds before an owner deletes superseded epochs (default: unset, no deletion)
   RUST_LOG                              Runtime log filter (default: info)
 
 Documentation: https://github.com/Cell-Objects/mitosis/tree/main/docs

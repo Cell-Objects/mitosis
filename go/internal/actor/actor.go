@@ -18,6 +18,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/pressure"
 	"github.com/Cell-Objects/mitosis-go/go/internal/services/wake"
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
+	"github.com/Cell-Objects/mitosis-go/go/internal/workflows"
 )
 
 const DefaultOperationDeadlineMs uint64 = 15_000
@@ -115,8 +116,11 @@ type Actor struct {
 	proofWatches map[string]proofWatch
 	owedProofs   map[string]owedProof
 	proofSeq     uint64
+	lostRuns     map[string]*lostRun
 	publishes    uint64
 	stops        uint64
+
+	workflows workflows.LastUses
 
 	sample           HostSample
 	loggedShedReason string
@@ -170,6 +174,7 @@ func New(opts Options) *Actor {
 		starts:           map[string]core.OpId{},
 		proofWatches:     map[string]proofWatch{},
 		owedProofs:       map[string]owedProof{},
+		lostRuns:         map[string]*lostRun{},
 		failPublish:      opts.FailPublishOnce,
 	}
 }
@@ -201,6 +206,7 @@ func (a *Actor) Step(input Input) Output {
 	default:
 		panic("actor: unknown Input")
 	}
+	a.letWorkflowsLeave()
 	return a.take()
 }
 
@@ -222,6 +228,7 @@ func (a *Actor) complete(done Completed) {
 		delete(a.starts, done.started.cell)
 		if placed = done.started.engine != ""; placed {
 			a.engines[done.started.cell] = done.started.engine
+			a.workflows.Note(done.started.cell, a.monoMs())
 		} else {
 			delete(a.engines, done.started.cell)
 		}
@@ -231,6 +238,15 @@ func (a *Actor) complete(done Completed) {
 	}
 	if done.owed.cell != "" {
 		a.owedProofs[done.owed.cell] = done.owed
+	}
+	if run, ended := done.Event.(core.EventAlarmFinished); ended {
+		a.workflows.Note(run.Cell, run.NowMonoMs)
+	}
+	if done.lost != nil {
+		a.loseRun(done.lost)
+	}
+	if ended := done.endedRun; ended != nil && a.lostRuns[ended.cell] == ended {
+		delete(a.lostRuns, ended.cell)
 	}
 	if done.Event != nil {
 		a.drive(done.Event)
@@ -531,6 +547,7 @@ func (a *Actor) handleRequest(m MsgRequest) {
 	a.beginRouteIfCold(m.Cell)
 	a.requestCells[m.Request] = m.Cell
 	nowMs, nowMonoMs := a.wallMs(), a.monoMs()
+	a.workflows.Note(m.Cell, nowMonoMs)
 	var event core.Event
 	switch work := m.ResidentWork.(type) {
 	case WorkWebSocket:

@@ -82,7 +82,7 @@ func (a *Actor) traceAlarm(event core.Event, effects []core.Effect) {
 			core.EffectAdoptReleased, core.EffectRestore, core.EffectStartRuntime, core.EffectPublish,
 			core.EffectEnsureDurable, core.EffectAwaitDurable, core.EffectVerifyOwnership, core.EffectStopRuntime,
 			core.EffectAbandonEvictionStop, core.EffectComplete, core.EffectRelease, core.EffectCompleteWorker,
-			core.EffectCloseWebSocket, core.EffectHalt:
+			core.EffectCloseWebSocket, core.EffectStopComes, core.EffectHalt:
 		}
 	}
 	if len(cells) == 0 {
@@ -159,7 +159,7 @@ func traceAlarmState(state *machine.Machine, cell, trigger string, timerFired bo
 			core.EffectStartRuntime, core.EffectPublish, core.EffectEnsureDurable, core.EffectAwaitDurable,
 			core.EffectVerifyOwnership, core.EffectStopRuntime, core.EffectAbandonEvictionStop, core.EffectAbortAlarm,
 			core.EffectComplete, core.EffectRelease, core.EffectCompleteWorker, core.EffectCloseWebSocket,
-			core.EffectHalt:
+			core.EffectStopComes, core.EffectHalt:
 		}
 	}
 	switch {

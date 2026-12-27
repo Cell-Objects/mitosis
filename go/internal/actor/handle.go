@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -198,7 +199,7 @@ func (h *Handle) WsOutput(request uint64, cell string, frames Frames, write, obs
 type ErrOutboundRefused struct{ PerCell, Pins uint }
 
 func (e ErrOutboundRefused) Error() string {
-	return "outbound WebSocket refused: the cell is leaving this node, or a cell may hold at most " +
+	return "outbound connection refused: the cell is leaving this node, or a cell may hold at most " +
 		strconv.FormatUint(uint64(e.PerCell), 10) + " and this node may keep at most " + strconv.FormatUint(uint64(e.Pins), 10) +
 		" cells in memory with them"
 }
@@ -302,6 +303,10 @@ func (h *Handle) Saved(cell string, epoch, position uint64) {
 		return
 	}
 }
+
+const NeverProven uint64 = math.MaxUint64
+
+func (h *Handle) RunOver(cell string, epoch uint64) { h.Saved(cell, epoch, NeverProven) }
 
 func (h *Handle) ReportAlarm(cell string, under func(report func(alarm wake.AlarmSnapshot, covered bool))) error {
 	return h.postUnder(func(put func(Message)) {

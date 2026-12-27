@@ -4,7 +4,6 @@
 // licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
 
 use crate::ltx::lock_pgno;
-use crate::paged::PageSource;
 use rusqlite::ffi;
 use std::collections::HashSet;
 use std::ffi::{c_void, CStr, CString};
@@ -19,21 +18,6 @@ pub trait PageReader: Send + Sync {
     fn read_run(&self, pgno: u32) -> crate::error::Result<Vec<(u32, Vec<u8>)>>;
     fn faults(&self) -> u64 {
         0
-    }
-}
-
-impl PageReader for PageSource {
-    fn page_size(&self) -> u32 {
-        PageSource::page_size(self)
-    }
-    fn commit(&self) -> u32 {
-        PageSource::commit(self)
-    }
-    fn read_run(&self, pgno: u32) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
-        self.read_run_blocking(pgno)
-    }
-    fn faults(&self) -> u64 {
-        PageSource::faults(self)
     }
 }
 

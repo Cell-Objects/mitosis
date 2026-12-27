@@ -31,7 +31,7 @@ impl Worker { // SHIELD
         } // SHIELD
 
         let state = &inner.runtime_state; // SHIELD
-        let context = IoContext::with_resource_limits(Some(ResourceLimits { // SHIELD
+        let context = IoContext::with_resource_limits(state.isolate, Some(ResourceLimits { // SHIELD
             cpu_ms: Some( // SHIELD
                 crate::engine_api::default_cpu_limit_ms() // SHIELD
                     .map_or(MOST_CPU_MS, |node| node.min(MOST_CPU_MS)), // SHIELD
@@ -53,15 +53,16 @@ impl Worker { // SHIELD
         }); // SHIELD
         tc.perform_microtask_checkpoint();
         let mut left = 0; // SHIELD
-        for (op, timer) in asyncrt::drop_spawns() { // SHIELD
+        for (op, timer, work) in asyncrt::take_spawns() { // SHIELD
             state.promises.lock().unwrap().remove(&op); // SHIELD
-            let missed = timer.is_none_or(|id| timer_cancels().lock().unwrap().remove(&id).is_some()); // SHIELD
+            let missed = timer.is_none_or(|timer| timer_cancels().lock().unwrap().contains_key(&timer)); // SHIELD
             left += usize::from(missed); // SHIELD
+            drop(work); // SHIELD
         } // SHIELD
         turn_watch::finish(state); // SHIELD
         let cut = cut_start(tc, &context, HANDLER).or_else(|| take_execution_termination(tc)); // SHIELD
         drop(guard);
-        drop(turn);
+        turn.end(tc); // SHIELD
 
         if watch.as_ref().is_some_and(|watch| watch.disarm()) {
             tc.cancel_terminate_execution(); // SHIELD
@@ -79,7 +80,7 @@ impl Worker { // SHIELD
                 script = %state.script_name, // SHIELD
                 left, // SHIELD
                 "isolateStart began calls or timers and did not wait for them: they are \
-                 dropped, and a request that waits for one hangs" // SHIELD for lines 81-82
+                 dropped, and a request that waits for one hangs" // SHIELD for lines 82-83
             ); // SHIELD
         } // SHIELD
         let Ok(promise) = returned.try_cast::<v8::Promise>() else { // SHIELD
@@ -93,7 +94,7 @@ impl Worker { // SHIELD
             } // SHIELD
             v8::PromiseState::Pending => Err(anyhow!( // SHIELD
                 "{HANDLER} waits for something outside the isolate. It may not use the \
-                 network, storage or timers: it has to finish by itself." // SHIELD for lines 95-96
+                 network, storage or timers: it has to finish by itself." // SHIELD for lines 96-97
             )), // SHIELD
         } // SHIELD
     } // SHIELD

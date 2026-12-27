@@ -7,7 +7,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use cellobjects::engine_api::answer_ticket;
+use cellobjects::engine_api::answer_positions;
+use cellobjects::host_channels::AskedSave;
+use cellobjects::js::NotBegun;
 use cellobjects::js::RequestBodyGuard;
 use cellobjects::js::RequestId;
 use cellobjects::js::RpcData;
@@ -76,8 +78,12 @@ pub(crate) enum Phase {
 }
 
 enum Out {
-    Event { msg: FromMsg, req_id: u64 },
-    Reply(Responder<EngineSide>, FromMsg),
+    Event {
+        msg: FromMsg,
+        req_id: u64,
+        upload: Option<bodies::Upload>,
+    },
+    Reply(Responder<EngineSide>, FromMsg, Option<bodies::Upload>),
 }
 
 enum Job {
@@ -100,6 +106,32 @@ pub struct Lane {
 }
 
 impl Lane {
+    fn new(
+        runtime: RuntimeManager,
+        owner: &Owner,
+    ) -> (
+        Arc<Self>,
+        mpsc::UnboundedReceiver<Out>,
+        mpsc::UnboundedReceiver<Job>,
+    ) {
+        let (out, queued) = mpsc::unbounded_channel();
+        let (jobs, waiting) = mpsc::unbounded_channel();
+        let lane = Arc::new(Self {
+            runtime,
+            cell: owner.cell.clone(),
+            epoch: owner.epoch,
+            out,
+            sealed: Mutex::new(false),
+            phase: Mutex::new(Phase::Opening),
+            jobs,
+            tickets: AtomicU64::new(0),
+            auto_responses: AtomicU64::new(0),
+            leaving: watch::Sender::new(false),
+            work: Arc::default(),
+        });
+        (lane, queued, waiting)
+    }
+
     pub fn version(&self, sequence: u64) -> v1::Version {
         v1::Version {
             epoch: self.epoch,
@@ -112,24 +144,37 @@ impl Lane {
     }
 
     pub fn event(&self, msg: FromMsg, req_id: u64) {
-        let sealed = self.sealed.lock().expect("lane poisoned");
+        self.event_with(msg, req_id, None);
+    }
+
+    pub fn event_with(&self, msg: FromMsg, req_id: u64, upload: Option<bodies::Upload>) {
+        let sealed = locked(&self.sealed);
         if !*sealed {
             crate::trace::cell_event(&self.cell, self.epoch, req_id, &msg);
-            let _ = self.out.send(Out::Event { msg, req_id });
+            let _ = self.out.send(Out::Event { msg, req_id, upload });
         }
     }
 
     pub fn reply(&self, responder: Responder<EngineSide>, msg: FromMsg) {
+        self.reply_with(responder, msg, None);
+    }
+
+    pub fn reply_with(
+        &self,
+        responder: Responder<EngineSide>,
+        msg: FromMsg,
+        upload: Option<bodies::Upload>,
+    ) {
         crate::trace::cell_reply(&self.cell, self.epoch, responder.op(), &msg);
         let _sealed = self.sealed.lock().expect("lane poisoned");
-        let _ = self.out.send(Out::Reply(responder, msg));
+        let _ = self.out.send(Out::Reply(responder, msg, upload));
     }
 
     fn finish(&self, responder: Responder<EngineSide>, msg: FromMsg) {
         crate::trace::cell_reply(&self.cell, self.epoch, responder.op(), &msg);
         let mut sealed = self.sealed.lock().expect("lane poisoned");
         *sealed = true;
-        let _ = self.out.send(Out::Reply(responder, msg));
+        let _ = self.out.send(Out::Reply(responder, msg, None));
     }
 
     pub fn next_ticket(&self) -> u64 {
@@ -146,10 +191,12 @@ impl Lane {
     }
 }
 
+
+
 async fn outbox(conn: Conn<EngineSide>, owner: Owner, mut queued: mpsc::UnboundedReceiver<Out>) {
     while let Some(out) = queued.recv().await {
         match out {
-            Out::Event { msg, req_id } => {
+            Out::Event { msg, req_id, upload } => {
                 let message = v1::FromEngine {
                     cell: owner.cell.clone(),
                     epoch: owner.epoch,
@@ -157,9 +204,9 @@ async fn outbox(conn: Conn<EngineSide>, owner: Owner, mut queued: mpsc::Unbounde
                     msg: Some(msg),
                     ..Default::default()
                 };
-                let _ = conn.send(message).await;
+                bodies::event(&conn, message, upload).await;
             }
-            Out::Reply(responder, msg) => serve::reply(responder, msg).await,
+            Out::Reply(responder, msg, upload) => serve::reply_with(responder, msg, upload).await,
         }
     }
 }
@@ -174,9 +221,10 @@ pub struct Caller {
 
 impl Caller {
     pub async fn gone(&self, closed: impl Future<Output = ()>) {
-        if self.lane.is_some() {
+        let loaded = self.run.loader().is_some();
+        if self.lane.is_some() || loaded {
             closed.await;
-            if self.run.run_was_ended() {
+            if loaded || self.run.run_was_ended() {
                 return;
             }
         }
@@ -225,11 +273,14 @@ impl Requests {
     }
 
     pub fn get(&self, id: Option<RequestId>) -> Option<Caller> {
-        self.running
-            .lock()
-            .expect("request table poisoned")
-            .get(&id?)
-            .cloned()
+        let id = id?;
+        let running = self.running.lock().expect("request table poisoned");
+        if let Some(caller) = running.get(&id) {
+            return Some(caller.clone());
+        }
+        let run = RequestCancellationLifetime::named(id)?;
+        let caller = running.get(&run.loader()?)?.clone();
+        Some(Caller { run, ..caller })
     }
 }
 
@@ -271,6 +322,10 @@ impl Run {
     }
 }
 
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[derive(Default)]
 pub struct Lanes {
     lanes: Mutex<HashMap<String, Arc<Lane>>>,
@@ -278,7 +333,7 @@ pub struct Lanes {
 
 impl Lanes {
     pub(crate) fn get(&self, cell: &str) -> Option<Arc<Lane>> {
-        self.lanes.lock().expect("lanes poisoned").get(cell).cloned()
+        locked(&self.lanes).get(cell).cloned()
     }
 
     pub fn alarm_moved(&self, cell: &str, alarm: cellobjects_engine_logic::wake::AlarmSnapshot) {
@@ -338,15 +393,18 @@ pub fn alarm_snapshot(alarm: cellobjects_engine_logic::wake::AlarmSnapshot) -> v
 pub(crate) fn positions<T: cellobjects::engine_api::GatedAnswer>(
     result: &anyhow::Result<T>,
 ) -> Option<v1::GatePositions> {
-    answer_ticket(result).map(|ticket| v1::GatePositions {
-        write: ticket.position,
-        observed: ticket.observed,
-    })
+    answer_positions(result).map(told)
+}
+
+pub(crate) fn told((save, observed): (Option<&AskedSave>, Option<u64>)) -> v1::GatePositions {
+    v1::GatePositions { write: save.map(AskedSave::told), observed }
 }
 
 pub(crate) fn failed(failure: &anyhow::Error) -> v1::Error {
     let kind = if cellobjects::engine_api::exceeded_cpu_limit(failure) {
         v1::ErrorKind::CpuExceeded
+    } else if cellobjects::engine_api::exceeded_memory_limit(failure) {
+        v1::ErrorKind::MemoryExceeded
     } else {
         v1::ErrorKind::HandlerFailed
     };
@@ -418,9 +476,25 @@ impl Cells {
                 .find(|run| run.req_id == id && run.cell == owner.cell),
             None => None,
         };
+        let run = run.cloned();
+        drop(runs);
         let Some(run) = run else { return false };
         run.abort(abort.reason(), abort.deliver_to_handler);
         true
+    }
+
+    pub fn stop_comes(&self, owner: &Owner) {
+        if owner.cell.is_empty() {
+            cellobjects::js::every_object_stops();
+            return;
+        }
+        let lanes = self.lanes.lanes.lock().expect("lanes poisoned");
+        if lanes
+            .get(&owner.cell)
+            .is_some_and(|lane| lane.epoch == owner.epoch)
+        {
+            cellobjects::js::object_stops(&owner.cell);
+        }
     }
 
     pub(crate) fn lane(&self, owner: &Owner) -> Result<Arc<Lane>, v1::Error> {
@@ -470,21 +544,7 @@ impl Cells {
             Ok(cells) => cells,
             Err(error) => return Err(Box::new((responder, refuse(error)))),
         };
-        let (out, queued) = mpsc::unbounded_channel();
-        let (jobs, waiting) = mpsc::unbounded_channel();
-        let lane = Arc::new(Lane {
-            runtime: cells.clone(),
-            cell: owner.cell.clone(),
-            epoch: owner.epoch,
-            out,
-            sealed: Mutex::new(false),
-            phase: Mutex::new(Phase::Opening),
-            jobs,
-            tickets: AtomicU64::new(0),
-            auto_responses: AtomicU64::new(0),
-            leaving: watch::Sender::new(false),
-            work: Arc::default(),
-        });
+        let (lane, queued, waiting) = Lane::new(cells.clone(), owner);
         self.lanes
             .lanes
             .lock()
@@ -597,6 +657,7 @@ impl Cells {
         {
             lanes.remove(&lane.cell);
         }
+        cellobjects::js::object_is_closed(&lane.cell);
         drop(lanes);
         capture::cell_released(&lane.cell, lane.epoch);
         cellobjects::ws_registry::ws_forget_regular(&lane.cell);
@@ -609,7 +670,9 @@ impl Cells {
         lane: &Arc<Lane>,
         release: v1::ReleaseCell,
     ) -> v1::ReleaseCellReply {
-        lane.leaving.send_replace(true);
+        if !matches!(release.mode, Some(v1::release_cell::Mode::Swap(_))) {
+            cellobjects::js::object_stops(&lane.cell);
+        }
         let running: Vec<Arc<Run>> = self
             .runs
             .lock()
@@ -621,6 +684,7 @@ impl Cells {
         for run in running {
             run.abort(v1::AbortReason::ShuttingDown, true);
         }
+        lane.leaving.send_replace(true);
         lane.work.idle().await;
         let mut reply = v1::ReleaseCellReply::default();
         match release.mode {
@@ -774,10 +838,7 @@ impl Cells {
             serve::IncomingBody::Stream(stream) => Some(stream.handle()),
             serve::IncomingBody::Whole(_) => None,
         };
-        let order = fetch
-            .order
-            .as_ref()
-            .and_then(|order| self.orders.take(order, &owner.cell));
+        let order = self.orders.take(fetch.order.as_ref(), &owner.cell);
         let working = lane.work.enter();
         let (run, stopped) = self.begin(&lane, owner, op);
         let (this, conn, owner) = (self.clone(), conn.clone(), owner.clone());
@@ -792,7 +853,6 @@ impl Cells {
                     method: head.method,
                     body,
                     headers: serve::header_pairs(head.headers),
-                    request_id: None,
                     order,
                 };
                 let started = cells
@@ -833,14 +893,19 @@ impl Cells {
                 _ = stopped => None,
                 never = begins => match never {},
             };
-            if never_began(&answer) {
-                drop(unclaimed);
-                this.end(op, &run);
-                return lane.reply(responder, refuse(not_begun()));
-            }
+            let answer = match begun(answer) {
+                Ok(answer) => answer,
+                Err(never) => {
+                    drop(unclaimed);
+                    this.orders.give_back(fetch.order.as_ref(), &owner.cell, never.into_order());
+                    this.end(op, &run);
+                    return lane.reply(responder, refuse(not_begun()));
+                }
+            };
             if let Some(held) = held {
                 conn.accept(held);
             }
+            let mut upload = None;
             let reply = match answer {
                 None => v1::FetchCellReply {
                     error: Some(error(
@@ -865,14 +930,15 @@ impl Cells {
                                 "the cell answered with a WebSocket that it does not hold",
                             ))
                         }
-                        Ok(response) => {
-                            serve::respond(&conn, owner.clone(), &this.runtime, response)
-                                .map_err(|failure| error(v1::ErrorKind::Internal, &failure.message))
-                        }
+                        Ok(response) => serve::respond(response)
+                            .map_err(|failure| error(v1::ErrorKind::Internal, &failure.message)),
                         Err(failure) => Err(failed(&failure)),
                     };
                     let (error, response) = match answered {
-                        Ok(response) => (None, Some(response)),
+                        Ok((response, follows)) => {
+                            upload = follows;
+                            (None, Some(response))
+                        }
                         Err(failure) => (Some(aborted(&run, failure)), None),
                     };
                     v1::FetchCellReply {
@@ -882,7 +948,7 @@ impl Cells {
                     }
                 }
             };
-            lane.reply(responder, FromMsg::FetchCellReply(reply));
+            lane.reply_with(responder, FromMsg::FetchCellReply(reply), upload);
             started.driver.retired().await;
             lane.event(FromMsg::Retired(v1::Retired {}), owner.req_id);
             this.end(op, &run);
@@ -934,9 +1000,10 @@ impl Cells {
                 return Err(Box::new((responder, refuse(missing))));
             }
         };
+        let order = self.orders.take(rpc.order.as_ref(), &owner.cell);
         let working = lane.work.enter();
         let (run, stopped) = self.begin(&lane, owner, op);
-        let (this, conn, owner) = (self.clone(), conn.clone(), owner.clone());
+        let (this, owner) = (self.clone(), owner.clone());
         self.runtime.spawn(async move {
             let _working = working;
             let args = match args {
@@ -946,6 +1013,7 @@ impl Cells {
                         biased;
                         read = bodies::read_rpc_value(stream) => read,
                         () = lane.leaving() => {
+                            this.orders.give_back(rpc.order.as_ref(), &owner.cell, order);
                             this.end(op, &run);
                             return lane.reply(responder, refuse(not_begun()));
                         }
@@ -968,6 +1036,7 @@ impl Cells {
                 rpc.name,
                 rpc.method,
                 args,
+                order,
                 run.lifetime.clone(),
             );
             let started = match started {
@@ -985,11 +1054,15 @@ impl Cells {
                 })),
                 _ = stopped => None,
             };
-            if never_began(&answer) {
-                this.end(op, &run);
-                return lane.reply(responder, refuse(not_begun()));
-            }
-            let mut result = None;
+            let answer = match begun(answer) {
+                Ok(answer) => answer,
+                Err(never) => {
+                    this.orders.give_back(rpc.order.as_ref(), &owner.cell, never.into_order());
+                    this.end(op, &run);
+                    return lane.reply(responder, refuse(not_begun()));
+                }
+            };
+            let mut upload = None;
             let reply = match answer {
                 None => v1::RpcCellReply {
                     error: Some(error(
@@ -1001,22 +1074,12 @@ impl Cells {
                 Some(answer) => {
                     started.driver.settled().await;
                     let positions = positions(&answer);
-                    let data = answer.map(|outcome| match outcome.data {
-                        RpcData::Json(json) => {
-                            Ok(bodies::RpcValue::Inline(v1::rpc_data::Kind::Json(json)))
+                    let (error, data) = match answer {
+                        Ok(outcome) => {
+                            let (data, follows) = bodies::rpc_data(outcome.data);
+                            upload = follows;
+                            (None, Some(data))
                         }
-                        RpcData::V8(bytes) => bodies::RpcValue::v8(&conn, owner.clone(), bytes)
-                            .map_err(|failure| {
-                                error(v1::ErrorKind::Internal, &format!("the result: {failure}"))
-                            }),
-                    });
-                    let (error, data) = match data {
-                        Ok(Ok(value)) => {
-                            let kind = value.kind();
-                            result = Some(value);
-                            (None, Some(v1::RpcData { kind: Some(kind) }))
-                        }
-                        Ok(Err(failure)) => (Some(aborted(&run, failure)), None),
                         Err(failure) => (Some(aborted(&run, failed(&failure))), None),
                     };
                     v1::RpcCellReply {
@@ -1026,11 +1089,7 @@ impl Cells {
                     }
                 }
             };
-            lane.reply(responder, FromMsg::RpcCellReply(reply));
-            if let Some(result) = result {
-                let lane = lane.clone();
-                result.send(&this.runtime, async move { lane.leaving().await });
-            }
+            lane.reply_with(responder, FromMsg::RpcCellReply(reply), upload);
             started.driver.retired().await;
             lane.event(FromMsg::Retired(v1::Retired {}), owner.req_id);
             this.end(op, &run);
@@ -1074,21 +1133,18 @@ impl Cells {
             let reply = match started.outcome(&cells, &owner.cell).await {
                 Ok((alarm, write, failure)) => {
                     if let Some(failure) = failure {
-                        tracing::warn!(
-                            event = "alarm_handler_failed",
-                            cell = %owner.cell,
-                            epoch = owner.epoch,
-                            failure = %format!("{failure:#}"),
-                        );
+                        let failure = format!("{failure:#}");
+                        if run.aborted_kind().is_some() {
+                            tracing::info!(event = "alarm_handler_stopped", cell = %owner.cell, epoch = owner.epoch, %failure);
+                        } else {
+                            tracing::warn!(event = "alarm_handler_failed", cell = %owner.cell, epoch = owner.epoch, %failure);
+                        }
                     }
                     driver.settled().await;
                     v1::FireAlarmReply {
                         error: None,
                         alarm: Some(alarm_snapshot(alarm)),
-                        positions: Some(v1::GatePositions {
-                            write,
-                            observed: None,
-                        }),
+                        positions: Some(told((write.as_ref(), None))),
                     }
                 }
                 Err(failure)
@@ -1113,8 +1169,11 @@ impl Cells {
     }
 }
 
-fn never_began<T>(answer: &Option<anyhow::Result<T>>) -> bool {
-    matches!(answer, Some(Err(failure)) if failure.is::<cellobjects::js::NotBegun>())
+fn begun<T>(answer: Option<anyhow::Result<T>>) -> Result<Option<anyhow::Result<T>>, NotBegun> {
+    match answer {
+        Some(Err(failure)) => failure.downcast().map_or_else(|other| Ok(Some(Err(other))), Err),
+        answer => Ok(answer),
+    }
 }
 
 fn not_begun() -> v1::Error {
@@ -1194,3 +1253,4 @@ enum RpcArgs {
     Ready(RpcData),
     Stream(cellobjects_engine_wire::conn::RecvStream),
 }
+

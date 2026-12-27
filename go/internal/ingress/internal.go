@@ -9,6 +9,7 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/deploy"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/peerauth"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/cellcall"
 	"github.com/Cell-Objects/mitosis-go/go/internal/peertunnel"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/cellscope"
@@ -115,6 +116,9 @@ func (s *Server) reload(x *exchange) {
 	switch outcome.Outcome {
 	case "adopted":
 		answer["generation"], answer["version"], answer["prefix"] = outcome.Generation, outcome.Version, outcome.Prefix
+		if outcome.NewScripts != nil {
+			answer["new_scripts"] = outcome.NewScripts
+		}
 	case "unchanged":
 		answer["generation"], answer["version"] = outcome.Generation, outcome.Version
 	case "failed":
@@ -135,13 +139,13 @@ func (s *Server) rebalance(x *exchange, pause bool) {
 	x.json(http.StatusOK, map[string]bool{"rebalance_paused": pause})
 }
 
-func (s *Server) runtime(x *exchange, scope string) {
+func (s *Server) runtime(x *exchange, cell string) {
 	x.markPeer()
-	if !cellscope.ValidCellScope(scope) {
+	if !cellscope.ValidCellScope(cell) {
 		x.malformedScope()
 		return
 	}
-	if !deploy.IsReservedScope(scope) {
+	if scope.RuntimeClassOfCell(cell).Operator() == "" {
 		x.text(http.StatusForbidden, `{"error":"only a runtime class is served on /runtime/; use /do/ for a Durable Object"}`)
 		return
 	}
@@ -155,7 +159,7 @@ func (s *Server) runtime(x *exchange, scope string) {
 		return
 	}
 	s.fetchCell(x, &cellcall.Call{
-		Scope: scope, Name: name, Method: http.MethodPost, URL: "http://cell/",
+		Scope: cell, Name: name, Method: http.MethodPost, URL: "http://cell/",
 		Header: http.Header{"Content-Type": {"application/json"}}, Body: peertunnel.Body{Bytes: body},
 	})
 }
@@ -183,9 +187,8 @@ func formDecode(text string) string {
 }
 
 func (s *Server) object(x *exchange, id string) {
-	cell, err := s.config.Node.CellScope(id)
-	if err != nil {
-		x.text(http.StatusBadRequest, err.Error())
+	cell, ok := s.named(x, id)
+	if !ok {
 		return
 	}
 	if class, reserved := deploy.ReservedClassOf(cell); reserved {
@@ -198,11 +201,13 @@ func (s *Server) object(x *exchange, id string) {
 	if !ok {
 		return
 	}
-	s.fetchCell(x, &cellcall.Call{Scope: cell, Method: x.r.Method, URL: x.url(), Header: x.header, Body: body})
+	s.fetchCell(x, &cellcall.Call{
+		Scope: cell, Method: x.r.Method, URL: s.config.URLs.Build(x.header, x.r.RequestURI), Header: x.header, Body: body, Visitor: x.header.Get("Host"),
+	})
 }
 
 func (s *Server) fetchCell(x *exchange, call *cellcall.Call) {
-	call.RequestID = s.config.RequestID()
+	call.RequestID = x.number().id
 	response, err := s.config.Cells.Fetch(x.ctx, call)
 	if err == nil {
 		x.response(response)
@@ -225,9 +230,24 @@ func (s *Server) fetchCell(x *exchange, call *cellcall.Call) {
 	}
 }
 
-func (s *Server) locate(x *exchange, cell string) {
-	if !cellscope.ValidCellScope(cell) {
+func (s *Server) named(x *exchange, id string) (cell string, ok bool) {
+	cell, err := s.config.Node.CellScope(id)
+	switch {
+	case errors.Is(err, ErrUnknownObject):
+		x.json(http.StatusNotFound, map[string]string{"error": err.Error()})
+	case err != nil:
+		x.text(http.StatusBadRequest, err.Error())
+	}
+	return cell, err == nil
+}
+
+func (s *Server) locate(x *exchange, id string) {
+	if !cellscope.ValidCellScope(id) {
 		x.malformedScope()
+		return
+	}
+	cell, ok := s.named(x, id)
+	if !ok {
 		return
 	}
 	local, route, err := s.config.Node.Locate(x.ctx, cell)
@@ -246,9 +266,13 @@ func (s *Server) locate(x *exchange, cell string) {
 	}
 }
 
-func (s *Server) evict(x *exchange, cell string) {
-	if !cellscope.ValidCellScope(cell) {
+func (s *Server) evict(x *exchange, id string) {
+	if !cellscope.ValidCellScope(id) {
 		x.malformedScope()
+		return
+	}
+	cell, ok := s.named(x, id)
+	if !ok {
 		return
 	}
 	result := s.config.Node.Evict(x.ctx, cell)

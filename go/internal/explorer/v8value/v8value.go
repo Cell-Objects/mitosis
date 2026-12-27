@@ -15,7 +15,7 @@ import (
 	"unicode/utf8"
 )
 
-const stubTag = 0x01
+const stubTag = 0x02
 
 const (
 	mostBigInt = 1 << 10
@@ -29,10 +29,14 @@ var (
 
 func Text(stored []byte, most int) (text string, cut, ok bool) {
 	d := decoder{in: stored, most: most, buffers: map[uint32][]byte{}}
-	if len(stored) > 0 && stored[0] == stubTag {
+	stubs := len(stored) > 0 && stored[0] == stubTag
+	if stubs {
 		d.in, d.out = stored[1:], []byte("/* with stubs */ ")
 	}
 	err := d.header()
+	if err == nil && stubs {
+		err = d.enterPair()
+	}
 	if err == nil {
 		err = d.value()
 	}
@@ -134,6 +138,18 @@ func (d *decoder) double() (float64, error) {
 		return 0, err
 	}
 	return math.Float64frombits(binary.LittleEndian.Uint64(body)), nil
+}
+
+func (d *decoder) enterPair() error {
+	tag, err := d.tag()
+	if err != nil {
+		return err
+	}
+	if length, err := d.uint32(); err != nil || tag != 'A' || length != 2 {
+		return errUnknown
+	}
+	d.begin()
+	return nil
 }
 
 func (d *decoder) begin() uint32 {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/testhooks"
+	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
 )
 
 const finalBarrierTimeout = 10 * time.Second
@@ -21,59 +22,127 @@ func (a *Abandon) isRequested() bool { return a != nil && a.requested.Load() }
 
 var ErrAbandoned = errors.New("the eviction was abandoned: a request arrived before the cell was closed")
 
-func (r *Replicator) Evict(ctx context.Context, cell string, epoch uint64, preserveLocal bool, abandon *Abandon) (err error) {
+type Brought struct {
+	r         *Replicator
+	key       cellKey
+	cell      *cell
+	preserve  bool
+	resume    func()
+	unstarted bool
+	saved     bool
+	leftMore  bool
+	span      *trace.Span
+}
+
+func (b *Brought) Saved() bool { return b.saved }
+
+func (c *cell) hasBegun() bool { return !c.remembered.unchanged() && c.percellCoverage() > 0 }
+
+func (b *Brought) Close() {
+	if b.unstarted {
+		b.r.log.Info("closed a cell that did not start; it confirmed nothing, so nothing is uploaded",
+			"event", "unstarted_cell_closed", "cell", b.key.cell, "epoch", b.key.epoch)
+	}
+	b.r.remove(b.key, b.preserve)
+	if !b.GivenUp() && b.cell.allInFolder() {
+		b.r.ledger.endInOrder(b.key)
+	} else {
+		b.leftMore = true
+		b.r.ledger.cutOff(b.key)
+	}
+	b.over(nil)
+}
+
+func (b *Brought) LeftMore() bool { return b.leftMore }
+
+func (c *cell) allInFolder() bool {
+	last := c.ended.Load()
+	return last != nil && uint64(*last) <= c.percellCoverage()
+}
+
+func (b *Brought) CallOff(why error) { b.over(why) }
+
+func (b *Brought) over(err error) {
+	b.resume()
+	endCall(b.span, func() any { return nil }, err)
+}
+
+func closed(b *Brought, err error) error {
+	if err == nil {
+		b.Close()
+	}
+	return err
+}
+
+func (r *Replicator) Evict(ctx context.Context, cell string, epoch uint64, preserveLocal bool, abandon *Abandon) error {
+	return closed(r.BringToEvict(ctx, cell, epoch, preserveLocal, abandon))
+}
+
+func (r *Replicator) BringToEvict(ctx context.Context, cell string, epoch uint64, preserveLocal bool, abandon *Abandon) (_ *Brought, err error) {
 	ctx, span := callSpan(ctx, "evict", cell, epoch, func() any { return map[string]any{"preserve_local": preserveLocal} })
-	defer func() { endCall(span, func() any { return nil }, err) }()
 	key := cellKey{cell, epoch}
 	c := r.resident(key)
+	brought := &Brought{r: r, key: key, cell: c, preserve: preserveLocal, resume: func() {}, span: span}
+	defer func() {
+		if err != nil {
+			brought.CallOff(err)
+		}
+	}()
 	if c == nil {
-		return fmt.Errorf("%s: %w", key, errNotResident)
+		return nil, fmt.Errorf("%s: %w", key, errNotResident)
 	}
 	ctx, cancel := r.bind(ctx)
 	defer cancel()
 	startedMs := r.clock.MonoMs()
 	if abandon.isRequested() {
-		return fmt.Errorf("%s: %w", key, ErrAbandoned)
+		return nil, fmt.Errorf("%s: %w", key, ErrAbandoned)
 	}
 
 	if c.compaction != nil {
-		defer c.compaction.pause()()
+		brought.resume = c.compaction.pause()
 	}
 	testhooks.Pause("evict.publishing", cell, nil)
 	r.compare(ctx, c)
 	if err := r.syncWait(ctx, key, milliseconds(r.config.DurabilityTimeoutMs)); err != nil {
-		return fmt.Errorf("final durability failed for %s: %w", key, err)
+		return nil, fmt.Errorf("final durability failed for %s: %w", key, err)
 	}
 	if !r.EpochReplicated(ctx, cell, epoch) {
-		return errNothingReplicated(key)
+		return nil, errNothingReplicated(key)
 	}
 	if err := ctx.Err(); err != nil {
-		return context.Cause(ctx)
+		return nil, context.Cause(ctx)
 	}
 	if abandon.isRequested() {
-		return fmt.Errorf("%s: %w", key, ErrAbandoned)
+		return nil, fmt.Errorf("%s: %w", key, ErrAbandoned)
 	}
 	r.log.Info("final durability barrier passed", "event", "eviction_durability_barrier",
 		"cell", cell, "epoch", epoch, "elapsed_ms", r.clock.MonoMs()-startedMs)
+	brought.saved = c.hasBegun()
 	r.putHead(ctx, c)
-	r.remove(key, preserveLocal)
-	return nil
+	return brought, nil
 }
 
-func (r *Replicator) Release(ctx context.Context, cell string, epoch uint64) (err error) {
+func (r *Replicator) Release(ctx context.Context, cell string, epoch uint64) error {
+	return closed(r.BringToRelease(ctx, cell, epoch))
+}
+
+func (r *Replicator) BringToRelease(ctx context.Context, cell string, epoch uint64) (*Brought, error) {
 	ctx, span := callSpan(ctx, "release", cell, epoch, func() any { return nil })
-	defer func() { endCall(span, func() any { return nil }, err) }()
-	if c := r.resident(cellKey{cell, epoch}); c != nil {
+	key := cellKey{cell, epoch}
+	c := r.resident(key)
+	brought := &Brought{r: r, key: key, cell: c, preserve: true, resume: func() {}, span: span}
+	if c != nil {
 		r.compare(ctx, c)
 	}
 	if err := r.finalBarrier(ctx, cell, epoch); err != nil {
-		return err
+		brought.CallOff(err)
+		return nil, err
 	}
-	if c := r.resident(cellKey{cell, epoch}); c != nil {
+	brought.saved = c != nil && c.hasBegun()
+	if c := r.resident(key); c != nil {
 		r.putHead(ctx, c)
 	}
-	r.remove(cellKey{cell, epoch}, true)
-	return nil
+	return brought, nil
 }
 
 func (r *Replicator) compare(ctx context.Context, c *cell) {
@@ -112,10 +181,11 @@ func (r *Replicator) CloseForReload(ctx context.Context, cell string, epoch uint
 	}
 	key := cellKey{cell, epoch}
 	if c := r.resident(key); c != nil {
-		if err := r.begin(ctx, c); err != nil {
+		if err := r.pin(ctx, c); err != nil {
 			return err
 		}
 	}
+	defer r.turn(key)()
 	c := r.take(key)
 	if c != nil && c.vfs != "" {
 		r.closeRemoved(c, false)
@@ -207,25 +277,30 @@ func (r *Replicator) keepStopped(c *cell, retry bool) {
 }
 
 func (r *Replicator) remove(key cellKey, preserve bool) {
+	defer r.turn(key)()
 	if c := r.take(key); c != nil {
 		r.closeRemoved(c, preserve)
 	}
 }
 
-func (r *Replicator) closeRemoved(c *cell, preserve bool) (txid uint64, known bool) {
+func (r *Replicator) closeRemoved(c *cell, preserve bool) {
 	r.ledger.noteCovered(c.key, c.percellCoverage())
 	closed, err := r.closeCapture(r.ctx, c)
 	if errors.Is(err, ErrUnanswered) {
-		r.log.Warn("a cell's close got no answer; its files stay", "cell", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
+		if c.deleted.Load() && errors.Is(err, ErrStillOpen) {
+			r.log.Error("the engine still runs a facet that it had deleted: a fault of the engine; what this run saves from now on is lost",
+				"event", "deleted_facet_still_open", "facet", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
+		} else {
+			r.log.Warn("a cell's close got no answer; its files stay", "cell", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
+		}
 		r.keepStopped(c, true)
-		return 0, false
+		return
 	}
 	if err != nil {
 		r.log.Warn("close managed replica failed; discarding local snapshot", "cell", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
 		preserve = false
 	}
 	r.clearLocal(c, preserve && c.vfs == "" && closed.Known && closed.Sum != 0, closed)
-	return uint64(closed.TXID), closed.Known
 }
 
 func (r *Replicator) closeCapture(ctx context.Context, c *cell) (Closed, error) {
@@ -243,5 +318,7 @@ func (r *Replicator) closeCapture(ctx context.Context, c *cell) (Closed, error) 
 	if !errors.Is(err, ErrUnanswered) {
 		c.closed = true
 	}
+	last := c.captured
+	c.ended.Store(&last)
 	return closed, err
 }

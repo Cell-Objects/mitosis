@@ -11,31 +11,59 @@ pub const KV_CLASS: &str = cellobjects_engine_logic::kv::RESERVED_CLASS; // SHIE
 
 pub const QUEUE_CLASS: &str = cellobjects_engine_logic::queue::RESERVED_CLASS; // SHIELD
 
-pub const RESERVED_CLASSES: &[&str] = &[D1_CLASS, WORKFLOW_CLASS, KV_CLASS, QUEUE_CLASS];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeClass { // SHIELD
+    D1, // SHIELD
+    Kv, // SHIELD
+    Queue, // SHIELD
+    Workflow, // SHIELD
+    Cron, // SHIELD
+} // SHIELD
+
+impl RuntimeClass { // SHIELD
+    pub fn named(class: &str) -> Option<Self> { // SHIELD
+        match class { // SHIELD
+            D1_CLASS => Some(Self::D1), // SHIELD
+            KV_CLASS => Some(Self::Kv), // SHIELD
+            QUEUE_CLASS => Some(Self::Queue), // SHIELD
+            cellobjects_engine_logic::cron::RESERVED_CLASS => Some(Self::Cron), // SHIELD
+            _ => { // SHIELD
+                let rest = class.strip_prefix(WORKFLOW_CLASS)?; // SHIELD
+                (rest.is_empty() || rest.starts_with('.')).then_some(Self::Workflow) // SHIELD
+            } // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    pub fn of(scope: &str) -> Option<Self> { // SHIELD
+        Self::named(scope.split_once(':')?.0) // SHIELD
+    } // SHIELD
+
+    pub fn is_shared(self) -> bool { // SHIELD
+        match self {
+            Self::D1 | Self::Kv | Self::Queue => true, // SHIELD
+            Self::Workflow | Self::Cron => false, // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    pub fn runs(self) -> bool { // SHIELD
+        match self {
+            Self::Workflow | Self::Cron => true, // SHIELD
+            Self::D1 | Self::Kv | Self::Queue => false, // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    pub fn title(self) -> Option<&'static str> { // SHIELD
+        match self { // SHIELD
+            Self::D1 => Some("D1 DB"), // SHIELD
+            Self::Kv => Some("KV namespace"), // SHIELD
+            Self::Queue => Some("Queue"), // SHIELD
+            Self::Workflow | Self::Cron => None, // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
 
 pub fn workflow_class(script_name: &str) -> String {
     format!("{WORKFLOW_CLASS}.{script_name}")
 }
 
-pub fn is_shared_reserved_class(class: &str) -> bool {
-    class == D1_CLASS || class == KV_CLASS || class == QUEUE_CLASS
-}
-
-pub fn is_workflow_class(class: &str) -> bool {
-    class
-        .strip_prefix(WORKFLOW_CLASS)
-        .is_some_and(|rest| rest.starts_with('.'))
-}
-
-pub fn is_reserved_class(class: &str) -> bool {
-    RESERVED_CLASSES.contains(&class) || is_workflow_class(class)
-}
-
-pub fn reserved_class_of(scope: &str) -> Option<&str> {
-    let (class, _) = scope.split_once(':')?;
-    is_reserved_class(class).then_some(class)
-}
-
-pub fn is_reserved_scope(scope: &str) -> bool {
-    reserved_class_of(scope).is_some()
-}
+pub const SHARED_CLASSES_SCRIPT: &str = ".runtime"; // SHIELD

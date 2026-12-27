@@ -119,10 +119,11 @@ func (d *database) plain(ctx context.Context, t table) (page listing, made strin
 	}
 	made = cutText(made, d.limits.Schema)
 	taken := map[string]bool{}
-	err = d.each(ctx, `SELECT CAST(name AS TEXT), CAST(type AS TEXT), pk, hidden FROM pragma_table_xinfo(?)`, []any{t.name}, func(scan func(...any) error) error {
+	err = d.pragma(ctx, "table_xinfo", t.name, func(scan func(...any) error) error {
 		var name, declared string
 		var key, special int
-		if err := scan(&name, &declared, &key, &special); err != nil {
+		var skip any
+		if err := scan(&skip, &name, &declared, &skip, &skip, &key, &special); err != nil {
 			return err
 		}
 		taken[strings.ToLower(name)] = true
@@ -152,20 +153,40 @@ func (d *database) plain(ctx context.Context, t table) (page listing, made strin
 }
 
 func (d *database) primaryKey(ctx context.Context, t table) (key []sortKey, err error) {
-	err = d.each(ctx, `SELECT CAST(x.name AS TEXT), x.desc, x.coll FROM pragma_index_list(?) AS l, pragma_index_xinfo(l.name) AS x WHERE l.origin = 'pk' AND x.key ORDER BY x.seqno`,
-		[]any{t.name}, func(scan func(...any) error) error {
-			var name, collation string
-			var descending bool
-			if err := scan(&name, &descending, &collation); err != nil {
-				return err
-			}
-			key = append(key, sortKey{quoted(name) + " COLLATE " + quoted(collation), descending})
-			return nil
-		})
+	var index, name, origin, collation string
+	var skip any
+	err = d.pragma(ctx, "index_list", t.name, func(scan func(...any) error) error {
+		err := scan(&skip, &name, &skip, &origin, &skip)
+		if origin == "pk" {
+			index = name
+		}
+		return err
+	})
+	if err != nil || index == "" {
+		return nil, err
+	}
+	err = d.pragma(ctx, "index_xinfo", index, func(scan func(...any) error) error {
+		var descending, ordered bool
+		var column sql.NullString
+		if err := scan(&skip, &skip, &column, &descending, &collation, &ordered); err != nil {
+			return err
+		}
+		if ordered {
+			key = append(key, sortKey{quoted(column.String) + " COLLATE " + quoted(collation), descending})
+		}
+		return nil
+	})
 	if slices.ContainsFunc(key, func(o sortKey) bool { return o.descending != key[0].descending }) {
 		return nil, err
 	}
 	return key, err
+}
+
+func (d *database) pragma(ctx context.Context, question, of string, row func(scan func(...any) error) error) error {
+	if of != "" {
+		question += "(" + quoted(of) + ")"
+	}
+	return d.each(ctx, "PRAGMA main."+question, nil, row)
 }
 
 func (d *database) each(ctx context.Context, query string, args []any, row func(scan func(...any) error) error) error {

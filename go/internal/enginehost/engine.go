@@ -531,7 +531,7 @@ func (e *Engine) spawn() (*Instance, error) {
 		},
 		Unanswered: func(m *wire.FromEngine, kind wire.ErrorKind) { e.unanswered(instance, m, kind) },
 		Valid:      valid,
-		Check:      func(m *wire.FromEngine) *conn.Refusal { return conn.Invalid(e.addressed(m)) },
+		Check:      func(m *wire.FromEngine) *conn.Refusal { return conn.Invalid(registry.Addressed(m)) },
 		Invalid:    func(m *wire.FromEngine, why *conn.Refusal) { e.invalid(instance, m, why) },
 		Streams:    registry.Streams,
 		Orphan:     func(m *wire.FromEngine) { e.options.Orphan(instance, m) },

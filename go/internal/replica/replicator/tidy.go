@@ -29,13 +29,14 @@ type remembered struct {
 	begins   contents.List
 	folders  []uint64
 	noteless bool
+	asOpened bool
 	room     contents.List
 }
 
 func (m *remembered) begin(room shelf.Room) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.known, m.begins, m.folders, m.room, m.noteless = true, room.List, room.Folders, room.List, true
+	m.known, m.begins, m.folders, m.room, m.noteless, m.asOpened = true, room.List, room.Folders, room.List, !room.Noted, true
 }
 
 func (m *remembered) sum(sum ltx.Checksum) {
@@ -49,18 +50,34 @@ func (m *remembered) sum(sum ltx.Checksum) {
 func (m *remembered) unchanged() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.asOpened
+}
+
+func (m *remembered) needsNote() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.noteless
 }
 
 func (r *Replicator) begin(ctx context.Context, c *cell) error {
-	if !c.remembered.unchanged() {
+	if err := r.pin(ctx, c); err != nil {
+		return err
+	}
+	c.remembered.mu.Lock()
+	defer c.remembered.mu.Unlock()
+	c.remembered.asOpened = false
+	return nil
+}
+
+func (r *Replicator) pin(ctx context.Context, c *cell) error {
+	if !c.remembered.needsNote() {
 		return nil
 	}
 	if err := c.beginning.acquire(ctx); err != nil {
 		return err
 	}
 	defer c.beginning.release()
-	if !c.remembered.unchanged() {
+	if !c.remembered.needsNote() {
 		return nil
 	}
 	if r.isHalted() {

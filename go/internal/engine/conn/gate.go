@@ -103,7 +103,7 @@ func (g *gate) mayGoAhead(cell string, now time.Time) bool {
 }
 
 func (g *gate) open(bytes int64) bool {
-	if g.whole && g.n > 0 && g.bytes+bytes > g.maxBytes {
+	if g.whole && g.bytes > 0 && g.bytes+bytes > g.maxBytes {
 		return false
 	}
 	return g.n < g.maxN && g.bytes < g.maxBytes

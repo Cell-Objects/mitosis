@@ -53,10 +53,16 @@ type Status struct {
 }
 
 type Cells interface {
+	StopComes()
 	ReleaseAll()
 	BeginPreserve()
 	Status(ctx context.Context) (Status, bool)
 	State(ctx context.Context) string
+}
+
+type Behind interface {
+	Leave()
+	Working() int
 }
 
 type Token interface {
@@ -86,6 +92,7 @@ type Plan struct {
 	Front          Front                           `required:"the listeners: refuses new requests and lets the last ones end"`
 	Cells          Cells                           `required:"the actor: gives the cells to other nodes, or keeps them"`
 	Log            *slog.Logger                    `required:"the node's log"`
+	Behind         Behind                          `required:"the queues' batches and waitUntil(): hands out nothing new, and counts what still runs"`
 	Token          Token                           `required:"lets one node of the fleet leave at a time"`
 	Calls          func() Calls                    `required:"counts the calls that are under way, which a preserve waits for"`
 	Sockets        func() int                      `required:"counts the WebSockets for the line of a stop that hangs"`
@@ -123,12 +130,16 @@ func (p Plan) Run() Result {
 	r := &run{Plan: p, process: process, handoff: handoff, began: began, report: began.Add(reportAfter)}
 
 	p.Front.BeginDrain()
+	if p.Behind != nil {
+		p.Behind.Leave()
+	}
 	var hold Hold
 	if p.Preserve {
 		p.Front.EndConnections()
 		p.Cells.BeginPreserve()
 	} else {
 		hold = r.quietRequests()
+		p.Cells.StopComes()
 		p.Cells.ReleaseAll()
 	}
 	drained := r.drainCells(&hold)
@@ -151,24 +162,31 @@ func (r *run) quietRequests() Hold {
 	} else {
 		token <- nil
 	}
-	if !r.awaitRequests(r.Timing.NoProgress) {
+	quiet, cancel := context.WithTimeout(r.handoff, r.Timing.NoProgress)
+	defer cancel()
+	if !r.await(quiet, "requests", r.Front.InFlight) {
 		r.Log.Warn("cut the requests that were not answered before the cell handoff",
 			"event", "shutdown_requests_cut", "requests", r.Front.InFlight(), "waited_ms", r.Timing.NoProgress.Milliseconds())
+		r.Cells.StopComes()
 		r.Front.CutInFlight()
-		if !r.awaitRequests(cutGrace) {
+		unwinding, cancel := context.WithTimeout(r.handoff, cutGrace)
+		defer cancel()
+		if !r.await(unwinding, "requests", r.Front.InFlight) {
 			r.Log.Error("requests did not stop after they were cut", "event", "shutdown_requests_stuck", "requests", r.Front.InFlight())
 		}
+	}
+	if r.Behind != nil && !r.await(quiet, "behind", r.Behind.Working) {
+		r.Log.Warn("the stop goes on without the queue batches and the waitUntil() work that are not done",
+			"event", "shutdown_behind_left", "working", r.Behind.Working(), "waited_ms", r.Timing.NoProgress.Milliseconds())
 	}
 	return <-token
 }
 
-func (r *run) awaitRequests(limit time.Duration) bool {
-	ctx, cancel := context.WithTimeout(r.handoff, limit)
-	defer cancel()
+func (r *run) await(ctx context.Context, stage string, left func() int) bool {
 	tick := time.NewTicker(requestPoll)
 	defer tick.Stop()
-	for r.Front.InFlight() > 0 {
-		r.reportWaiting("requests", Status{}, false)
+	for left() > 0 {
+		r.reportWaiting(stage, Status{}, false)
 		select {
 		case <-tick.C:
 		case <-ctx.Done():

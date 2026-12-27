@@ -10,7 +10,7 @@ import (
 
 func (x *exchange) traceReply(status int, body string) {
 	if trace.Ingress.On() {
-		trace.Ingress.Event(x.ctx, "ingress.reply", slog.Int("status", status), slog.String("path", x.path), trace.Out(body))
+		trace.Ingress.Event(x.ctx, "ingress.reply", slog.Int("status", status), slog.String("path", x.path), x.numbered.traced(), trace.Out(body))
 	}
 }
 
@@ -22,7 +22,7 @@ func (x *exchange) traceRefused(reason string) {
 
 func (x *exchange) traceWorkerError(err error) {
 	if trace.Ingress.On() {
-		trace.Ingress.Event(x.ctx, "ingress.worker_error", slog.String("path", x.path), trace.Err(err))
+		trace.Ingress.Event(x.ctx, "ingress.worker_error", slog.String("path", x.path), x.numbered.traced(), trace.Err(err))
 	}
 }
 

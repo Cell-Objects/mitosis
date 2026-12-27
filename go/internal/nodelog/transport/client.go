@@ -9,7 +9,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/peerauth"
@@ -30,7 +29,8 @@ const (
 type Signer interface {
 	SignedHeaders(method, pathAndQuery string, body []byte, target string) (http.Header, error)
 	SignNames(signed http.Header, target place.Names) error
-	ReadAnswer(request http.Header, method, pathAndQuery string, status int, answer http.Header, body []byte) peerauth.Answer
+	ReadAnswer(request http.Header, method, pathAndQuery string, response *http.Response, limit int64) (peerauth.Answer, error)
+	ReadHead(request http.Header, method, pathAndQuery string, response *http.Response) peerauth.Answer
 }
 
 type Target struct {
@@ -38,18 +38,18 @@ type Target struct {
 	Place      place.ID
 }
 
-type Answer struct {
-	Body []byte
-	By   peerauth.Answer
+func answerLimit(path string, status int) int64 {
+	if path == TailPath && status == http.StatusOK {
+		return math.MaxInt64 - 1
+	}
+	return MaxControlBody
 }
-
-const answerSigned = 64 << 10
 
 type Client struct {
 	signer    Signer
 	authorize func(http.Header) error
-	posts     http.Client
-	fresh     http.Client
+	posts     *http.Client
+	fresh     *http.Client
 	carrier   http.RoundTripper
 	idle      []interface{ CloseIdleConnections() }
 	lines     policyline.Peer
@@ -62,22 +62,27 @@ func NewClient(signer Signer, authorize func(http.Header) error, carrier http.Ro
 func NewClientOn(signer Signer, authorize func(http.Header) error, carrier http.RoundTripper, lines policyline.Peer) *Client {
 	c := &Client{signer: signer, authorize: authorize, lines: lines}
 	if carrier != nil {
-		c.fresh.Transport = carrier
+		fresh := carrier
 		if kept, ok := carrier.(*http.Transport); ok {
-			c.fresh.Transport = unkept(kept)
+			fresh = unkept(kept)
 		}
-		c.fresh.Transport = trace.Transport(trace.NodeLog, "nodelog.client", c.fresh.Transport)
-		carrier = trace.Transport(trace.NodeLog, "nodelog.client", carrier)
-		c.posts.Transport, c.carrier = carrier, carrier
+		c.posts, c.fresh = noRedirects(carrier), noRedirects(fresh)
+		c.carrier = c.posts.Transport
 		return c
 	}
 	posts := line.Transport(90 * time.Second)
 	posts.DisableCompression, posts.MaxIdleConnsPerHost = true, math.MaxInt
 	posts.DialContext = line.Dialer(lines.Reach, lines.Probes(), nil).DialContext
-	c.posts.Transport = trace.Transport(trace.NodeLog, "nodelog.client", posts)
-	c.fresh.Transport = trace.Transport(trace.NodeLog, "nodelog.client", unkept(posts))
+	c.posts, c.fresh = noRedirects(posts), noRedirects(unkept(posts))
 	c.idle = append(c.idle, posts)
 	return c
+}
+
+func noRedirects(carrier http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport:     trace.Transport(trace.NodeLog, "nodelog.client", carrier),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 func unkept(t *http.Transport) *http.Transport {
@@ -116,11 +121,6 @@ func (c *Client) request(ctx context.Context, to Target, path string, body []byt
 }
 
 func (c *Client) Post(ctx context.Context, to Target, path string, body []byte, timeout time.Duration) ([]byte, error) {
-	reply, err := c.PostTo(ctx, to, path, body, timeout)
-	return reply.Body, err
-}
-
-func (c *Client) PostTo(ctx context.Context, to Target, path string, body []byte, timeout time.Duration) (Answer, error) {
 	if timeout == 0 {
 		timeout = defaultPostTimeout
 	}
@@ -128,44 +128,41 @@ func (c *Client) PostTo(ctx context.Context, to Target, path string, body []byte
 	defer cancel()
 	request, err := c.request(ctx, to, path, body)
 	if err != nil {
-		return Answer{}, err
+		return nil, err
 	}
-	client := &c.posts
+	client := c.posts
 	if ctx.Value(onNewConnection{}) != nil {
-		client = &c.fresh
+		client = c.fresh
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return Answer{}, err
+		return nil, err
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		stalled := time.AfterFunc(answerExcerptWait, cancel)
-		whole, readErr := io.ReadAll(io.LimitReader(response.Body, answerSigned+1))
-		stalled.Stop()
-		refused := &StatusError{
-			Status:  response.StatusCode,
-			Detail:  fmt.Sprintf("peer %s answered %s", to.Node, statusText(response.StatusCode)),
-			Answer:  strings.ToValidUTF8(strings.TrimSpace(string(whole[:min(len(whole), answerExcerpt)])), "?"),
-			Foreign: len(response.Header.Values(versionHeader)) == 0,
-		}
-		if readErr == nil && len(whole) <= answerSigned {
-			refused.By = c.answerer(request, path, response, whole)
-		}
-		return Answer{}, refused
+		detail := fmt.Sprintf("peer %s answered %s", to.Node, statusText(response.StatusCode))
+		return nil, c.refusal(request, path, response, detail, cancel)
 	}
 	if err := validateResponse(response.Header); err != nil {
-		return Answer{}, &AnsweredError{Err: err}
+		return nil, &AnsweredError{Err: err}
 	}
-	answer, err := io.ReadAll(response.Body)
+	answer, err := c.signer.ReadAnswer(request.Header, request.Method, path, response, answerLimit(path, response.StatusCode))
 	if err != nil {
-		return Answer{}, &AnsweredError{Err: err}
+		return nil, &AnsweredError{Err: err}
 	}
-	return Answer{Body: answer, By: c.answerer(request, path, response, answer)}, nil
+	served, ok := answer.(peerauth.Served)
+	if !ok {
+		return nil, unsigned(to)
+	}
+	return served.Body, nil
 }
 
-func (c *Client) answerer(request *http.Request, path string, response *http.Response, body []byte) peerauth.Answer {
-	return c.signer.ReadAnswer(request.Header, request.Method, path, response.StatusCode, response.Header, body)
+func (c *Client) refusal(request *http.Request, path string, response *http.Response, detail string, cut func()) *StatusError {
+	stalled := time.AfterFunc(peerauth.ExcerptWait, cut)
+	defer stalled.Stop()
+	by, _ := c.signer.ReadAnswer(request.Header, request.Method, path, response, answerLimit(path, response.StatusCode))
+	return &StatusError{Status: response.StatusCode, Detail: detail, Answer: peerauth.Words(by), By: by,
+		Foreign: len(response.Header.Values(versionHeader)) == 0}
 }
 
 func (c *Client) OpenStream(ctx context.Context, to Target, path string) (io.ReadWriteCloser, error) {
@@ -200,21 +197,16 @@ func (c *Client) OpenStream(ctx context.Context, to Target, path string) (io.Rea
 	}
 	stream.body = response.Body
 	if response.StatusCode != http.StatusOK {
-		refused := &StatusError{
-			Status: response.StatusCode,
-			Detail: fmt.Sprintf("peer %s refused the stream: %s", to.Node, statusText(response.StatusCode)),
-		}
-		stalled := time.AfterFunc(answerExcerptWait, end)
-		whole, readErr := io.ReadAll(io.LimitReader(response.Body, answerSigned+1))
-		stalled.Stop()
-		if readErr == nil && len(whole) <= answerSigned {
-			refused.By = c.answerer(request, path, response, whole)
-		}
+		detail := fmt.Sprintf("peer %s refused the stream: %s", to.Node, statusText(response.StatusCode))
+		refused := c.refusal(request, path, response, detail, end)
 		_ = response.Body.Close()
 		return fail(refused)
 	}
 	if err := validateResponse(response.Header); err != nil {
 		return fail(err)
+	}
+	if _, ok := c.signer.ReadHead(request.Header, request.Method, path, response).(peerauth.Served); !ok {
+		return fail(unsigned(to))
 	}
 	return stream, nil
 }

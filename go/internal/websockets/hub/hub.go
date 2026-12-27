@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net"
 	"sync"
 	"time"
 
+	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/parts"
 )
@@ -30,6 +30,7 @@ type Socket struct {
 
 type Events interface {
 	Message(ctx context.Context, socket Socket, message Message) error
+	Room(ctx context.Context, socket Socket) error
 	Closed(ctx context.Context, socket Socket, end Close) error
 	Detached(socket Socket)
 }
@@ -39,6 +40,8 @@ type Options struct {
 	Log                  *slog.Logger
 	MaxMessage           int64
 	Backlog              int
+	Unfinished           *line.Unfinished `required:"bounds what the messages of all clients take that have not reached their object"`
+	Unread               *line.Unfinished `required:"bounds what waits for all clients that do not read"`
 	Unattached           time.Duration
 	FlushWait, CloseWait time.Duration
 	AutoResponded        func(socket Socket) `required:"tells the engine that the hub answered for the cell"`
@@ -66,7 +69,7 @@ type entry struct {
 	socket   Socket
 	queue    *queue
 	attached bool
-	conn     net.Conn
+	conn     *Conn
 	expiry   *time.Timer
 }
 
@@ -107,7 +110,7 @@ func (h *Hub) queueOf(id uint64) *queue {
 	if _, gone := h.closed[id]; gone || h.draining || h.unattached >= unattachedMax {
 		return nil
 	}
-	e := &entry{socket: Socket{ID: id}, queue: newQueue(h.options.Backlog)}
+	e := &entry{socket: Socket{ID: id}, queue: newQueue(h.options.Backlog, h.options.Unread)}
 	e.expiry = time.AfterFunc(h.options.Unattached, func() { h.Forget(id) })
 	h.sockets[id] = e
 	h.unattached++
@@ -222,7 +225,7 @@ func (h *Hub) removeLocked(e *entry) {
 	h.closed[e.socket.ID] = struct{}{}
 }
 
-func (h *Hub) attach(socket Socket, conn net.Conn) (*entry, bool) {
+func (h *Hub) attach(socket Socket, conn *Conn) (*entry, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.draining {
@@ -230,7 +233,7 @@ func (h *Hub) attach(socket Socket, conn net.Conn) (*entry, bool) {
 	}
 	e := h.sockets[socket.ID]
 	if e == nil {
-		e = &entry{queue: newQueue(h.options.Backlog)}
+		e = &entry{queue: newQueue(h.options.Backlog, h.options.Unread)}
 		h.sockets[socket.ID] = e
 	} else if e.attached {
 		return nil, false
@@ -240,6 +243,7 @@ func (h *Hub) attach(socket Socket, conn net.Conn) (*entry, bool) {
 	}
 	e.socket, e.attached, e.conn = socket, true, conn
 	if conn != nil {
+		e.queue.client.Store(conn)
 		e.queue.mu.Lock()
 		e.queue.broken = func() { _ = conn.SetWriteDeadline(time.Now().Add(h.options.CloseWait)) }
 		if e.queue.ended {

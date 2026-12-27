@@ -66,6 +66,16 @@ func (h *Host) Start(ctx context.Context, name string, epoch uint64, fresh bool)
 		h.discard(c)
 		return actor.Placement{}, err
 	}
+	if err == nil {
+		if refused := h.opts.MayRun(name, node, opening.App, reply.GetOpenCellReply().GetGeneration()); refused != nil {
+			h.discard(c)
+			select {
+			case <-c.gone:
+			case <-ctx.Done():
+			}
+			return actor.Placement{}, refused
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err != nil {
@@ -242,8 +252,12 @@ func (h *Host) runRelease(c *cell, r *release, m *wire.ReleaseCell, discard bool
 			if errors.As(o.Cause, &invalid) {
 				failure = invalid
 			}
+			over := c.node.Failed()
+			if !o.Sent {
+				over = c.node.Done()
+			}
 			select {
-			case <-c.node.Failed():
+			case <-over:
 			default:
 				if unsent = !o.Sent; unsent {
 					failure = o.Cause
@@ -257,8 +271,9 @@ func (h *Host) runRelease(c *cell, r *release, m *wire.ReleaseCell, discard bool
 			}
 			return
 		}
+		stands := h.cells[c.name] == c
 		h.remove(c)
-		if r.stop && r.waiting == 0 {
+		if r.stop && r.waiting == 0 && stands {
 			if len(h.finals) >= maxFinals {
 				for name := range h.finals {
 					delete(h.finals, name)
@@ -270,6 +285,11 @@ func (h *Host) runRelease(c *cell, r *release, m *wire.ReleaseCell, discard bool
 	}
 	message := &wire.ToEngine{Cell: c.name, Epoch: c.epoch, Msg: &wire.ToEngine_ReleaseCell{ReleaseCell: m}}
 	if _, err := c.node.AskThen(context.Background(), message, finish); err != nil {
+		select {
+		case <-c.node.Failed():
+			<-c.node.Done()
+		default:
+		}
 		finish(gotNothing{Cause: err})
 	}
 }
@@ -368,6 +388,30 @@ func (h *Host) FireAlarmAfter(ctx context.Context, op core.OpId, name string, ep
 	outcome.Covered = h.covered(name, outcome.Alarm)
 	outcome.Position, _ = positionsOf(answer.GetPositions())
 	return outcome, nil
+}
+
+func (h *Host) StopComes(name string) {
+	h.mu.Lock()
+	c := h.cells[name]
+	if c == nil {
+		h.mu.Unlock()
+		return
+	}
+	node, epoch := c.node, c.epoch
+	h.mu.Unlock()
+	h.sendAbort(node, name, epoch, &wire.Abort{}, actor.CancelStopping)
+}
+
+func (h *Host) EveryStopComes() {
+	engines := map[*conn.Node]bool{}
+	h.mu.Lock()
+	for _, c := range h.cells {
+		engines[c.node] = true
+	}
+	h.mu.Unlock()
+	for engine := range engines {
+		h.sendAbort(engine, "", 0, &wire.Abort{}, actor.CancelStopping)
+	}
 }
 
 func (h *Host) AbortAlarm(name string, op core.OpId, reason actor.CancelReason) {

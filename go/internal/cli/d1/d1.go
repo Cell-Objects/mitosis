@@ -12,7 +12,6 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/deploy"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/fleetjson"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/operator"
-	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 )
 
 func Run(ctx context.Context, env *common.Env, args []string) error {
@@ -37,9 +36,9 @@ func Run(ctx context.Context, env *common.Env, args []string) error {
 		return err
 	}
 	storage.UnsafePublicAdvertise = c.allowPublic
-	subject := operator.Subject{Noun: "database", Source: "d1", Timeout: 120 * time.Second}
+	subject := operator.Subject{Noun: "database", Source: "d1", Timeout: 120 * time.Second, Writes: c.action != migrationsList}
 	cell, err := env.OpenOperator(ctx, storage, subject,
-		scope.D1Cell(declaration.DatabaseIdentity), nil)
+		storage.App.D1Cell(declaration.DatabaseIdentity), nil)
 	if err != nil {
 		return err
 	}
@@ -190,7 +189,7 @@ type row struct {
 	text    string
 }
 
-func (r row) Text() string { return r.text }
+func (r row) Lines() []string { return []string{r.text} }
 
 func (r row) JSON() any {
 	object := make(map[string]any, len(r.columns))
@@ -202,6 +201,6 @@ func (r row) JSON() any {
 
 type pendingRow string
 
-func (p pendingRow) Text() string { return string(p) }
+func (p pendingRow) Lines() []string { return []string{string(p)} }
 
 func (p pendingRow) JSON() any { return map[string]string{"migration": string(p)} }

@@ -2,6 +2,10 @@ package hub
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 )
 
 const frameCost = 64
@@ -41,11 +45,14 @@ type segment struct {
 
 type queue struct {
 	limit  int
+	share  *line.Share
+	client atomic.Pointer[Conn]
 	broken func()
 
 	mu       sync.Mutex
 	segments []*segment
 	cost     int
+	paid     int64
 	pong     []byte
 	hasPong  bool
 	ended    bool
@@ -53,8 +60,52 @@ type queue struct {
 	settled  chan struct{}
 }
 
-func newQueue(limit int) *queue {
-	return &queue{limit: limit, changed: make(chan struct{}, 1), settled: make(chan struct{})}
+func newQueue(limit int, unread *line.Unfinished) *queue {
+	q := &queue{limit: limit, changed: make(chan struct{}, 1), settled: make(chan struct{})}
+	q.share = unread.Owing(q.resting, q.giveWay)
+	return q
+}
+
+func (q *queue) resting() time.Duration {
+	if client := q.client.Load(); client != nil {
+		return client.resting()
+	}
+	return 0
+}
+
+func (q *queue) giveWay(error) {
+	if client := q.client.Load(); client != nil {
+		go func() {
+			_ = client.Close()
+			q.end()
+		}()
+	}
+}
+
+func (q *queue) oweLocked() int64 { return int64(max(0, q.cost-line.FreeBytes)) }
+
+func (q *queue) takeLocked() error {
+	owes := q.oweLocked()
+	if owes <= q.paid {
+		return nil
+	}
+	if err := q.share.Take(owes - q.paid); err != nil {
+		return err
+	}
+	q.paid = owes
+	return nil
+}
+
+func (q *queue) giveLocked() {
+	if owes := q.oweLocked(); owes < q.paid {
+		q.share.Give(q.paid - owes)
+		q.paid = owes
+	}
+}
+
+func (q *queue) emptyLocked() {
+	q.segments, q.cost, q.paid, q.ended = nil, 0, 0, true
+	q.share.End()
 }
 
 func (q *queue) wake() {
@@ -77,6 +128,10 @@ func (q *queue) add(batch *Batch, frames ...Frame) bool {
 			return false
 		}
 		q.cost += frame.cost()
+		if frame.Close == nil && q.takeLocked() != nil {
+			q.breakLocked(Close{Code: 1013, Reason: "try again later: the node needs the room of what waits for clients that do not read"})
+			return false
+		}
 		if last := len(q.segments) - 1; last >= 0 && q.segments[last].batch == batch {
 			q.segments[last].frames = append(q.segments[last].frames, frame)
 			continue
@@ -94,9 +149,8 @@ func (q *queue) add(batch *Batch, frames ...Frame) bool {
 }
 
 func (q *queue) breakLocked(end Close) {
+	q.emptyLocked()
 	q.segments = []*segment{{frames: []Frame{{Close: &end}}, verdict: released}}
-	q.cost = 0
-	q.ended = true
 	if q.broken != nil {
 		q.broken()
 	}
@@ -136,6 +190,7 @@ func (q *queue) discard(s *segment) {
 	for _, frame := range s.frames {
 		q.cost -= frame.cost()
 	}
+	q.giveLocked()
 	s.frames, s.verdict = nil, released
 	q.trim()
 	q.notifySettled()
@@ -160,6 +215,7 @@ func (q *queue) next() (op opcode, data []byte, end *Close, done func(), ok bool
 	done = func() {
 		q.mu.Lock()
 		q.cost = max(0, q.cost-cost)
+		q.giveLocked()
 		q.mu.Unlock()
 	}
 	switch {
@@ -191,7 +247,8 @@ func (q *queue) waiting() (bool, <-chan struct{}) {
 
 func (q *queue) end() {
 	q.mu.Lock()
-	q.ended, q.segments, q.cost, q.pong, q.hasPong = true, nil, 0, nil, false
+	q.emptyLocked()
+	q.pong, q.hasPong = nil, false
 	q.notifySettled()
 	q.mu.Unlock()
 }

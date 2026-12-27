@@ -38,6 +38,7 @@ const (
 	Store
 	AlarmRun
 	WorkerNotReading
+	GaveWay
 )
 
 type (
@@ -97,6 +98,8 @@ func (e OwnLimit) Error() string {
 		return "the alarm handler ran its time"
 	case WorkerNotReading:
 		return "the Worker did not read the body it asked for"
+	case GaveWay:
+		return "it came too slowly while others needed its room"
 	}
 	return "a limit came"
 }
@@ -161,6 +164,8 @@ func (l Limit) name() string {
 		return "alarm_run"
 	case WorkerNotReading:
 		return "worker_not_reading"
+	case GaveWay:
+		return "gave_way"
 	}
 	return "unknown"
 }
@@ -194,6 +199,7 @@ type Visitor struct {
 	Idle         time.Duration
 	NotReading   time.Duration
 	SilentUpload time.Duration
+	GivesWay     time.Duration
 	Socket       VisitorSocket
 }
 
@@ -318,6 +324,8 @@ var table = []setting{
 		into: func(r *Rules) *time.Duration { return &r.Peer.Ping }},
 	{name: "CELLOBJECTS_LINE_PEER_REACH_MS", unit: time.Millisecond, def: 3000, min: 500, max: 30000,
 		into: func(r *Rules) *time.Duration { return &r.Peer.Reach }},
+	{name: "CELLOBJECTS_LINE_VISITOR_GIVES_WAY_S", unit: time.Second, def: 10, min: 1, max: 600,
+		into: func(r *Rules) *time.Duration { return &r.Visitor.GivesWay }},
 	{name: "CELLOBJECTS_LINE_VISITOR_HEAD_S", unit: time.Second, def: 30, min: 1, max: 300,
 		into: func(r *Rules) *time.Duration { return &r.Visitor.Head }},
 	{name: "CELLOBJECTS_LINE_VISITOR_IDLE_S", unit: time.Second, def: 65, min: 1, max: 900,

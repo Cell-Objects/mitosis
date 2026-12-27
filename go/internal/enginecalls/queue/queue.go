@@ -88,6 +88,7 @@ type Options struct {
 	CannotStartDelay time.Duration    `optional:"a batch whose consumer cannot start waits only for the consumer's own retry_delay"`
 	Now              func() time.Time `optional:"time.Now"`
 	Log              *slog.Logger
+	NameOf           func(cell, script string) string `optional:"the log says the id"`
 }
 
 type Dispatcher struct {
@@ -97,7 +98,7 @@ type Dispatcher struct {
 	slots   chan struct{}
 
 	mu      sync.Mutex
-	closed  bool
+	leaving bool
 	running sync.WaitGroup
 	held    map[string]*holding
 	busy    atomic.Int64
@@ -136,10 +137,14 @@ func Register(host *cellhost.Host, options Options) *Dispatcher {
 	return d
 }
 
-func (d *Dispatcher) Close() {
+func (d *Dispatcher) Leave() {
 	d.mu.Lock()
-	d.closed = true
-	d.mu.Unlock()
+	defer d.mu.Unlock()
+	d.leaving = true
+}
+
+func (d *Dispatcher) Close() {
+	d.Leave()
 	d.cancel()
 	d.running.Wait()
 }
@@ -177,13 +182,13 @@ func (d *Dispatcher) serve(ctx context.Context, r *cellhost.Request) {
 	case d.slots <- struct{}{}:
 	default:
 		const full = "too many queue batches are being delivered"
-		reply(&wire.Error{Kind: wire.ErrorKind_ERROR_KIND_NODE_PRESSURED, Message: full})
 		d.hold(d.logOf(r.Cell(), m), r.Cell(), m, full, false)
+		reply(&wire.Error{Kind: wire.ErrorKind_ERROR_KIND_NODE_PRESSURED, Message: full})
 		return
 	}
 	defer func() { <-d.slots }()
 	d.mu.Lock()
-	if d.closed {
+	if d.leaving {
 		d.mu.Unlock()
 		reply(&wire.Error{Kind: wire.ErrorKind_ERROR_KIND_SHUTTING_DOWN, Message: "the node is shutting down"})
 		return
@@ -253,7 +258,11 @@ func leasesOf(m *wire.QueueDispatch) []lease {
 }
 
 func (d *Dispatcher) logOf(cell string, m *wire.QueueDispatch) *slog.Logger {
-	return d.options.Log.With("cell", cell, "queue", m.GetBatch().GetQueue(), "script", m.GetScript())
+	script := m.GetScript()
+	if d.options.NameOf != nil {
+		script = d.options.NameOf(cell, script)
+	}
+	return d.options.Log.With("cell", cell, "queue", m.GetBatch().GetQueue(), "script", script)
 }
 
 func (d *Dispatcher) deliver(ctx context.Context, cell string, m *wire.QueueDispatch) {

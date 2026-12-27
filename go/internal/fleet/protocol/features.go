@@ -42,6 +42,7 @@ func SupportedDeploymentFeatures() []string {
 		FeatureR2RemoteBucketsV1,
 		FeatureR2RemoteOpenV1,
 		FeatureWasmV1,
+		FeatureWorkflowsV1,
 		FeatureAppLimitsV1,
 		FeatureAppLimitsAlarmV1,
 		FeatureServicePropsV1,
@@ -49,7 +50,7 @@ func SupportedDeploymentFeatures() []string {
 }
 
 func NotRunHere() []string {
-	return []string{FeatureContainersV1, FeatureWorkflowsV1, FeaturePythonWorkersV1}
+	return []string{FeatureContainersV1, FeaturePythonWorkersV1}
 }
 
 func contains(list []string, item string) bool { return slices.Contains(list, item) }

@@ -13,8 +13,6 @@ The [Static assets example](../../examples/static-assets) serves an HTML file
 from the `public` directory without a Worker. A `_headers` file adds a response
 header, and a `_redirects` file moves `/home` to `/`.
 
-<!-- cellobjects-example: static-assets -->
-
 ## API
 
 The `assets` block configures the directory and the routing:
@@ -37,6 +35,42 @@ or declare a binding.
 `cellobjects deploy` stores each file body once under its SHA-256 digest, and a
 redeploy uploads only the changed bodies. A file with an unknown extension gets
 no `Content-Type` header, as with Wrangler.
+
+### What is published
+
+Everything in the directory becomes public, except:
+
+- a file or a directory whose name begins with a dot, at any depth. A copy of
+  `.env`, `.dev.vars` or `.git` in the directory therefore stays private.
+  `.well-known` is public, because it is there for strangers to read.
+- what a `.assetsignore` file in the root of the directory names. It has the
+  format of `.gitignore`, as with Wrangler, and capital letters count as small
+  ones.
+- `_headers`, `_redirects` and `.assetsignore` themselves.
+
+The last line that fits a name decides, so a line of `.assetsignore` that begins
+with `!` publishes a name after all. **A Worker that reads
+`.vite/manifest.json` with `env.ASSETS.fetch()` needs this line:**
+
+```gitignore
+!/.vite
+```
+
+A wide line does more than it seems to: `!*.js` publishes `.eslintrc.js` too.
+
+`cellobjects deploy` and `cellobjects dev` publish the same files, and both name
+what stayed private:
+
+```
+not published: ".env", ".vite/": a name that begins with a dot stays private, ...
+```
+
+A secret in a file without a dot, such as `id_rsa` or `backup.sql`, is published
+like any other file. Keep it out of the directory.
+
+Deploy the project of somebody else only after you have read it. Its code and its
+assets directory can take in any file that you can read: `import` reaches outside
+the project, and so does an assets directory behind a symbolic link.
 
 ## Routing
 
@@ -107,9 +141,12 @@ and are not uploaded.
   and the limit. Each `_headers` or `_redirects` file has a 100 KiB limit.
 - `cellobjects deploy` accepts only `directory`, `binding`, `html_handling`,
   `not_found_handling`, and `run_worker_first` in the `assets` block.
-- `cellobjects deploy` refuses a `.assetsignore` file, and it stops the deployment
-  instead of ignoring the file. It also refuses a symbolic link, a special
-  file, a non-UTF-8 name, an unsafe decoded path, and a `_worker.js` entry.
+- A name that begins with a dot stays private unless `.assetsignore` publishes
+  it. Wrangler publishes it unless `.assetsignore` names it.
+- In what it publishes, `cellobjects deploy` refuses a symbolic link, a special
+  file, a non-UTF-8 name, an unsafe decoded path, and a `_worker.js` entry. A
+  `.assetsignore` that names the entry keeps it private, and the deployment goes
+  on.
 - The assets binding has one method, `fetch()`. cellobjects supplies no `unstable_`
   helper.
 

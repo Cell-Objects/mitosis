@@ -19,6 +19,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core"
+	"github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/history/shelf"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
@@ -47,6 +48,7 @@ func (r *Replicator) Restore(ctx context.Context, name string, spec core.Restore
 	}
 	ctx, cancel := r.bind(ctx)
 	defer cancel()
+	defer r.turn(key)()
 
 	path := r.dbPath(key)
 	if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
@@ -69,6 +71,9 @@ func (r *Replicator) Restore(ctx context.Context, name string, spec core.Restore
 		a = activation{r: r, cell: c, distrust: true}
 		restored, err = a.begin(ctx, spec, allowPaged, existed, unexamined)
 	}
+	if err == nil && c.rebuildable {
+		r.clearFacets(name)
+	}
 	if err == nil {
 		err = r.install(c)
 	}
@@ -80,6 +85,19 @@ func (r *Replicator) Restore(ctx context.Context, name string, spec core.Restore
 	return Activation{Path: path, Restored: restored, VFS: c.vfs}, nil
 }
 
+func (r *Replicator) turn(key cellKey) (over func()) {
+	r.cellsMu.Lock()
+	defer r.cellsMu.Unlock()
+	r.turning[key]++
+	return func() {
+		r.cellsMu.Lock()
+		defer r.cellsMu.Unlock()
+		if r.turning[key]--; r.turning[key] == 0 {
+			delete(r.turning, key)
+		}
+	}
+}
+
 func (a *activation) begin(ctx context.Context, spec core.RestoreSpec, allowPaged, existed bool, unexamined error) (restored bool, err error) {
 	restored, err = a.restore(ctx, spec, allowPaged)
 	if err == nil && !restored && unexamined != nil {
@@ -89,7 +107,18 @@ func (a *activation) begin(ctx context.Context, spec core.RestoreSpec, allowPage
 		return restored, err
 	}
 	a.cell.rebuildable = !spec.ResumeLocal && !(!restored && existed)
-	return restored, a.open(ctx, !restored && existed)
+	if err := a.open(ctx, !restored && existed); err != nil || !a.pins {
+		return restored, err
+	}
+	if err := a.r.pin(ctx, a.cell); err != nil {
+		return restored, fmt.Errorf("pin what %s begins with: %w", a.cell.key, err)
+	}
+	return restored, nil
+}
+
+func (a *activation) settled(spec core.RestoreSpec, room shelf.Room) bool {
+	before := spec.Epoch - 1
+	return a.r.ledger.endedInOrder(a.cell.key.cell, before) || spec.Prior.IsNone() && room.Newest == before
 }
 
 var errNotTheRoom = errors.New("the database is not the one that was saved")
@@ -97,6 +126,9 @@ var errNotTheRoom = errors.New("the database is not the one that was saved")
 func (r *Replicator) admits(key cellKey) error {
 	if r.tasks.isStopped() {
 		return r.stopCause()
+	}
+	if place.IsFacet(key.cell) && r.GivenUp(place.Room(key.cell), key.epoch) {
+		return fmt.Errorf("%s: %w", key, errUnreadable)
 	}
 	r.stoppedMu.Lock()
 	defer r.stoppedMu.Unlock()
@@ -114,6 +146,10 @@ func (r *Replicator) install(c *cell) error {
 	}
 	r.cellsMu.Lock()
 	defer r.cellsMu.Unlock()
+	if err := r.findLine(c); err != nil {
+		return err
+	}
+	c.uploads = r.uploadsOf(c)
 	r.cells[c.key] = c
 	return nil
 }
@@ -149,6 +185,7 @@ func (c *cell) seed(txid uint64) {
 type activation struct {
 	r              *Replicator
 	cell           *cell
+	pins           bool
 	opened         bool
 	goesOn         *Continuation
 	pages          uint32
@@ -193,31 +230,26 @@ func (a *activation) restore(ctx context.Context, spec core.RestoreSpec, allowPa
 		decided(ctx, "restore.source", key.cell, key.epoch, "fresh", func() any { return nil })
 		return false, nil
 	}
-	if tails := r.ledger.tailsOf(key.cell); len(tails) > 0 {
-		decided(ctx, "restore.fold_tails", key.cell, key.epoch, "ended_activations_here", func() any { return map[string]any{"tails": len(tails)} })
-		sinks := r.registered()
-		if sinks == nil {
-			return false, fmt.Errorf("%s has an un-drained bundle tail and no bundle sink", key.cell)
-		}
-		if err := sinks.bundler.FoldCell(ctx, key.cell); err != nil {
-			return false, fmt.Errorf("fold bundle tail for %s: %w", key.cell, err)
-		}
-		r.ledger.creditFolded(tails)
-		r.ledger.dropTails(key.cell, tails)
+	if err := r.foldTails(ctx, key); err != nil {
+		return false, err
 	}
 
 	timing := restoreTiming{started: time.Now()}
-	var read outcome.Read[shelf.Room]
-	if err := r.restoreSlots.Do(ctx, func() { read = r.shelf(key.cell).Read(ctx, key.epoch) }); err != nil {
+	var room shelf.Room
+	var err error
+	if err := r.downloadsOf(key).Do(ctx, func() { room, err = r.shelf(key.cell).Last(ctx, key.epoch) }); err != nil {
 		return false, err
 	}
-	room, found, err := outcome.Get(read)
-	if err != nil || !found {
-		decided(ctx, "restore.room", key.cell, key.epoch, "not_there", func() any { return map[string]any{"error": fmt.Sprint(err)} })
+	a.pins = err == nil && !a.settled(spec, room)
+	if err != nil || room.UpTo == 0 {
+		decided(ctx, "restore.room", key.cell, key.epoch, "not_there", func() any { return map[string]any{"error": fmt.Sprint(err), "pins": a.pins} })
+		if a.pins {
+			a.cell.remembered.begin(room)
+		}
 		return false, err
 	}
 	decided(ctx, "restore.room", key.cell, key.epoch, "found", func() any {
-		return map[string]any{"packages": len(room.Packages), "up_to": room.UpTo, "newest": room.Newest, "folders": len(room.Folders)}
+		return map[string]any{"packages": len(room.Packages), "up_to": room.UpTo, "newest": room.Newest, "folders": len(room.Folders), "pins": a.pins}
 	})
 	timing.lookup = time.Since(timing.started)
 	timing.from = room.Newest
@@ -237,6 +269,37 @@ func (a *activation) restore(ctx context.Context, spec core.RestoreSpec, allowPa
 		a.restored = &timing
 	}
 	return true, a.goOn(room)
+}
+
+const foldRounds = 2
+
+func (r *Replicator) foldTails(ctx context.Context, key cellKey) error {
+	tails := r.ledger.tailsBelow(key.cell)
+	for round := 0; len(tails) > 0; round++ {
+		if round == foldRounds {
+			return fmt.Errorf("fold bundle tail for %s: a stream below it left another one during each of %d folds", key.cell, foldRounds)
+		}
+		decided(ctx, "restore.fold_tails", key.cell, key.epoch, "ended_activations_here", func() any {
+			count := 0
+			for _, epochs := range tails {
+				count += len(epochs)
+			}
+			return map[string]any{"tails": count}
+		})
+		sinks := r.registered()
+		if sinks == nil {
+			return fmt.Errorf("%s has an un-drained bundle tail and no bundle sink", key.cell)
+		}
+		if err := sinks.bundler.FoldCells(ctx, slices.Sorted(maps.Keys(tails))); err != nil {
+			return fmt.Errorf("fold bundle tail for %s: %w", key.cell, err)
+		}
+		for name, epochs := range tails {
+			r.ledger.creditFolded(epochs)
+			r.ledger.dropTails(name, epochs)
+		}
+		tails = r.ledger.tailsBelow(key.cell)
+	}
+	return nil
 }
 
 func (a *activation) takeKept(ctx context.Context, room shelf.Room) (bool, error) {
@@ -285,7 +348,7 @@ func (a *activation) fetch(ctx context.Context, room shelf.Room, allowPaged bool
 		return nil
 	}
 	var err error
-	if timing.stats, err = restore.FromPlan(ctx, files, a.cell.dbPath, plan, r.restoreSlots); err != nil {
+	if timing.stats, err = restore.FromPlan(ctx, files, a.cell.dbPath, plan, r.downloadsOf(key)); err != nil {
 		return fmt.Errorf("restore %s from e%d: %w", key, timing.from, err)
 	}
 	a.sum = timing.stats.Sum
@@ -305,6 +368,7 @@ func (a *activation) goOn(room shelf.Room) error {
 	}
 	a.goesOn = &Continuation{TXID: ltx.TXID(room.UpTo), Commit: pages, Source: room.Newest}
 	a.cell.remembered.begin(room)
+	a.r.ledger.noteCovered(cellKey{a.cell.key.cell, room.Newest}, room.UpTo)
 	return nil
 }
 

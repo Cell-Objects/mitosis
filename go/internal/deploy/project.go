@@ -165,6 +165,11 @@ func readProject(path, root string, overrides VarOverrides, warn func(string)) (
 		p.metadata["migrations"] = map[string]any{"new_sqlite_classes": p.sqliteClasses}
 	}
 	p.containers, err = readContainers(config, p.doClasses, p.sqliteClasses)
+	for _, class := range p.sqliteClasses {
+		if !slices.Contains(p.doClasses, class) {
+			p.doClasses = append(p.doClasses, class)
+		}
+	}
 	return p, err
 }
 
@@ -416,12 +421,6 @@ func every(text string, allowed func(c byte) bool) bool {
 		}
 	}
 	return true
-}
-
-func validResourceName(name string) bool {
-	return name != "" && len(name) <= 64 && name[0] != '-' && every(name, func(c byte) bool {
-		return c == '_' || c == '-' || isDigit(c) || isASCIILetter(c)
-	})
 }
 
 func validScriptName(name string) bool {

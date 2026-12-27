@@ -178,6 +178,7 @@ fn apply_settings(init: &v1::Init) -> anyhow::Result<()> {
         let megabytes = (init.v8_heap_limit_bytes / (1024 * 1024)).max(1);
         std::env::set_var("CELLOBJECTS_V8_HEAP_LIMIT_MB", megabytes.to_string());
     }
+    cellobjects::js::array_buffers::set_limit(init.external_memory_limit_bytes);
     if init.handler_budget_ms > 0 {
         let seconds = init.handler_budget_ms.div_ceil(1000);
         std::env::set_var("CELLOBJECTS_HANDLER_BUDGET_S", seconds.to_string());

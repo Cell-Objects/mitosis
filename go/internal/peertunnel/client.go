@@ -87,6 +87,12 @@ func (e *CallError) Error() string { return e.Err.Error() }
 
 func (e *CallError) Unwrap() error { return e.Err }
 
+type SourceError struct{ Err error }
+
+func (e *SourceError) Error() string { return "the request body failed: " + e.Err.Error() }
+
+func (e *SourceError) Unwrap() error { return e.Err }
+
 var ErrStaleRoute = errors.New("peer rejected the stale route")
 
 func (c *Client) Fetch(ctx context.Context, peer Peer, call *Fetch) (answer *Answer, bodyTaken bool, err error) {
@@ -105,6 +111,9 @@ func (c *Client) Fetch(ctx context.Context, peer Peer, call *Fetch) (answer *Ans
 	if call.CapacityHandoff {
 		header.Set(handoffHeader, "1")
 	}
+	if call.Visitor != "" {
+		header.Set(visitorHeader, call.Visitor)
+	}
 	return c.call(ctx, peer, fetchPath, header, call.Body, asksForWebSocket(call.Header))
 }
 
@@ -118,6 +127,9 @@ func (c *Client) RPC(ctx context.Context, peer Peer, call *RPC) (answer *Answer,
 	header.Set(rpcMethodHeader, call.Method)
 	if call.Name != "" {
 		header.Set(nameHeader, call.Name)
+	}
+	if call.Visitor != "" {
+		header.Set(visitorHeader, call.Visitor)
 	}
 	body := Body{Bytes: call.Args}
 	if call.ArgsStream != nil {
@@ -401,7 +413,11 @@ func (b *heldBody) Read(p []byte) (int, error) {
 	if !b.taken() {
 		return 0, errRefused
 	}
-	return b.source.Read(p)
+	n, err := b.source.Read(p)
+	if err != nil && !outcome.Ended(err) {
+		err = &SourceError{Err: err}
+	}
+	return n, err
 }
 
 func (b *heldBody) Close() error {
@@ -474,7 +490,13 @@ func (s *callerStream) LocalAddr() net.Addr  { return streamAddr("caller") }
 func (s *callerStream) RemoteAddr() net.Addr { return streamAddr(s.peer) }
 
 func (s *callerStream) SetDeadline(time.Time) error      { return nil }
-func (s *callerStream) SetReadDeadline(time.Time) error  { return nil }
 func (s *callerStream) SetWriteDeadline(time.Time) error { return nil }
+
+func (s *callerStream) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() && time.Until(t) <= 0 {
+		go func() { _ = s.Close() }()
+	}
+	return nil
+}
 
 func (c *Client) Transport() http.RoundTripper { return c.conns }

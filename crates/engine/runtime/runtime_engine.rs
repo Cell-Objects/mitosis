@@ -9,6 +9,7 @@ use std::task::Context as TaskContext; // SHIELD
 use std::task::Poll;
 
 use super::*;
+use crate::host_channels::AskedSave; // SHIELD
 
 pub struct EngineCellStorage { // SHIELD
     pub path: String,
@@ -19,7 +20,6 @@ pub struct EngineCellStorage { // SHIELD
 pub struct EngineCellOpened { // SHIELD
     pub heap: cellobjects_engine_logic::isolate::HeapId, // SHIELD
     pub generation: GenerationId, // SHIELD
-    pub alarm: cellobjects_engine_logic::wake::AlarmSnapshot, // SHIELD
 } // SHIELD
 
 pub struct EngineCellRun<T> { // SHIELD
@@ -29,9 +29,8 @@ pub struct EngineCellRun<T> { // SHIELD
 
 pub struct EngineAlarmRun { // SHIELD
     pub answer: tokio::sync::oneshot::Receiver< // SHIELD
-        anyhow::Result<(cellobjects_engine_logic::wake::AlarmSnapshot, Option<u64>)>, // SHIELD
-    >,
-    pub drive: tokio::task::JoinHandle<anyhow::Result<Option<u64>>>, // SHIELD
+        anyhow::Result<(cellobjects_engine_logic::wake::AlarmSnapshot, Option<AskedSave>)>, // SHIELD
+    >, // SHIELD
     pub driver: EngineDriver, // SHIELD
 } // SHIELD
 
@@ -48,7 +47,7 @@ struct DriverWatch { // SHIELD
 } // SHIELD
 
 #[derive(Clone)]
-pub struct EngineDriver(Arc<DriverWatch>); // SHIELD
+pub struct EngineDriver(Arc<DriverWatch>, Arc<RequestCancellationLifetime>); // SHIELD
 
 impl EngineDriver { // SHIELD
     async fn wait(&self, ready: impl Fn(&DriverState) -> bool) { // SHIELD
@@ -68,6 +67,7 @@ impl EngineDriver { // SHIELD
 
     pub async fn retired(&self) { // SHIELD
         self.wait(|state| state.ended).await; // SHIELD
+        self.1.retired().await; // SHIELD
     } // SHIELD
 } // SHIELD
 
@@ -106,14 +106,14 @@ impl<F> Drop for Watched<F> { // SHIELD
     } // SHIELD
 } // SHIELD
 
-fn watched<F: Future>(driving: F) -> (Watched<F>, EngineDriver) { // SHIELD
+fn watched<F: Future>(driving: F, lifetime: Arc<RequestCancellationLifetime>) -> (Watched<F>, EngineDriver) { // SHIELD
     let watch = Arc::new(DriverWatch::default()); // SHIELD
     ( // SHIELD
         Watched { // SHIELD
             inner: Box::pin(driving), // SHIELD
             watch: watch.clone(), // SHIELD
         }, // SHIELD
-        EngineDriver(watch), // SHIELD
+        EngineDriver(watch, lifetime), // SHIELD
     ) // SHIELD
 } // SHIELD
 
@@ -129,7 +129,11 @@ impl RuntimeManager {
             .split_once(':')
             .map(|(class, _)| class)
             .ok_or_else(|| anyhow!("cell scope has no class: {cell}"))?;
-        let generation = self.generation();
+        let opening = {
+            let generations = self.generations.read().expect("generation lock poisoned");
+            crate::generation::Opening::new(&generations.current) // SHIELD
+        }; // SHIELD
+        let generation = opening.generation(); // SHIELD
         let config = generation
             .cell_config(class)
             .ok_or_else(|| anyhow!("no Worker exports Durable Object class {class}"))?;
@@ -216,7 +220,6 @@ impl RuntimeManager {
         Ok(EngineCellOpened { // SHIELD
             heap, // SHIELD
             generation: generation.id,
-            alarm,
         })
     }
 
@@ -265,7 +268,8 @@ impl RuntimeManager {
             position = position.max(sampled); // SHIELD
             drop(handle);
         }
-        crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Stop).await;
+        crate::js::release_root_facets(cell, crate::js::facet_proofs::Left::Released).await; // SHIELD
+        crate::facet_table::forget_sweeps(cell, epoch); // SHIELD
         (found, position) // SHIELD
     } // SHIELD
 
@@ -281,9 +285,8 @@ impl RuntimeManager {
             method,
             body,
             headers,
-            request_id: _, // SHIELD
-            order, // SHIELD
-        } = request; // SHIELD
+            order,
+        } = request;
         let Some(admitted) = self.admit_cell_request(&cell)? else { // SHIELD
             return Ok(None);
         };
@@ -302,19 +305,22 @@ impl RuntimeManager {
             headers,
             reply,
             order,
+            facet: None,
         };
         let app = affiliation.slot().app_waits(); // SHIELD
-        let (driving, driver) = watched(drive_cell_inner( // SHIELD
-            affiliation,
-            job,
-            Some(self.alarm_reporter.clone()),
-            Limit::caller_waits(Some(lifetime.clone()), app), // SHIELD
-            Some(lifetime), // SHIELD
-        ));
-        tokio::spawn(async move {
-            let _permit = permit;
-            let _ = driving.await; // SHIELD
-        }); // SHIELD
+        let mut limit = Limit::caller_waits(Some(lifetime.clone()), app); // SHIELD
+        limit.place = Some(permit); // SHIELD
+        let (driving, driver) = watched( // SHIELD
+            drive_cell_inner(
+                affiliation,
+                job,
+                Some(self.alarm_reporter.clone()),
+                limit,
+                Some(lifetime.clone()), // SHIELD
+            ), // SHIELD
+            lifetime, // SHIELD
+        ); // SHIELD
+        tokio::spawn(driving); // SHIELD
         Ok(Some(EngineCellRun { answer, driver })) // SHIELD
     } // SHIELD
 
@@ -324,29 +330,33 @@ impl RuntimeManager {
         name: Option<String>,
         method: String,
         args: js::RpcData,
+        order: Option<js::CallOrder>, // SHIELD
         lifetime: Arc<RequestCancellationLifetime>,
     ) -> anyhow::Result<EngineCellRun<js::RpcOutcome>> { // SHIELD
         let isolate = self.cell_isolate(&cell)?;
         let (reply, answer) = tokio::sync::oneshot::channel(); // SHIELD
         let job = CellJob::Rpc {
             request_id: Some(lifetime.request_id()), // SHIELD
+            facet: None, // SHIELD
             scope: cell, // SHIELD
             name, // SHIELD
             method, // SHIELD
             args, // SHIELD
             reply, // SHIELD
+            order, // SHIELD
         }; // SHIELD
         let app = isolate.slot().app_waits(); // SHIELD
-        let (driving, driver) = watched(drive_cell_inner( // SHIELD
-            isolate,
-            job,
-            Some(self.alarm_reporter.clone()),
-            Limit::caller_waits(Some(lifetime.clone()), app), // SHIELD
-            Some(lifetime), // SHIELD
-        ));
-        tokio::spawn(async move {
-            let _ = driving.await; // SHIELD
-        }); // SHIELD
+        let (driving, driver) = watched( // SHIELD
+            drive_cell_inner(
+                isolate,
+                job,
+                Some(self.alarm_reporter.clone()),
+                Limit::caller_waits(Some(lifetime.clone()), app), // SHIELD
+                Some(lifetime.clone()), // SHIELD
+            ), // SHIELD
+            lifetime, // SHIELD
+        ); // SHIELD
+        tokio::spawn(driving); // SHIELD
         Ok(EngineCellRun { answer, driver }) // SHIELD
     } // SHIELD
 
@@ -358,7 +368,9 @@ impl RuntimeManager {
         lifetime: Arc<RequestCancellationLifetime>,
     ) -> anyhow::Result<EngineAlarmRun> { // SHIELD
         let isolate = self.cell_isolate(&cell)?;
-        let (time, limit) = if js::runtime_supplies(&cell) { // SHIELD
+        let (time, limit) = if js::is_workflow(&cell) { // SHIELD
+            (crate::engine_api::alarm_run(), Limit::alarm_run()) // SHIELD
+        } else if js::runtime_supplies(&cell) { // SHIELD
             (None, Limit::no_caller()) // SHIELD
         } else { // SHIELD
             let app = isolate.slot().app_waits(); // SHIELD
@@ -377,19 +389,18 @@ impl RuntimeManager {
             time, // SHIELD
             reply, // SHIELD
         }; // SHIELD
-        let (driving, driver) = watched(drive_cell_inner( // SHIELD
-            isolate,
-            job,
-            Some(self.alarm_reporter.clone()),
-            limit,
-            Some(lifetime), // SHIELD
-        )); // SHIELD
-        let drive = tokio::spawn(driving); // SHIELD
-        Ok(EngineAlarmRun { // SHIELD
-            answer, // SHIELD
-            drive, // SHIELD
-            driver, // SHIELD
-        }) // SHIELD
+        let (driving, driver) = watched( // SHIELD
+            drive_cell_inner(
+                isolate,
+                job,
+                Some(self.alarm_reporter.clone()),
+                limit,
+                Some(lifetime.clone()), // SHIELD
+            ), // SHIELD
+            lifetime, // SHIELD
+        ); // SHIELD
+        tokio::spawn(driving); // SHIELD
+        Ok(EngineAlarmRun { answer, driver }) // SHIELD
     } // SHIELD
 } // SHIELD
 
@@ -400,7 +411,7 @@ impl EngineAlarmRun { // SHIELD
         cell: &str,
     ) -> anyhow::Result<(
         cellobjects_engine_logic::wake::AlarmSnapshot, // SHIELD
-        Option<u64>, // SHIELD
+        Option<AskedSave>, // SHIELD
         Option<anyhow::Error>, // SHIELD
     )> { // SHIELD
         let result = self
@@ -408,32 +419,14 @@ impl EngineAlarmRun { // SHIELD
             .await
             .context("cell isolate dropped alarm result")?;
         match result {
-            Ok((alarm, wrote)) => {
-                let cell = cell.to_string();
-                let drive = self.drive; // SHIELD
-                tokio::spawn(async move {
-                    let failure = match drive.await {
-                        Ok(Ok(_)) => return,
-                        Ok(Err(error)) => format!("{error:#}"),
-                        Err(panic) => panic.to_string(),
-                    };
-                    tracing::warn!(
-                        event = "alarm_leftover_work_failed",
-                        scope = %cell,
-                        failure = %failure,
-                        "work an alarm handler left pending ended in a failure"
-                    );
-                });
-                Ok((alarm, wrote, None)) // SHIELD
-            } // SHIELD
+            Ok((alarm, wrote)) => Ok((alarm, wrote, None)), // SHIELD
             Err(error) if error.is::<js::AlarmUnread>() || error.is::<js::AlarmNotAdmitted>() => { // SHIELD
-                let _ = self.drive.await; // SHIELD
                 Err(error) // SHIELD
-            }
+            } // SHIELD
             Err(error) => {
-                let final_write = self.drive.await.context("cell alarm drive panicked")??; // SHIELD
+                self.driver.settled().await; // SHIELD
                 let alarm = manager.engine_alarm(cell); // SHIELD
-                let position = final_write.max(js::failed_write_position(&error)); // SHIELD
+                let position = js::failed_write_position(&error); // SHIELD
                 Ok((alarm, position, Some(error))) // SHIELD
             } // SHIELD
         } // SHIELD
@@ -442,18 +435,17 @@ impl EngineAlarmRun { // SHIELD
 
 impl StatelessRuntime {
     pub async fn engine_rpc( // SHIELD
-        &self,
-        entrypoint: String,
-        props: Vec<u8>,
+        &self, // SHIELD
+        entrypoint: crate::WorkerFetchEntrypoint, // SHIELD
         operation: crate::WorkerRpcOperation,
         lifetime: Arc<RequestCancellationLifetime>,
     ) -> anyhow::Result<Vec<u8>> {
         let request = lifetime.request_id(); // SHIELD
         self.dispatch_engine(StatelessVerb::Rpc, lifetime, move |reply| { // SHIELD
             crate::WorkerJob::Rpc {
-                entrypoint,
-                operation,
-                props,
+                entrypoint: entrypoint.name, // SHIELD
+                operation, // SHIELD
+                props: entrypoint.props, // SHIELD
                 invocation_limits: None,
                 host_request: Some(request), // SHIELD
                 reply, // SHIELD
@@ -527,7 +519,7 @@ impl RuntimeManager {
         reason: String,
         was_clean: bool,
         lifetime: Arc<RequestCancellationLifetime>,
-    ) -> anyhow::Result<EngineCellRun<Option<u64>>> { // SHIELD
+    ) -> anyhow::Result<EngineCellRun<Option<AskedSave>>> { // SHIELD
         let isolate = self.cell_isolate(&cell)?;
         let (reply, answer) = tokio::sync::oneshot::channel(); // SHIELD
         let job = CellJob::WsClosed {
@@ -549,7 +541,7 @@ impl RuntimeManager {
         ws_id: u64,
         protocol: String,
         lifetime: Arc<RequestCancellationLifetime>,
-    ) -> anyhow::Result<EngineCellRun<Option<u64>>> { // SHIELD
+    ) -> anyhow::Result<EngineCellRun<Option<AskedSave>>> { // SHIELD
         let isolate = self.cell_isolate(&cell)?;
         let (reply, answer) = tokio::sync::oneshot::channel(); // SHIELD
         let job = CellJob::WsOpen {
@@ -570,16 +562,17 @@ impl RuntimeManager {
         answer: tokio::sync::oneshot::Receiver<anyhow::Result<T>>, // SHIELD
         lifetime: Arc<RequestCancellationLifetime>,
     ) -> EngineCellRun<T> { // SHIELD
-        let (driving, driver) = watched(drive_cell_inner( // SHIELD
-            isolate,
-            job,
-            Some(self.alarm_reporter.clone()),
-            Limit::no_caller(), // SHIELD
-            Some(lifetime), // SHIELD
-        ));
-        tokio::spawn(async move {
-            let _ = driving.await; // SHIELD
-        }); // SHIELD
+        let (driving, driver) = watched( // SHIELD
+            drive_cell_inner(
+                isolate,
+                job,
+                Some(self.alarm_reporter.clone()),
+                Limit::no_caller(), // SHIELD
+                Some(lifetime.clone()), // SHIELD
+            ), // SHIELD
+            lifetime, // SHIELD
+        ); // SHIELD
+        tokio::spawn(driving); // SHIELD
         EngineCellRun { answer, driver } // SHIELD
     } // SHIELD
 } // SHIELD

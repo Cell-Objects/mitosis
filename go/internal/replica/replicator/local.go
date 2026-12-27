@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core"
+	"github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
 	"github.com/Cell-Objects/mitosis-go/go/internal/replica/layout"
@@ -186,6 +187,68 @@ func (r *Replicator) clearLocal(c *cell, keep bool, at Closed) {
 		warn("remove database", os.Remove(c.dbPath))
 	}
 	removeIfEmpty(filepath.Dir(c.dbPath))
+}
+
+const asideSuffix = ".old"
+
+func (r *Replicator) clearFacets(room string) {
+	if room == "" || room == "." || room == ".." || strings.ContainsRune(room, filepath.Separator) {
+		return
+	}
+	folder := filepath.Join(r.config.Watch, filepath.FromSlash(place.Folder(room)))
+	aside := folder + asideSuffix
+	warn := func(err error) {
+		r.log.Warn("the files of a room's old facets stay on the disk", "event", "facet_files_kept", "cell", room, logline.Error(err))
+	}
+	if err := os.RemoveAll(aside); err != nil {
+		warn(err)
+		return
+	}
+	if _, found, err := outcome.Get(outcome.File(os.Lstat(folder))); err != nil || !found {
+		if err != nil {
+			warn(err)
+		}
+		return
+	}
+	if err := r.putAside(room, folder, aside); err != nil {
+		warn(err)
+		return
+	}
+	r.ledger.preservedOf(r.config.Watch).forgetIn(folder)
+	if err := os.RemoveAll(aside); err != nil {
+		warn(err)
+	}
+}
+
+func (r *Replicator) putAside(room, folder, aside string) error {
+	r.closeGate.Lock()
+	defer r.closeGate.Unlock()
+	r.cellsMu.Lock()
+	defer r.cellsMu.Unlock()
+	inUse := func(key cellKey, how string) error {
+		if place.IsBelow(key.cell, room) {
+			return fmt.Errorf("%s %s", key, how)
+		}
+		return nil
+	}
+	for key := range r.cells {
+		if err := inUse(key, "is open"); err != nil {
+			return err
+		}
+	}
+	for key := range r.turning {
+		if err := inUse(key, "is opening or closing"); err != nil {
+			return err
+		}
+	}
+	r.stoppedMu.Lock()
+	defer r.stoppedMu.Unlock()
+	for key := range r.stopped {
+		if err := inUse(key, "was not closed for certain"); err != nil {
+			return err
+		}
+	}
+	return os.Rename(folder, aside)
 }
 
 func removeIfEmpty(dir string) {

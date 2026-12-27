@@ -206,6 +206,21 @@ type Page struct {
 	Data []byte
 }
 
+func Verify(b []byte) (ltx.Header, error) {
+	d := NewDecoder(bytes.NewReader(b))
+	if err := d.DecodeHeader(); err != nil {
+		return ltx.Header{}, err
+	}
+	data := make([]byte, d.header.PageSize)
+	for {
+		if _, ok, err := d.DecodePage(data); err != nil {
+			return ltx.Header{}, err
+		} else if !ok {
+			return d.header, d.Close()
+		}
+	}
+}
+
 type File struct {
 	Header  ltx.Header
 	Trailer ltx.Trailer

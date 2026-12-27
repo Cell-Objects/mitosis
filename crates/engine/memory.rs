@@ -3,7 +3,6 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
-use cellobjects::host_services::LiveLoad;
 use cellobjects_engine_wire::conn::bounded_error as error;
 use cellobjects_engine_wire::conn::EngineSide;
 use cellobjects_engine_wire::conn::Responder;
@@ -16,7 +15,6 @@ use crate::serve::reply;
 const SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 
 struct Memory {
-    load: Arc<LiveLoad>,
     idle: tokio::sync::Mutex<Idle>,
     stopped: Arc<tokio::sync::Notify>,
 }
@@ -31,12 +29,9 @@ static MEMORY: OnceLock<Memory> = OnceLock::new();
 
 pub fn start(runtime: &tokio::runtime::Handle) {
     cellobjects::memory::tune_allocator();
-    let load = Arc::new(LiveLoad::default());
-    cellobjects::asyncrt::services().set_node_load(load.clone());
     let stopped = Arc::new(tokio::sync::Notify::new());
     runtime.spawn(trim_after_stops(stopped.clone()));
     let memory = Memory {
-        load,
         idle: tokio::sync::Mutex::default(),
         stopped,
     };
@@ -58,15 +53,7 @@ async fn trim_after_stops(stopped: Arc<tokio::sync::Notify>) {
 }
 
 pub fn set_shedding(set: &v1::SetShedding) -> v1::SetSheddingReply {
-    let Some(memory) = MEMORY.get() else {
-        return v1::SetSheddingReply {
-            error: Some(error(v1::ErrorKind::Internal, "the engine has not started")),
-        };
-    };
-    let before = memory
-        .load
-        .pressured
-        .swap(set.shedding, std::sync::atomic::Ordering::Relaxed);
+    let before = cellobjects::host_services::set_node_shedding(set.shedding);
     if before != set.shedding {
         tracing::info!(
             event = "engine_shedding",

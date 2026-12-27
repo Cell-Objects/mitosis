@@ -12,6 +12,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/arith"
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
 	"github.com/Cell-Objects/mitosis-go/go/internal/deploy"
+	"github.com/Cell-Objects/mitosis-go/go/internal/engine/conn"
 	"github.com/Cell-Objects/mitosis-go/go/internal/enginehost"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/leases/fleetloop"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/config"
@@ -22,6 +23,7 @@ import (
 
 const (
 	defaultReleases               = 128
+	defaultCellRequests           = 64
 	defaultReadyGateMs            = 120_000
 	defaultLocalCacheMaxBytes     = 2 << 30
 	defaultAlarmSummaryS          = 3600
@@ -37,6 +39,7 @@ const (
 	defaultEngineDownMs           = 30_000
 	defaultEngineOOMScoreAdd      = 500
 	maxEngineOOMScoreAdd          = 1000
+	maxUnfinishedMB               = 1 << 20
 )
 
 const engineDownVariable = "CELLOBJECTS_ENGINE_UNAVAILABLE_MS"
@@ -45,6 +48,12 @@ type settings struct {
 	activations                           uint
 	releases                              uint
 	maxResident                           uint
+	cellRequests                          uint64
+	visitorConnections                    int
+	unfinishedMB                          int64
+	unreadMB                              int64
+	uploads                               int
+	maxRequests                           uint64
 	placementWeight                       uint64
 	rebalanceMs                           uint64
 	readyGate                             time.Duration
@@ -83,25 +92,42 @@ func outboundPins(s settings, openFiles uint64) uint {
 	return pressure.OutboundPins(ceiling, openFiles)
 }
 
+func (s settings) visitors(ceiling option.Opt[uint64], openFiles uint64) pressure.Visitors {
+	return pressure.Visitors{
+		Connections:     cmp.Or(s.visitorConnections, pressure.VisitorConnections(ceiling, openFiles)),
+		UnfinishedBytes: cmp.Or(s.unfinishedMB<<20, pressure.UnfinishedBytes(ceiling)),
+		UnreadBytes:     cmp.Or(s.unreadMB<<20, pressure.UnreadBytes(ceiling)),
+		Uploads:         cmp.Or(s.uploads, pressure.UploadPlaces(conn.DefaultLimits().LaneRequests(), s.maxRequests)),
+	}
+}
+
+func (s settings) tcpPerObject() int { return int(max(min(s.cellRequests/2, math.MaxInt32), 1)) }
+
 func readSettings(getenv config.Source, threads int) (settings, error) {
 	r := &config.Reader{Source: getenv, Words: nodeWords}
 	number := func(name string, fallback uint64) uint64 { return r.Uint(name, fallback, 0, math.MaxUint64) }
 	positive := func(name string, fallback uint64) uint64 { return r.Uint(name, fallback, 1, math.MaxUint64) }
 	s := settings{
-		activations:       uint(positive("CELLOBJECTS_ACTIVATIONS", uint64(actor.DefaultMaxActivations(threads)))),
-		releases:          uint(positive("CELLOBJECTS_RELEASES", defaultReleases)),
-		maxResident:       uint(number("CELLOBJECTS_MAX_RESIDENT_CELLS", math.MaxUint)),
-		placementWeight:   positive("CELLOBJECTS_PLACEMENT_WEIGHT", uint64(max(threads, 1))),
-		rebalanceMs:       number("CELLOBJECTS_REBALANCE_INTERVAL_MS", fleetloop.DefaultRebalanceIntervalMs),
-		readyGate:         time.Duration(number("CELLOBJECTS_READY_FLEET_GATE_MS", defaultReadyGateMs)) * time.Millisecond,
-		localCacheMax:     number("CELLOBJECTS_LOCAL_CACHE_MAX_BYTES", defaultLocalCacheMaxBytes),
-		alarmSummaryMs:    arith.SatMulU64(positive("CELLOBJECTS_ALARM_SUMMARY_S", defaultAlarmSummaryS), 1000),
-		recordingMaxBytes: int64(r.Uint("CELLOBJECTS_CORE_RECORDING_MAX_MB", defaultRecordingMaxMB, 1, maxRecordingMB)) << 20,
-		deployMaxAgeMs:    arith.SatMulU64(number("CELLOBJECTS_DEPLOY_MAX_AGE_S", defaultDeployMaxAgeS), 1000),
-		engineDown:        time.Duration(positive(engineDownVariable, defaultEngineDownMs)) * time.Millisecond,
-		engineOOMScoreAdd: int(r.Uint("CELLOBJECTS_ENGINE_OOM_SCORE_ADD", defaultEngineOOMScoreAdd, 0, maxEngineOOMScoreAdd)),
-		admissionWait:     time.Duration(min(number("CELLOBJECTS_ADMISSION_WAIT_MS", defaultAdmissionWaitMs), maxAdmissionWaitMs)) * time.Millisecond,
-		queueSwapGrace:    time.Duration(r.Uint("CELLOBJECTS_QUEUE_SWAP_GRACE_S", defaultQueueSwapGraceS, 0, maxQueueSwapGraceS)) * time.Second,
+		activations:        uint(positive("CELLOBJECTS_ACTIVATIONS", uint64(actor.DefaultMaxActivations(threads)))),
+		releases:           uint(positive("CELLOBJECTS_RELEASES", defaultReleases)),
+		maxResident:        uint(number("CELLOBJECTS_MAX_RESIDENT_CELLS", math.MaxUint)),
+		cellRequests:       positive("CELLOBJECTS_MAX_CELL_REQUESTS", defaultCellRequests),
+		visitorConnections: int(r.Uint("CELLOBJECTS_MAX_VISITOR_CONNECTIONS", 0, 16, math.MaxInt32)),
+		unfinishedMB:       int64(r.Uint("CELLOBJECTS_MAX_UNFINISHED_MB", 0, 96, maxUnfinishedMB)),
+		unreadMB:           int64(r.Uint("CELLOBJECTS_MAX_UNREAD_MB", 0, 96, maxUnfinishedMB)),
+		uploads:            int(r.Uint("CELLOBJECTS_MAX_UPLOADS", 0, 1, uint64(conn.DefaultLimits().LaneRequests()))),
+		maxRequests:        positive("CELLOBJECTS_MAX_REQUESTS", 0),
+		placementWeight:    positive("CELLOBJECTS_PLACEMENT_WEIGHT", uint64(max(threads, 1))),
+		rebalanceMs:        number("CELLOBJECTS_REBALANCE_INTERVAL_MS", fleetloop.DefaultRebalanceIntervalMs),
+		readyGate:          time.Duration(number("CELLOBJECTS_READY_FLEET_GATE_MS", defaultReadyGateMs)) * time.Millisecond,
+		localCacheMax:      number("CELLOBJECTS_LOCAL_CACHE_MAX_BYTES", defaultLocalCacheMaxBytes),
+		alarmSummaryMs:     arith.SatMulU64(positive("CELLOBJECTS_ALARM_SUMMARY_S", defaultAlarmSummaryS), 1000),
+		recordingMaxBytes:  int64(r.Uint("CELLOBJECTS_CORE_RECORDING_MAX_MB", defaultRecordingMaxMB, 1, maxRecordingMB)) << 20,
+		deployMaxAgeMs:     arith.SatMulU64(number("CELLOBJECTS_DEPLOY_MAX_AGE_S", defaultDeployMaxAgeS), 1000),
+		engineDown:         time.Duration(positive(engineDownVariable, defaultEngineDownMs)) * time.Millisecond,
+		engineOOMScoreAdd:  int(r.Uint("CELLOBJECTS_ENGINE_OOM_SCORE_ADD", defaultEngineOOMScoreAdd, 0, maxEngineOOMScoreAdd)),
+		admissionWait:      time.Duration(min(number("CELLOBJECTS_ADMISSION_WAIT_MS", defaultAdmissionWaitMs), maxAdmissionWaitMs)) * time.Millisecond,
+		queueSwapGrace:     time.Duration(r.Uint("CELLOBJECTS_QUEUE_SWAP_GRACE_S", defaultQueueSwapGraceS, 0, maxQueueSwapGraceS)) * time.Second,
 		queueCannotStartDelay: time.Duration(r.Uint("CELLOBJECTS_QUEUE_CANNOT_START_DELAY_S", defaultQueueCannotStartDelayS, 0,
 			maxQueueCannotStartDelayS)) * time.Second,
 		drainTokenTTLMs: testDrainTokenTTLMs(getenv),

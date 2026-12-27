@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/oserror"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/config"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
 )
 
@@ -81,13 +82,9 @@ func (d Deployer) pythonDirectory() (string, error) {
 	if directory, set := d.env(pythonDirectoryVariable); set {
 		return directory, nil
 	}
-	cache, set := d.env("XDG_CACHE_HOME")
-	if !set {
-		home, set := d.env("HOME")
-		if !set {
-			return "", errors.New("set CELLOBJECTS_PYTHON_RUNTIME_DIR to cache the Python runtime")
-		}
-		cache = joinPath(home, ".cache")
+	cache := config.CacheDir(d.source())
+	if cache == "" {
+		return "", errors.New("set CELLOBJECTS_PYTHON_RUNTIME_DIR to cache the Python runtime")
 	}
 	return joinPath(cache, "cellobjects/pyodide-"+pyodideVersion), nil
 }

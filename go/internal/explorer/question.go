@@ -4,48 +4,40 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/deploy"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/cellscope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
-	"github.com/Cell-Objects/mitosis-go/go/internal/policy/tenancy"
 )
 
 type Question struct {
 	Class        string
 	Object       string
-	App, Script  string
+	App          scope.App
+	Script       string
 	Table, After string
-}
-
-func checkApp(app string) error {
-	if app != "" && !tenancy.ValidKey(app) {
-		return &QuestionError{BadQuestion, fmt.Sprintf("%q is not the id of an app, such as chat-2, or of a customer's app, such as anna.chat-2", app)}
-	}
-	return nil
 }
 
 func (q Question) Check() error {
 	switch {
-	case strings.Contains(q.Class, ":") || !cellscope.ValidCellScope(q.Class+":0"):
+	case !cellscope.ValidClass(q.Class):
 		return &QuestionError{BadQuestion, fmt.Sprintf("a cell class must use ASCII letters, digits, and `_ - . $`, not %q", q.Class)}
 	case deploy.IsReservedClass(q.Class):
 		return &QuestionError{ReservedClass, q.Class + " is a class of the runtime and not of an app; " + deploy.OperatorHint(q.Class)}
 	case q.Object == "":
 		return &QuestionError{BadQuestion, "an object has a name or an id"}
-	case q.App != "" && q.Script != "":
-		return &QuestionError{BadQuestion, "give an app or a script, not both: an app has one script"}
+	case q.App != scope.App{} && q.Script != "":
+		return &QuestionError{BadQuestion, "give an app or a script, not both"}
 	case q.After != "" && q.Table == "":
 		return &QuestionError{BadQuestion, "a next page needs its table"}
 	}
-	return checkApp(q.App)
+	return nil
 }
 
 func (e *Explorer) find(ctx context.Context, q Question) (View, error) {
 	id, isID := scope.ParseObjectID(q.Object)
-	if isID && (q.App == "" || id.InNamespace(scope.AppNamespaceKey(q.App, q.Class))) {
+	if isID && (q.App == scope.App{} || id.InNamespace(q.App.Namespace("", q.Class))) {
 		if view, err := e.lookAt(ctx, id, q); err != nil || view.State != None {
 			return view, err
 		}
@@ -72,14 +64,29 @@ func (e *Explorer) find(ctx context.Context, q Question) (View, error) {
 
 func (e *Explorer) namespace(ctx context.Context, q Question) (string, error) {
 	switch {
-	case q.App != "":
-		return scope.AppNamespaceKey(q.App, q.Class), nil
+	case q.App != scope.App{}:
+		return q.App.Namespace("", q.Class), nil
 	case q.Script != "":
-		return scope.NamespaceKey(q.Script, q.Class), nil
+		pointer, _, err := outcome.Get(e.pointer(ctx, scope.App{}))
+		if err != nil {
+			return "", err
+		}
+		return scope.NamespaceKey(pointer.ID(q.Script), q.Class), nil
 	}
-	live, found, err := outcome.Get(e.Live(ctx, ""))
-	if err == nil && !found {
-		err = ErrNothingDeployed
+	live, found, err := outcome.Get(e.Live(ctx, scope.App{}))
+	if err != nil {
+		return "", err
 	}
-	return scope.NamespaceKey(live.Script, q.Class), err
+	if !found {
+		return "", ErrNothingDeployed
+	}
+	script, there := live.ScriptOf[q.Class]
+	switch {
+	case there:
+	case len(live.Broken) > 0:
+		return "", fmt.Errorf("which script has the class %s cannot be read, so name the script: %w", q.Class, errors.Join(live.Broken...))
+	default:
+		script = live.Script
+	}
+	return scope.NamespaceKey(live.id(script), q.Class), nil
 }

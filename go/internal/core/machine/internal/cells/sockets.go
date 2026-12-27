@@ -14,16 +14,6 @@ const (
 	OutboundSocket
 )
 
-func (k LiveKind) kind() core.WebSocketKind {
-	switch k {
-	case RegularSocket:
-		return core.WebSocketKindRegular
-	case OutboundSocket:
-		return core.WebSocketKindOutbound
-	}
-	panic("cells: unknown LiveKind")
-}
-
 type LiveSockets struct {
 	kinds    ordered.OrderedMap[core.WebSocketId, LiveKind]
 	outbound int

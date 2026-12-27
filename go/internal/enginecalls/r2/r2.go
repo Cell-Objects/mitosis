@@ -144,9 +144,9 @@ func (h *handler) Serve(ctx context.Context, r *cellhost.Request) {
 	ctx, span := traceBegin(ctx, r, op)
 	var answered *wire.R2Reply
 	defer func() { traceEnd(span, answered) }()
-	reply := func(m *wire.R2Reply) error {
+	reply := func(m *wire.R2Reply, uploads ...*conn.Upload) error {
 		answered = m
-		return r.Reply(&wire.ToEngine{Msg: &wire.ToEngine_R2Reply{R2Reply: m}})
+		return r.Reply(&wire.ToEngine{Msg: &wire.ToEngine_R2Reply{R2Reply: m}}, uploads...)
 	}
 	announced := op.GetPut().GetBody()
 	if part := op.GetMpPart(); part != nil {
@@ -223,18 +223,13 @@ func (h *handler) Serve(ctx context.Context, r *cellhost.Request) {
 		_ = reply(&wire.R2Reply{ResultJson: result})
 		return
 	}
-	out, err := r.Node.OpenStream(r.Owner(), object.Length)
-	if err != nil {
+	kind := &wire.Body_Stream{}
+	out := &conn.Upload{Length: object.Length, Name: func(handle uint64) { kind.Stream = handle }}
+	if err := reply(&wire.R2Reply{ResultJson: result, Body: &wire.Body{Kind: kind}}, out); err != nil {
 		object.Close()
-		_ = reply(&wire.R2Reply{Error: &wire.Error{Kind: wire.ErrorKind_ERROR_KIND_INTERNAL, Message: "the object's body: " + err.Error()}})
 		return
 	}
-	if err := reply(&wire.R2Reply{ResultJson: result, Body: &wire.Body{Kind: &wire.Body_Stream{Stream: out.Handle()}}}); err != nil {
-		object.Close()
-		out.Reset(wire.StreamCode_STREAM_CODE_DISCONNECTED, "the engine is gone")
-		return
-	}
-	_ = object.Send(context.Background(), sink{out})
+	_ = object.Send(context.Background(), sink{out.Stream()})
 }
 
 func (h *handler) open(caller *worker.Caller, remote *wire.R2RemoteBucket) (string, error) {

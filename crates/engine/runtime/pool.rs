@@ -22,8 +22,12 @@ use cellobjects_engine_logic::isolate::Placement; // SHIELD
 use cellobjects_engine_logic::isolate::PoolLimits; // SHIELD
 use cellobjects_engine_logic::isolate::PoolLoad; // SHIELD
 use cellobjects_engine_logic::isolate::Refusal; // SHIELD
+use futures_util::FutureExt as _;
 
 use crate::js;
+
+mod turnless; // SHIELD
+pub(crate) use turnless::Turnless; // SHIELD
 
 pub use crate::engine_api::AdmitError;
 pub use crate::engine_api::PoolCensus;
@@ -98,7 +102,6 @@ const LOOK_AROUND: std::time::Duration = std::time::Duration::from_millis(500); 
 #[derive(Clone)]
 enum Order {
     First,
-    Stranded,
     Line,
     Refresh(Arc<Slot>), // SHIELD
 } // SHIELD
@@ -107,7 +110,6 @@ impl Order { // SHIELD
     fn why(&self) -> &'static str { // SHIELD
         match self {
             Order::First => "requests have none", // SHIELD
-            Order::Stranded => "requests wait behind a turn that does not end", // SHIELD
             Order::Line => "the line stands", // SHIELD
             Order::Refresh(_) => "the floor isolate served its period", // SHIELD
         } // SHIELD
@@ -115,7 +117,7 @@ impl Order { // SHIELD
 
     fn event(&self, [first, line, refresh]: [&'static str; 3]) -> &'static str { // SHIELD
         match self { // SHIELD
-            Order::First | Order::Stranded => first, // SHIELD
+            Order::First => first, // SHIELD
             Order::Line => line, // SHIELD
             Order::Refresh(_) => refresh, // SHIELD
         } // SHIELD
@@ -124,7 +126,7 @@ impl Order { // SHIELD
     fn old(&self) -> Option<&Arc<Slot>> { // SHIELD
         match self { // SHIELD
             Order::Refresh(old) => Some(old), // SHIELD
-            Order::First | Order::Stranded | Order::Line => None, // SHIELD
+            Order::First | Order::Line => None, // SHIELD
         }
     }
 }
@@ -132,6 +134,10 @@ impl Order { // SHIELD
 #[derive(Default)]
 struct Building { // SHIELD
     waiting: Vec<Waits>, // SHIELD
+} // SHIELD
+
+fn somebody_waits(building: &Option<Building>) -> bool { // SHIELD
+    building.as_ref().is_some_and(|building| !building.waiting.is_empty()) // SHIELD
 } // SHIELD
 
 struct Waits { // SHIELD
@@ -303,6 +309,7 @@ pub struct Slot {
     me: std::sync::Weak<Slot>,
     pub(crate) heap_id: HeapId, // SHIELD
     worker: tokio::sync::Mutex<Option<js::Worker>>,
+    isolate: Mutex<js::IsolateTurns>, // SHIELD
     turn_scheduler: TurnScheduler,
     app_waits: crate::AppWaits, // SHIELD
     trace_occupancy: AtomicBool, // SHIELD
@@ -313,23 +320,29 @@ pub struct Slot {
     left: tokio::sync::Notify, // SHIELD
     turned: tokio::sync::Notify, // SHIELD
     reclaim: Option<Arc<tokio::sync::Notify>>,
-    loaded_worker: bool,
     cells: AtomicUsize,
     adopted_cells: AtomicUsize,
+    full_with: AtomicUsize, // SHIELD
+    full_at_ms: AtomicU64, // SHIELD
+    looks_later: AtomicBool, // SHIELD
     sockets: AtomicUsize, // SHIELD
     retiring: AtomicBool,
     condemned: AtomicBool, // SHIELD
-    gone: AtomicBool, // SHIELD
+    replaced: Arc<AtomicBool>, // SHIELD
     started_ms: AtomicU64,
     active: AtomicBool,
     unsettled: AtomicBool,
     settled_heap: AtomicU64,
-    line: Line,
+    rebuild: Option<Build>, // SHIELD
+    renewal: Mutex<Option<Renewal>>, // SHIELD
+    line: Line, // SHIELD
     began_ms: AtomicU64, // SHIELD
     held_us: AtomicU64, // SHIELD
     held_at_reap: AtomicU64, // SHIELD
     busy_permille: AtomicU32, // SHIELD
-}
+} // SHIELD
+
+pub(crate) type Renewal = futures_util::future::Shared<futures_util::future::BoxFuture<'static, std::result::Result<(), Arc<str>>>>; // SHIELD
 
 thread_local! {
     static CURRENT_SLOT: std::cell::RefCell<Option<std::sync::Weak<Slot>>> =
@@ -353,15 +366,19 @@ pub fn trace_worker_turns() -> bool { // SHIELD
 }
 
 impl Slot {
+
+
     fn observe(&self) -> IsolateLoad {
         let turns = self.turns.load(Ordering::Acquire); // SHIELD
+        let cells = self.cells.load(Ordering::Relaxed); // SHIELD
+        let full_with = self.full_with.load(Ordering::Relaxed); // SHIELD
         IsolateLoad {
             turns,
             requests: self.requests.load(Ordering::Relaxed),
-            cells: self.cells.load(Ordering::Relaxed),
+            cells,
+            crowded: full_with > 0 // SHIELD
+                && cellobjects_engine_logic::isolate::crowded(cells, full_with, floor_ms().saturating_sub(self.full_at_ms.load(Ordering::Relaxed))), // SHIELD
             retiring: self.retiring.load(Ordering::Relaxed),
-            condemned: self.is_condemned(), // SHIELD
-            gone: self.gone.load(Ordering::Relaxed), // SHIELD
             sockets: self.sockets.load(Ordering::Relaxed), // SHIELD
             started_ms: self.started_ms.load(Ordering::Relaxed),
             stood_ms: self.line.stood_ms(turns > 1), // SHIELD
@@ -380,8 +397,20 @@ impl Slot {
     }
 
     pub async fn turn<T>(&self, f: impl FnOnce(&mut js::Worker) -> T) -> T {
+        let done = self.turn_in(TurnLane::Stateless, "other", None, None, f); // SHIELD
+        done.await.unwrap_or_else(|| self.is_gone()) // SHIELD
+    } // SHIELD
+
+    pub(crate) async fn turn_if_there<T>( // SHIELD
+        &self,
+        f: impl FnOnce(&mut js::Worker) -> T, // SHIELD
+    ) -> Option<T> { // SHIELD
         self.turn_in(TurnLane::Stateless, "other", None, None, f) // SHIELD
             .await // SHIELD
+    } // SHIELD
+
+    fn is_gone(&self) -> ! { // SHIELD
+        panic!("entered isolate {} after it was freed", self.id) // SHIELD
     } // SHIELD
 
     pub(crate) async fn turn_worker<T>( // SHIELD
@@ -397,6 +426,7 @@ impl Slot {
         self.trace_occupancy.store(true, Ordering::Relaxed); // SHIELD
         self.turn_in(TurnLane::Stateless, kind, None, Some((caller, op)), f) // SHIELD
             .await // SHIELD
+            .unwrap_or_else(|| self.is_gone()) // SHIELD
     } // SHIELD
 
     pub(crate) async fn turn_continuation<T>( // SHIELD
@@ -406,7 +436,8 @@ impl Slot {
         f: impl FnOnce(&mut js::Worker) -> T, // SHIELD
     ) -> T {
         self.turn_in(TurnLane::Stateless, kind, Some(scope), None, f) // SHIELD
-            .await
+            .await // SHIELD
+            .unwrap_or_else(|| self.is_gone()) // SHIELD
     }
 
     pub async fn turn_cell<T>(&self, scope: &str, f: impl FnOnce(&mut js::Worker) -> T) -> T {
@@ -419,8 +450,16 @@ impl Slot {
             Some(scope), // SHIELD
             None, // SHIELD
             f, // SHIELD
-        )
-        .await
+        ) // SHIELD
+        .await // SHIELD
+        .unwrap_or_else(|| self.is_gone()) // SHIELD
+    } // SHIELD
+
+    pub(crate) async fn end_cut_instance(&self, scope: &str) { // SHIELD
+        let lane = TurnLane::Cell(scope.to_string()); // SHIELD
+        self.turn_in(lane, "cut", Some(scope), None, |worker| worker.end_cut_instance(scope)) // SHIELD
+            .await; // SHIELD
+        self.ring_turned(); // SHIELD
     }
 
     async fn turn_in<T>(
@@ -430,13 +469,14 @@ impl Slot {
         scope: Option<&str>, // SHIELD
         worker_request: Option<(js::RequestId, Option<u64>)>, // SHIELD
         f: impl FnOnce(&mut js::Worker) -> T, // SHIELD
-    ) -> T {
+    ) -> Option<T> { // SHIELD
         struct Counted<'a>(&'a Slot);
         impl Drop for Counted<'_> {
             fn drop(&mut self) {
                 self.0.turns.fetch_sub(1, Ordering::Relaxed);
             }
         }
+        turnless::assert_none_is_polled(); // SHIELD
         let trace = self.trace_occupancy.load(Ordering::Relaxed); // SHIELD
         let asked = std::time::Instant::now(); // SHIELD
         let queued = trace.then_some(asked); // SHIELD
@@ -449,10 +489,7 @@ impl Slot {
         let scheduled = queued.map(|_| std::time::Instant::now()); // SHIELD
         let mut worker = self.worker.lock().await;
         let locked = queued.map(|_| std::time::Instant::now()); // SHIELD
-        let worker = match worker.as_mut() {
-            Some(worker) => worker,
-            None => panic!("entered isolate {} after it was freed", self.id),
-        };
+        let worker = worker.as_mut()?; // SHIELD
         let previous = CURRENT_SLOT.replace(Some(self.me.clone()));
         let sql_probe = trace.then(crate::storage::TurnSqlProbe::start); // SHIELD
         let cpu_start = trace.then(js::platform_thread_cpu_nanos).flatten(); // SHIELD
@@ -460,6 +497,7 @@ impl Slot {
         self.began_ms // SHIELD
             .store(floor_ms_at(started).max(1), Ordering::Relaxed); // SHIELD
         let result = f(worker);
+        self.look_at_memory(worker); // SHIELD
         self.began_ms.store(0, Ordering::Relaxed); // SHIELD
         CURRENT_SLOT.set(previous);
         let ended = std::time::Instant::now(); // SHIELD
@@ -495,7 +533,113 @@ impl Slot {
                 setup_us = started.duration_since(locked).as_micros() as u64, // SHIELD
                 wait_us = started.duration_since(queued).as_micros() as u64, held_us); // SHIELD
         } // SHIELD
-        result
+        Some(result) // SHIELD
+    } // SHIELD
+
+    fn look_at_memory(&self, worker: &mut js::Worker) { // SHIELD
+        let most = match worker.look_at_memory() { // SHIELD
+            js::Memory::Fine => return, // SHIELD
+            js::Memory::NotLooked => return self.look_later(), // SHIELD
+            js::Memory::Full { most } => most, // SHIELD
+        }; // SHIELD
+        if self.rebuild.is_none() { // SHIELD
+            self.condemn("its memory is full"); // SHIELD
+            if most { // SHIELD
+                tracing::warn!(isolate = %self.heap_id, slot = self.id, "isolate full, its requests end"); // SHIELD
+                worker.give_up(); // SHIELD
+            } // SHIELD
+            return; // SHIELD
+        } // SHIELD
+        let cells = self.cells.load(Ordering::Relaxed); // SHIELD
+        self.full_at_ms.store(floor_ms(), Ordering::Relaxed); // SHIELD
+        self.full_with.store(cells, Ordering::Relaxed); // SHIELD
+        tracing::warn!(isolate = %self.heap_id, slot = self.id, cells, "isolate full, everything in it is reset"); // SHIELD
+        worker.give_up(); // SHIELD
+        self.close_worker_sockets(); // SHIELD
+        drop(self.renewal()); // SHIELD
+    } // SHIELD
+
+    fn look_later(&self) { // SHIELD
+        if self.looks_later.swap(true, Ordering::Relaxed) { // SHIELD
+            return;
+        }
+        let me = self.me.clone(); // SHIELD
+        tokio::spawn(async move {
+            tokio::time::sleep(js::HEAP_GC_NUDGE_INTERVAL).await; // SHIELD
+            let Some(slot) = me.upgrade() else { return }; // SHIELD
+            let mut worker = slot.worker.lock().await; // SHIELD
+            slot.looks_later.store(false, Ordering::Relaxed); // SHIELD
+            if let Some(worker) = worker.as_mut() { // SHIELD
+                slot.look_at_memory(worker); // SHIELD
+            } // SHIELD
+        }); // SHIELD
+    } // SHIELD
+
+    pub(crate) fn isolate(&self) -> js::IsolateTurns { // SHIELD
+        self.isolate.lock().expect("slot isolate poisoned").clone() // SHIELD
+    } // SHIELD
+
+    pub(crate) fn renewal(&self) -> Option<Renewal> { // SHIELD
+        let build = self.rebuild.clone()?; // SHIELD
+        let me = self.me.upgrade()?; // SHIELD
+        let mut renewal = self.renewal.lock().expect("slot renewal poisoned"); // SHIELD
+        let renewal = renewal.get_or_insert_with(|| { // SHIELD
+            let holds = me.affiliate(); // SHIELD
+            let task = tokio::spawn(async move { holds.slot().renew(build).await }); // SHIELD
+            async move { task.await.unwrap_or_else(|panicked| Err(panicked.to_string().into())) }.boxed().shared() // SHIELD
+        }); // SHIELD
+        Some(renewal.clone()) // SHIELD
+    } // SHIELD
+
+    fn renewal_is_over(&self) { // SHIELD
+        *self.renewal.lock().expect("slot renewal poisoned") = None; // SHIELD
+    } // SHIELD
+
+    async fn renew(&self, build: Build) -> std::result::Result<(), Arc<str>> { // SHIELD
+        const LOOK: std::time::Duration = std::time::Duration::from_millis(10); // SHIELD
+        const AGAIN: std::time::Duration = std::time::Duration::from_secs(1); // SHIELD
+        const BUILDS: u32 = 3; // SHIELD
+        let began = std::time::Instant::now(); // SHIELD
+        let mut builds = 0; // SHIELD
+        let mut fresh = loop { // SHIELD
+            let build = build.clone();
+            let error = match tokio::task::spawn_blocking(move || build()).await { // SHIELD
+                Ok(Ok(worker)) => break Some(worker), // SHIELD
+                Ok(Err(error)) => error, // SHIELD
+                Err(panicked) => panicked.into(), // SHIELD
+            }; // SHIELD
+            builds += 1; // SHIELD
+            tracing::error!(event = "isolate_not_renewed", isolate = %self.heap_id, builds, error = %format!("{error:#}"), "no new isolate, and its objects wait"); // SHIELD
+            let leaves = self.cells.load(Ordering::Relaxed) == 0 && (self.is_retiring() || self.is_replaced()); // SHIELD
+            if builds == BUILDS || leaves { // SHIELD
+                self.renewal_is_over(); // SHIELD
+                return Err(format!("{error:#}").into()); // SHIELD
+            } // SHIELD
+            crate::asyncrt::sleep(AGAIN).await; // SHIELD
+        }; // SHIELD
+        let heap = fresh.as_ref().and_then(|worker| worker.heap_bytes()); // SHIELD
+        let old = loop { // SHIELD
+            let left = self.left.notified(); // SHIELD
+            let old = self // SHIELD
+                .turn(|worker| {
+                    if worker.has_events() { // SHIELD
+                        return None; // SHIELD
+                    } // SHIELD
+                    let old = worker.make_way_for(fresh.take()?); // SHIELD
+                    *self.isolate.lock().expect("slot isolate poisoned") = worker.turns(); // SHIELD
+                    self.settled_heap.store(heap.map_or(0, |heap| heap.physical), Ordering::Relaxed); // SHIELD
+                    self.renewal_is_over(); // SHIELD
+                    Some(old) // SHIELD
+                }) // SHIELD
+                .await; // SHIELD
+            if let Some(old) = old { // SHIELD
+                break old; // SHIELD
+            } // SHIELD
+            let _ = tokio::time::timeout(LOOK, left).await; // SHIELD
+        }; // SHIELD
+        tracing::info!(isolate = %self.heap_id, slot = self.id, took_ms = began.elapsed().as_millis() as u64, "isolate renewed"); // SHIELD
+        drop(tokio::task::spawn_blocking(move || drop(old))); // SHIELD
+        Ok(())
     }
 
     pub(crate) fn queue_producer(self: &Arc<Self>, scope: &str) -> Option<QueueProducerPermit> {
@@ -544,7 +688,7 @@ impl Slot {
     fn request_leaves(&self) { // SHIELD
         self.requests.fetch_sub(1, Ordering::Relaxed); // SHIELD
         self.left.notify_waiters(); // SHIELD
-        if self.is_retiring() { // SHIELD
+        if self.is_retiring() || self.is_replaced() { // SHIELD
             if let Some(reclaim) = &self.reclaim {
                 reclaim.notify_one();
             }
@@ -567,17 +711,20 @@ impl Slot {
         self.turned.notified() // SHIELD
     }
 
-    pub(crate) fn loaded_worker(worker: js::Worker) -> Arc<Self> {
-        Self::outside_pool(worker, true)
-    }
+    pub(crate) fn loaded_worker(worker: js::Worker, build: Build) -> Arc<Self> { // SHIELD
+        Self::standalone(worker, Some(build)) // SHIELD
+    } // SHIELD
 
-    pub(crate) fn outside_pool(worker: js::Worker, loaded_worker: bool) -> Arc<Self> { // SHIELD
+
+    fn standalone(worker: js::Worker, rebuild: Option<Build>) -> Arc<Self> { // SHIELD
         let app_waits = worker.app_waits(); // SHIELD
+        let isolate = Mutex::new(worker.turns()); // SHIELD
         Arc::new_cyclic(|me| Slot {
             me: me.clone(),
             id: 0,
             heap_id: next_heap_id(),
             worker: tokio::sync::Mutex::new(Some(worker)),
+            isolate,
             turn_scheduler: TurnScheduler::default(),
             app_waits,
             trace_occupancy: AtomicBool::new(false), // SHIELD
@@ -588,28 +735,28 @@ impl Slot {
             left: tokio::sync::Notify::new(), // SHIELD
             turned: tokio::sync::Notify::new(), // SHIELD
             reclaim: None,
-            loaded_worker,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
+            full_with: AtomicUsize::new(0), // SHIELD
+            looks_later: AtomicBool::new(false), // SHIELD
+            full_at_ms: AtomicU64::new(0), // SHIELD
             sockets: AtomicUsize::new(0), // SHIELD
             retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false), // SHIELD
-            gone: AtomicBool::new(false), // SHIELD
+            replaced: Arc::default(), // SHIELD
             started_ms: AtomicU64::new(0),
             active: AtomicBool::new(false),
             unsettled: AtomicBool::new(false),
             settled_heap: AtomicU64::new(0),
+            rebuild,
+            renewal: Mutex::new(None), // SHIELD
             line: Line::new(0), // SHIELD
             began_ms: AtomicU64::new(0), // SHIELD
             held_us: AtomicU64::new(0), // SHIELD
             held_at_reap: AtomicU64::new(0), // SHIELD
             busy_permille: AtomicU32::new(0), // SHIELD
-        })
-    }
-
-    pub(crate) fn is_loaded_worker(&self) -> bool {
-        self.loaded_worker
-    }
+        }) // SHIELD
+    } // SHIELD
 
     pub(crate) fn app_waits(&self) -> crate::AppWaits { // SHIELD
         self.app_waits // SHIELD
@@ -629,6 +776,10 @@ impl Slot {
         self.retiring.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn is_replaced(&self) -> bool { // SHIELD
+        self.replaced.load(Ordering::Relaxed) // SHIELD
+    }
+
     pub(crate) fn condemn(&self, reason: &str) -> bool {
         let Some(reclaim) = &self.reclaim else {
             return false;
@@ -637,14 +788,18 @@ impl Slot {
         if !self.retiring.swap(true, Ordering::Relaxed) {
             tracing::warn!(isolate = %self.heap_id, slot = self.id, reason, "isolate condemned");
         }
+        self.close_worker_sockets(); // SHIELD
+        reclaim.notify_one();
+        true
+    }
+
+    fn close_worker_sockets(&self) { // SHIELD
         if self.sockets.load(Ordering::Relaxed) > 0 { // SHIELD
             if let Some(condemned) = CONDEMNED.get() { // SHIELD
                 condemned(self.heap_id); // SHIELD
             } // SHIELD
         } // SHIELD
-        reclaim.notify_one();
-        true
-    }
+    } // SHIELD
 
     pub(crate) fn is_condemned(&self) -> bool { // SHIELD
         self.condemned.load(Ordering::Relaxed) // SHIELD
@@ -658,6 +813,15 @@ impl Slot {
 
     pub fn heap_id(&self) -> HeapId {
         self.heap_id
+    }
+
+    pub(crate) fn collect_for_places(&self) { // SHIELD
+        if let Ok(mut worker) = self.worker.try_lock() { // SHIELD
+            if let Some(worker) = worker.as_mut() { // SHIELD
+                worker.collect_for_places(); // SHIELD
+                self.look_at_memory(worker); // SHIELD
+            } // SHIELD
+        } // SHIELD
     }
 
     fn settle(&self) {
@@ -804,16 +968,18 @@ impl Drop for Residency {
     }
 }
 
-type Build = Box<dyn Fn() -> Result<js::Worker> + Send + Sync>;
+pub(crate) type Build = Arc<dyn Fn() -> Result<js::Worker> + Send + Sync>; // SHIELD
 
 pub struct Pool {
     slots: RwLock<Vec<Arc<Slot>>>,
     limits: PoolLimits,
     build: Build,
+    renews: bool, // SHIELD
     freed: Arc<tokio::sync::Notify>,
     reclaim: Arc<tokio::sync::Notify>,
     admission_wait: std::time::Duration,
-    retired: AtomicBool,
+    retired: Arc<AtomicBool>, // SHIELD
+    keeps_last: AtomicBool, // SHIELD
     maintenance: RwLock<()>,
     building: Mutex<Option<Building>>, // SHIELD
     grow_after_ms: AtomicU64, // SHIELD
@@ -829,10 +995,12 @@ impl Pool {
             slots: RwLock::new(Vec::new()),
             limits,
             build,
+            renews: false, // SHIELD
             freed: Arc::new(tokio::sync::Notify::new()),
             reclaim: Arc::new(tokio::sync::Notify::new()),
             admission_wait,
-            retired: AtomicBool::new(false),
+            retired: Arc::default(), // SHIELD
+            keeps_last: AtomicBool::new(false), // SHIELD
             maintenance: RwLock::new(()),
             building: Mutex::new(None), // SHIELD
             grow_after_ms: AtomicU64::new(0), // SHIELD
@@ -840,7 +1008,11 @@ impl Pool {
             grown: tokio::sync::Notify::new(), // SHIELD
             needed_ms: AtomicU64::new(floor_ms()), // SHIELD
             reaped_ms: AtomicU64::new(floor_ms()), // SHIELD
-        }
+        } // SHIELD
+    } // SHIELD
+
+    pub fn of_cells(limits: PoolLimits, admission_wait: std::time::Duration, build: Build) -> Self { // SHIELD
+        Pool { renews: true, ..Self::new(limits, admission_wait, build) } // SHIELD
     }
 
     fn load(&self) -> PoolLoad {
@@ -869,11 +1041,13 @@ impl Pool {
         let built_heap = worker.heap_bytes().map_or(0, |heap| heap.physical);
         let heap_id = next_heap_id();
         let app_waits = worker.app_waits(); // SHIELD
+        let isolate = Mutex::new(worker.turns()); // SHIELD
         let slot = Arc::new_cyclic(|me| Slot {
             me: me.clone(),
             id,
             heap_id,
             worker: tokio::sync::Mutex::new(Some(worker)),
+            isolate,
             turn_scheduler: TurnScheduler::default(),
             app_waits,
             trace_occupancy: AtomicBool::new(false), // SHIELD
@@ -884,17 +1058,21 @@ impl Pool {
             left: tokio::sync::Notify::new(), // SHIELD
             turned: tokio::sync::Notify::new(), // SHIELD
             reclaim: Some(self.reclaim.clone()),
-            loaded_worker: false,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
+            full_with: AtomicUsize::new(0), // SHIELD
+            looks_later: AtomicBool::new(false), // SHIELD
+            full_at_ms: AtomicU64::new(0), // SHIELD
             sockets: AtomicUsize::new(0), // SHIELD
-            retiring: AtomicBool::new(self.retired.load(Ordering::Relaxed)),
+            retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false), // SHIELD
-            gone: AtomicBool::new(false), // SHIELD
+            replaced: self.retired.clone(), // SHIELD
             started_ms: AtomicU64::new(floor_ms()),
             active: AtomicBool::new(false),
             unsettled: AtomicBool::new(false),
             settled_heap: AtomicU64::new(built_heap),
+            rebuild: self.renews.then(|| self.build.clone()), // SHIELD
+            renewal: Mutex::new(None), // SHIELD
             line: Line::new(self.limits.behind_ms), // SHIELD
             began_ms: AtomicU64::new(0), // SHIELD
             held_us: AtomicU64::new(0), // SHIELD
@@ -950,7 +1128,7 @@ impl Pool {
                     } // SHIELD
                     return Ok(affiliation); // SHIELD
                 } // SHIELD
-                Ok(None) => match self.first_isolate(Order::First, false).await { // SHIELD
+                Ok(None) => match self.first_isolate(false).await { // SHIELD
                     Built::Here(affiliation) => return Ok(affiliation), // SHIELD
                     Built::AskAgain => deadline_ms = deadline(), // SHIELD
                     Built::Failed(error) => { // SHIELD
@@ -972,7 +1150,7 @@ impl Pool {
         } // SHIELD
     } // SHIELD
 
-    async fn first_isolate(self: &Arc<Self>, order: Order, placed: bool) -> Built { // SHIELD
+    async fn first_isolate(self: &Arc<Self>, placed: bool) -> Built { // SHIELD
         let (tell, receive) = tokio::sync::oneshot::channel(); // SHIELD
         let waits = Waits { placed, tell }; // SHIELD
         let entry = { // SHIELD
@@ -986,15 +1164,10 @@ impl Pool {
                     if self.load().isolates.iter().any(|slot| !slot.retiring) { // SHIELD
                         return Built::AskAgain; // SHIELD
                     } // SHIELD
-                    if matches!(order, Order::Stranded) // SHIELD
-                        && floor_ms() < self.grow_after_ms.load(Ordering::Relaxed) // SHIELD
-                    { // SHIELD
-                        return Built::Failed("the last build failed".into()); // SHIELD
-                    } // SHIELD
                     *building = Some(Building { // SHIELD
                         waiting: vec![waits], // SHIELD
                     }); // SHIELD
-                    Some(self.entry(order)) // SHIELD
+                    Some(self.entry(Order::First)) // SHIELD
                 } // SHIELD
             } // SHIELD
         }; // SHIELD
@@ -1042,14 +1215,14 @@ impl Pool {
             self.refusal_told_ms // SHIELD
                 .store(load.now_ms + GROW_RETRY_MS, Ordering::Relaxed); // SHIELD
         } // SHIELD
-        let live = || load.isolates.iter().filter(|isolate| !isolate.retiring); // SHIELD
+        let all = || load.isolates.iter(); // SHIELD
         let since = |ms: u64| load.now_ms.saturating_sub(ms); // SHIELD
-        let waiting: usize = live().map(|l| l.turns.saturating_sub(1)).sum(); // SHIELD
-        let stood_ms = live().filter(|l| l.turns > 1).map(|l| l.stood_ms); // SHIELD
-        let runs_ms = live().filter(|l| l.began_ms > 0).map(|l| since(l.began_ms)); // SHIELD
+        let waiting: usize = all().map(|l| l.turns.saturating_sub(1)).sum(); // SHIELD
+        let stood_ms = all().filter(|l| l.turns > 1).map(|l| l.stood_ms); // SHIELD
+        let runs_ms = all().filter(|l| l.began_ms > 0).map(|l| since(l.began_ms)); // SHIELD
         tracing::info!(
             event = "isolate_line_stands", // SHIELD
-            isolates = live().count(), // SHIELD
+            isolates = all().filter(|isolate| !isolate.retiring).count(), // SHIELD
             waiting, // SHIELD
             stood_ms = stood_ms.max(), // SHIELD
             longest_turn_runs_ms = runs_ms.max(), // SHIELD
@@ -1074,27 +1247,14 @@ impl Pool {
             let grown = self.grown.notified(); // SHIELD
             tokio::pin!(grown); // SHIELD
             grown.as_mut().enable(); // SHIELD
-            let shedding = crate::host_services::node_is_shedding(); // SHIELD
-            let stranded = { // SHIELD
+            { // SHIELD
                 let _shared = self.maintenance.read().expect("pool poisoned"); // SHIELD
-                let load = self.load(); // SHIELD
                 let here = place.slot().id; // SHIELD
-                if let Some(id) = cellobjects_engine_logic::isolate::move_to(&load, here) { // SHIELD
+                if let Some(id) = cellobjects_engine_logic::isolate::move_to(&self.load(), here) { // SHIELD
                     return place.move_to(&self.get(id)); // SHIELD
                 } // SHIELD
-                cellobjects_engine_logic::isolate::stranded(&load, here, shedding) // SHIELD
-            }; // SHIELD
-            if stranded { // SHIELD
-                match self.first_isolate(Order::Stranded, true).await { // SHIELD
-                    Built::Here(new) => { // SHIELD
-                        *place = new; // SHIELD
-                        return; // SHIELD
-                    } // SHIELD
-                    Built::AskAgain => continue, // SHIELD
-                    Built::Failed(_) => {} // SHIELD
-                }
-            }
-            self.grow_if_due(shedding); // SHIELD
+            } // SHIELD
+            self.grow_if_due(crate::host_services::node_is_shedding()); // SHIELD
             let _ = tokio::time::timeout(LOOK_AROUND, grown).await; // SHIELD
         } // SHIELD
     } // SHIELD
@@ -1110,7 +1270,7 @@ impl Pool {
                     return true; // SHIELD
                 } // SHIELD
             } // SHIELD
-            match self.first_isolate(Order::First, true).await { // SHIELD
+            match self.first_isolate(true).await { // SHIELD
                 Built::Here(new) => { // SHIELD
                     *place = new; // SHIELD
                     return true; // SHIELD
@@ -1148,7 +1308,7 @@ impl Pool {
             self.needed_ms.store(now, Ordering::Relaxed); // SHIELD
         } // SHIELD
         while self.retire_one(shedding) && shedding {} // SHIELD
-        self.free_retired();
+        self.free_retired(shedding); // SHIELD
     }
 
     pub(crate) fn reclaim_bell(&self) -> Arc<tokio::sync::Notify> {
@@ -1159,7 +1319,7 @@ impl Pool {
         let Ok(_maintenance) = self.maintenance.try_write() else {
             return false;
         };
-        self.free_retired();
+        self.free_retired(crate::host_services::node_is_shedding()); // SHIELD
         true
     }
 
@@ -1172,23 +1332,38 @@ impl Pool {
             return;
         };
         while self.retire_one(false) {} // SHIELD
-        self.free_retired();
-    }
+        self.free_retired(crate::host_services::node_is_shedding()); // SHIELD
+    } // SHIELD
 
-    pub fn retire_all(&self) {
+    pub fn retire_all(&self, keeps_last: bool) { // SHIELD
         let _maintenance = self.maintenance.write().expect("pool poisoned");
+        self.keeps_last.store(keeps_last, Ordering::Relaxed); // SHIELD
         self.retired.store(true, Ordering::Relaxed);
         for slot in self.slots.read().expect("pool poisoned").iter() {
-            if !slot.retiring.swap(true, Ordering::Relaxed) {
+            if !slot.is_retiring() { // SHIELD
                 tracing::info!(isolate = %slot.heap_id, slot = slot.id, "isolate retiring");
             }
         }
-        self.free_retired();
+        self.free_retired(crate::host_services::node_is_shedding()); // SHIELD
+    } // SHIELD
+
+    pub(crate) fn is_idle(&self) -> bool { // SHIELD
+        let building = self.building.lock().expect("pool poisoned"); // SHIELD
+        if somebody_waits(&building) { // SHIELD
+            return false;
+        }
+        let slots = self.slots.read().expect("pool poisoned");
+        slots.iter().map(|slot| slot.observe()).all(|load| load.turns == 0 && load.requests == 0 && load.cells == 0) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn let_last_go(&self) { // SHIELD
+        self.keeps_last.store(false, Ordering::Relaxed); // SHIELD
+        self.free_drained(); // SHIELD
     }
 
     pub fn is_drained(&self) -> bool {
         let building = self.building.lock().expect("pool poisoned"); // SHIELD
-        if building.as_ref().is_some_and(|b| !b.waiting.is_empty()) { // SHIELD
+        if somebody_waits(&building) { // SHIELD
             return false;
         }
         self.slots
@@ -1209,20 +1384,23 @@ impl Pool {
         true
     }
 
-    fn free_retired(&self) {
-        let load = self.load(); // SHIELD
-        let shedding = crate::host_services::node_is_shedding(); // SHIELD
+    fn free_retired(&self, shedding: bool) { // SHIELD
+        let retired = self.retired.load(Ordering::Relaxed); // SHIELD
+        let keeps_last = self.keeps_last.load(Ordering::Relaxed); // SHIELD
+        let mut load = self.load(); // SHIELD
         for slot in self.slots.read().expect("pool poisoned").iter() {
-            if !cellobjects_engine_logic::isolate::may_free(&slot.observe()) // SHIELD
-                || cellobjects_engine_logic::isolate::is_awaited(&load, slot.id, shedding) // SHIELD
-            {
+            let kept = || cellobjects_engine_logic::isolate::is_kept(&load, slot.id, keeps_last, shedding); // SHIELD
+            let goes = slot.is_retiring() || retired && !kept(); // SHIELD
+            let now = IsolateLoad { retiring: goes, ..slot.observe() }; // SHIELD
+            if !cellobjects_engine_logic::isolate::may_free(&now) { // SHIELD
                 continue;
             }
             let Ok(mut worker) = slot.worker.try_lock() else {
                 continue;
             };
+            slot.retiring.store(true, Ordering::Relaxed); // SHIELD
+            load.isolates[slot.id].retiring = true; // SHIELD
             if worker.take().is_some() {
-                slot.gone.store(true, Ordering::Relaxed); // SHIELD
                 tracing::info!(isolate = %slot.heap_id, slot = slot.id, "isolate freed");
             }
         }
@@ -1363,7 +1541,7 @@ impl Pool {
     fn not_again_soon(&self, order: &Order) { // SHIELD
         match order { // SHIELD
             Order::First => {} // SHIELD
-            Order::Line | Order::Stranded => self // SHIELD
+            Order::Line => self // SHIELD
                 .grow_after_ms // SHIELD
                 .store(floor_ms() + GROW_RETRY_MS, Ordering::Relaxed), // SHIELD
             Order::Refresh(old) => old.started_ms.store(floor_ms(), Ordering::Relaxed), // SHIELD
@@ -1404,7 +1582,10 @@ impl Pool {
             .map(|building| building.waiting) // SHIELD
             .unwrap_or_default();
         entry.open = false; // SHIELD
-        if self.retired.load(Ordering::Relaxed) && waiting.is_empty() { // SHIELD
+        if self.retired.load(Ordering::Relaxed)
+            && waiting.is_empty() // SHIELD
+            && !cellobjects_engine_logic::isolate::line_stands(&self.load()) // SHIELD
+        { // SHIELD
             drop(building); // SHIELD
             drop(maintenance);
             drop(worker);
@@ -1453,7 +1634,7 @@ impl Pool {
                     "replaced the floor isolate with one built off the request path"
                 );
             }
-            Order::First | Order::Stranded | Order::Line => { // SHIELD
+            Order::First | Order::Line => { // SHIELD
                 self.needed_ms.store(floor_ms(), Ordering::Relaxed); // SHIELD
                 tracing::info!(
                     event = order.event(["isolate_first_built", "isolate_grown", ""]), // SHIELD
@@ -1464,7 +1645,7 @@ impl Pool {
                 ); // SHIELD
             } // SHIELD
         } // SHIELD
-        self.free_retired();
+        self.free_retired(crate::host_services::node_is_shedding()); // SHIELD
         drop(maintenance);
         self.grown.notify_waiters(); // SHIELD
         Ok(())
@@ -1507,7 +1688,7 @@ impl Pool {
                 }
                 Err(_) => {}
             }
-            if load.retiring {
+            if load.retiring || self.retired.load(Ordering::Relaxed) { // SHIELD
                 census.retiring += 1;
             } else {
                 census.live += 1;

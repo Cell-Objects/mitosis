@@ -21,15 +21,18 @@ pub fn set_arm_callback(callback: ArmCallback) { // SHIELD
     let _ = ARM_CALLBACK.set(callback); // SHIELD
 } // SHIELD
 
+pub(crate) fn host() -> anyhow::Result<&'static ArmCallback> { // SHIELD
+    ARM_CALLBACK // SHIELD
+        .get() // SHIELD
+        .ok_or_else(|| anyhow::anyhow!("no node keeps the alarms of this process")) // SHIELD
+} // SHIELD
+
 pub(crate) fn arm_through_host( // SHIELD
     cell: &str, // SHIELD
     alarm: cellobjects_engine_logic::wake::AlarmSnapshot, // SHIELD
     request: Option<crate::engine_api::RequestId>, // SHIELD
 ) { // SHIELD
-    let Some(callback) = ARM_CALLBACK.get() else { // SHIELD
-        return; // SHIELD
-    }; // SHIELD
     if alarm.at_ms().is_some() && alarm.source().is_some() { // SHIELD
-        callback(cell, alarm, request); // SHIELD
+        host().expect("an alarm was armed")(cell, alarm, request); // SHIELD
     } // SHIELD
 } // SHIELD

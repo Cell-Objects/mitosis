@@ -211,11 +211,11 @@ func (d Deployer) buildPython(ctx context.Context, root, entry string, compat py
 	python, _ := member(info, "python")
 	abi, _ := member(info, "abi_version")
 	return bundleOutput{bundle: bundle, wasm: []protocol.Module{
-			{Name: "pyodide.asm.wasm", Body: runtime["pyodide.asm.wasm"]},
-			{Name: "sentinel.wasm", Body: sentinel},
-		}}, map[string]any{
-			"pyodide": pyodideVersion, "python": python, "abi": abi, "sdk": sdk, "main_module": mainModule,
-		}, nil
+		{Name: "pyodide.asm.wasm", Body: runtime["pyodide.asm.wasm"]},
+		{Name: "sentinel.wasm", Body: sentinel},
+	}}, map[string]any{
+		"pyodide": pyodideVersion, "python": python, "abi": abi, "sdk": sdk, "main_module": mainModule,
+	}, nil
 }
 
 func pythonConfigJS(sentinel []byte, info any, mainModule string, compat pythonCompat) ([]byte, error) {

@@ -53,13 +53,26 @@ func (c *cpuLimits) view() map[string]uint64 {
 	return view
 }
 
-func (n *Node) cpuLimitHit(hit *wire.CpuLimitHit) {
+func (n *Node) cpuLimitHit(engine *engineSlot, hit *wire.CpuLimitHit) {
 	kind := strings.ToLower(strings.TrimPrefix(hit.GetKind().String(), "INVOCATION_KIND_"))
-	who := hit.GetCell()
-	if who == "" {
-		who = "worker " + hit.GetScript()
+	app := n.hitBy(engine, hit)
+	log, limits, who, whose := engine.log, &engine.cpuLimits, "unknown", []any(nil)
+	if alone := engine.alone(); alone != nil {
+		limits = &alone.cpuLimits
 	}
-	write, skipped := n.cpuLimits.hit(kind, who, time.Now())
+	if app != nil {
+		script := app.scriptName(hit.GetScript())
+		log, limits, who = app.log, &app.cpuLimits, hit.GetCell()
+		if who == "" {
+			who = "worker " + script
+		}
+		whose = []any{"cell", hit.GetCell(), "script", script}
+		if name := hit.GetLoadedWorker(); name != "" {
+			whose = append(whose, "loaded_worker", name)
+			who += ", loaded"
+		}
+	}
+	write, skipped := limits.hit(kind, who, time.Now())
 	if !write {
 		return
 	}
@@ -67,6 +80,32 @@ func (n *Node) cpuLimitHit(hit *wire.CpuLimitHit) {
 	if hit.GetCell() != "" {
 		text = "an object used up its CPU limit since its last event and was reset"
 	}
-	n.log.Warn(text, "event", "cpu_limit_exceeded", "cell", hit.GetCell(), "script", hit.GetScript(), "kind", kind,
-		"used_ms", hit.GetUsedMs(), "limit_ms", hit.GetLimitMs(), "left_out", skipped)
+	fields := append([]any{"event", "cpu_limit_exceeded"}, whose...)
+	log.Warn(text, append(fields, "kind", kind, "used_ms", hit.GetUsedMs(), "limit_ms", hit.GetLimitMs(), "left_out", skipped)...)
+}
+
+func (n *Node) hitBy(engine *engineSlot, hit *wire.CpuLimitHit) *appSlot {
+	if cell := hit.GetCell(); cell != "" {
+		if app, err := n.slots.forCell(cell); err == nil && n.holds(engine, cell) {
+			return app
+		}
+		return nil
+	}
+	return engine.appOf(hit.GetScript())
+}
+
+func (p *appSlots) cpuLimitsView() map[string]uint64 {
+	sum := map[string]uint64{}
+	add := func(limits *cpuLimits) {
+		for kind, count := range limits.view() {
+			sum[kind] += count
+		}
+	}
+	for _, engine := range p.engines {
+		add(&engine.cpuLimits)
+	}
+	for _, app := range p.ordered {
+		add(&app.cpuLimits)
+	}
+	return sum
 }

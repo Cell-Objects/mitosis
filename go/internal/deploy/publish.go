@@ -5,18 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/protocol"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
 )
 
 const assetUploadConcurrency = 16
-
-const fleetPointerKey = "deploy/current.json"
 
 type Bucket interface {
 	Scheme() string
@@ -29,16 +27,51 @@ type Bucket interface {
 	PutCAS(ctx context.Context, key string, body []byte, token *string) outcome.Write
 }
 
-func (d Deployer) Publish(ctx context.Context, bucket Bucket, built *Built) error {
+func (d Deployer) Publish(ctx context.Context, bucket Bucket, built *Built) (protocol.DeployPointer, error) {
 	bucket = traced(bucket)
 	manifest, err := encodeManifest(built.Manifest)
 	if err != nil {
-		return err
+		return protocol.DeployPointer{}, err
 	}
-	attachments, err := PrepareQueueAttachments(ctx, bucket, built.Manifest)
-	if err != nil {
-		return err
+	return Commit(ctx, bucket, built.Manifest, built.Prefix, built.Place, func() error {
+		return d.upload(ctx, bucket, built, manifest)
+	})
+}
+
+func (d Deployer) PublishWhole(ctx context.Context, bucket Bucket, all []*Built) (protocol.DeployPointer, error) {
+	bucket = traced(bucket)
+	c := &commit{bucket: bucket, manifests: map[string]protocol.Manifest{}, want: map[string]protocol.DeployedScript{}}
+	encoded := make([][]byte, len(all))
+	for i, built := range all {
+		if _, twice := c.manifests[built.ScriptName]; twice {
+			return protocol.DeployPointer{}, fmt.Errorf("two of the projects have the name %s; each script of an application needs its own", built.ScriptName)
+		}
+		var err error
+		if encoded[i], err = encodeManifest(built.Manifest); err != nil {
+			return protocol.DeployPointer{}, err
+		}
+		c.manifests[built.ScriptName] = built.Manifest
+		c.want[built.ScriptName] = protocol.DeployedScript{Version: built.Version, Prefix: built.Prefix}
 	}
+	c.change = func(now protocol.DeployPointer) (protocol.DeployPointer, error) {
+		for _, name := range sortedKeys(c.want) {
+			if err := free(now, name); err != nil {
+				return now, err
+			}
+		}
+		return pointerTo(now, all[0].ScriptName, maps.Clone(c.want)), nil
+	}
+	return c.deploy(ctx, func() error {
+		for i, built := range all {
+			if err := d.upload(ctx, bucket, built, encoded[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (d Deployer) upload(ctx context.Context, bucket Bucket, built *Built, manifest []byte) error {
 	if built.UploadImages {
 		images := built.Images
 		if built.FenceImage != nil {
@@ -65,22 +98,7 @@ func (d Deployer) Publish(ctx context.Context, bucket Bucket, built *Built) erro
 			return err
 		}
 	}
-	if err := bucket.Put(ctx, built.Prefix+"/manifest.json", manifest); err != nil {
-		return err
-	}
-	if err := PublishQueueAttachments(ctx, bucket, built.Manifest, built.Prefix, attachments); err != nil {
-		return err
-	}
-	pointer := protocol.EncodePretty(protocol.DeployPointer{
-		ScriptName: option.Some(built.ScriptName),
-		Version:    built.Version,
-		Prefix:     built.Prefix,
-		Rollout:    protocol.Rollout{Percent: 100},
-	})
-	if err := putPointer(ctx, bucket, "deploy/"+built.ScriptName+"/current.json", pointer); err != nil {
-		return err
-	}
-	return putPointer(ctx, bucket, fleetPointerKey, pointer)
+	return bucket.Put(ctx, built.Prefix+"/manifest.json", manifest)
 }
 
 func encodeManifest(manifest protocol.Manifest) ([]byte, error) {
@@ -130,32 +148,4 @@ func ensureAssetBody(ctx context.Context, bucket Bucket, digest string, body []b
 		return nil
 	}
 	return bucket.PutWithMeta(ctx, key, body, "sha256", digest)
-}
-
-func putPointer(ctx context.Context, bucket Bucket, key string, body []byte) error {
-	current, found, unread := outcome.Get(bucket.Head(ctx, key))
-	if unread != nil {
-		unread = fmt.Errorf("read the deploy pointer %s://%s/%s: %w", bucket.Scheme(), bucket.Name(), key, unread)
-		created, err := outcome.Accepted(bucket.PutCAS(ctx, key, body, nil))
-		switch {
-		case err != nil:
-			return fmt.Errorf("%w; and create it: %w", unread, err)
-		case !created:
-			return unread
-		}
-		return nil
-	}
-	var token *string
-	if found {
-		token = &current
-	}
-	const landedFirst = "Another deploy may have landed first; re-run `cellobjects deploy`."
-	won, err := outcome.Accepted(bucket.PutCAS(ctx, key, body, token))
-	if err != nil {
-		return fmt.Errorf("%s: %w", landedFirst, err)
-	}
-	if !won {
-		return fmt.Errorf("write %s://%s/%s lost a race\n%s", bucket.Scheme(), bucket.Name(), key, landedFirst)
-	}
-	return nil
 }

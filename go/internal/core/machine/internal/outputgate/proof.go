@@ -114,12 +114,3 @@ func letOutOf(r *room, a answer, lease Lease) (Release, bool) {
 func refuse(a answer, why core.RequestError) Release {
 	return Release{answer: a, result: option.Err[option.Unit](why)}
 }
-
-func loadedProof(of save) proof { return proof{of: of} }
-
-func loadedQuestion(about save, ownerAsked bool) question {
-	if ownerAsked {
-		return question{position: about.position, at: asksOwner{stored: stored{save: about}}}
-	}
-	return ask(about.position)
-}

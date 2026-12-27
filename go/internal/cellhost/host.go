@@ -57,6 +57,7 @@ type Notes interface {
 
 type Options struct {
 	Resolve     func(ctx context.Context, cell string, epoch uint64) (Opening, error)          `required:"picks the engine a cell starts on, and says where its restored database is"`
+	MayRun      func(cell string, node *conn.Node, app string, generation uint64) error        `required:"keeps an object from the code of a script that did not make it"`
 	Reporter    AlarmReporter                                                                  `required:"tells the actor each alarm an engine reports"`
 	Saved       func(cell string, epoch, position uint64)                                      `optional:"such a save is proven only when the cell next answers or leaves, as on celld"`
 	Notes       Notes                                                                          `required:"says whether an alarm has its note, and writes the note an answer waits for"`
@@ -140,31 +141,33 @@ func (h *Host) Busy(node *conn.Node) bool {
 type Stats struct {
 	Cells, Requests  int
 	Workers          int
+	Behind           int
 	Refused, Dropped uint64
 }
 
 func (h *Host) Stats() Stats {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	workers := 0
+	workers, behind := 0, 0
 	for _, r := range h.requests {
 		if r.cell == nil {
 			workers++
 		}
+		if r.answered && !r.leaving {
+			behind++
+		}
 	}
-	return Stats{Cells: len(h.cells), Requests: len(h.requests), Workers: workers, Refused: h.refused.Load(), Dropped: h.dropped.Load()}
+	return Stats{Cells: len(h.cells), Requests: len(h.requests), Workers: workers, Behind: behind, Refused: h.refused.Load(), Dropped: h.dropped.Load()}
 }
 
-func (h *Host) Lost(node *conn.Node, cause error) {
+func (h *Host) Lost(node *conn.Node, cause error) (cells, requests int) {
 	h.mu.Lock()
-	cells := 0
 	for _, c := range h.cells {
 		if c.node == node {
 			h.remove(c)
 			cells++
 		}
 	}
-	requests := 0
 	for _, r := range h.requests {
 		if r.node == node {
 			h.dropLocked(r)
@@ -173,10 +176,7 @@ func (h *Host) Lost(node *conn.Node, cause error) {
 	}
 	h.mu.Unlock()
 	traceLost(cells, requests, cause)
-	if cells+requests > 0 {
-		h.log.Warn("an engine is gone; its cells are dropped without a release", "event", "cellhost_engine_lost",
-			"cells", cells, "worker_requests", requests, "cause", cause)
-	}
+	return cells, requests
 }
 
 func (h *Host) Ended(node *conn.Node, owner conn.Owner) {

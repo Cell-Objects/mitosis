@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/actor"
 	"github.com/Cell-Objects/mitosis-go/go/internal/cellhost"
@@ -59,8 +61,8 @@ func refused(kind wire.ErrorKind, text string) *wire.Error {
 	return &wire.Error{Kind: kind, Message: text}
 }
 
-func reply(r *cellhost.Request, m *wire.DoCallReply) error {
-	return r.Reply(&wire.ToEngine{Msg: &wire.ToEngine_DoCallReply{DoCallReply: m}})
+func reply(r *cellhost.Request, m *wire.DoCallReply, uploads ...*conn.Upload) error {
+	return r.Reply(&wire.ToEngine{Msg: &wire.ToEngine_DoCallReply{DoCallReply: m}}, uploads...)
 }
 
 func causeOf(ctx context.Context, r *cellhost.Request) error {
@@ -86,10 +88,14 @@ func (h *handler) Serve(ctx context.Context, r *cellhost.Request) {
 	answered := sync.OnceFunc(func() { h.busy.Add(-1) })
 	defer answered()
 	call := r.Message.GetDoCall()
+	sent, err := take(r, call)
+	if err != nil {
+		_ = reply(r, &wire.DoCallReply{Error: refused(wire.ErrorKind_ERROR_KIND_INVALID_ARGUMENT, err.Error())})
+		return
+	}
 	fault := h.admit(ctx, r, call)
 	if fault != nil {
-		body.Refuse(r, call.GetFetch().GetBody())
-		refuseArgs(r, call.GetRpc())
+		sent.Refuse()
 		traceDecision(r, "egress.do_call", "refused", fault, slog.String("target", call.GetScope()))
 		h.Log.Warn("refused a cell call", "event", "do_call_refused", "cell", r.Cell(), "req_id", r.ReqID(),
 			"target", call.GetScope(), logline.ErrorText(fault.GetKind().String()), "reason", fault.GetMessage())
@@ -98,10 +104,8 @@ func (h *handler) Serve(ctx context.Context, r *cellhost.Request) {
 	}
 	scope := call.GetScope()
 	if h.Scope != nil {
-		var err error
 		if scope, err = h.Scope(r, scope); err != nil {
-			body.Refuse(r, call.GetFetch().GetBody())
-			refuseArgs(r, call.GetRpc())
+			sent.Refuse()
 			_ = reply(r, &wire.DoCallReply{Error: refused(wire.ErrorKind_ERROR_KIND_EGRESS_DENIED, err.Error())})
 			return
 		}
@@ -118,28 +122,23 @@ func (h *handler) Serve(ctx context.Context, r *cellhost.Request) {
 	defer follow()
 	switch form := call.GetCall().(type) {
 	case *wire.DoCall_Fetch:
-		parked = h.fetch(calling, cancel, follow, r, call, scope, form.Fetch)
+		parked = h.fetch(calling, cancel, follow, r, call, scope, form.Fetch, sent)
 	case *wire.DoCall_Rpc:
-		h.rpc(calling, cancel, follow, r, call, scope, form.Rpc)
+		h.rpc(calling, cancel, follow, r, call, scope, form.Rpc, sent.Stream)
 	default:
 		follow()
 		_ = reply(r, &wire.DoCallReply{Error: refused(wire.ErrorKind_ERROR_KIND_INVALID_ARGUMENT, "the call is neither a fetch nor an RPC")})
 	}
 }
 
-func (h *handler) rpc(calling context.Context, cancel context.CancelCauseFunc, follow func() bool, r *cellhost.Request, call *wire.DoCall, scope string, rpc *wire.DoRpc) {
+func (h *handler) rpc(calling context.Context, cancel context.CancelCauseFunc, follow func() bool, r *cellhost.Request, call *wire.DoCall, scope string, rpc *wire.DoRpc, args *conn.RecvStream) {
 	target := &peertunnel.RPC{
 		Scope: scope, Name: call.GetName(), Method: rpc.GetMethod(),
 		Args: rpcBytes(rpc.GetArgs()), JSON: isJSON(rpc.GetArgs()),
+		Origin: cellhost.Origin{Order: call.GetOrder()}, Visitor: r.VisitorHost(),
 	}
-	if handle, ok := rpc.GetArgs().GetKind().(*wire.RpcData_V8Stream); ok {
-		stream, err := r.Node.Claim(handle.V8Stream, r.Owner())
-		if err != nil {
-			follow()
-			_ = reply(r, &wire.DoCallReply{Error: refused(wire.ErrorKind_ERROR_KIND_INVALID_ARGUMENT, "the RPC arguments: "+err.Error())})
-			return
-		}
-		target.ArgsStream, target.ArgsLength = body.NewReader(calling, stream, uploadCode), stream.Length()
+	if args != nil {
+		target.ArgsStream, target.ArgsLength = body.NewReader(calling, args, uploadCode), args.Length()
 	}
 	result, err := h.Cells.RPC(calling, target)
 	if target.ArgsStream != nil {
@@ -147,7 +146,7 @@ func (h *handler) rpc(calling context.Context, cancel context.CancelCauseFunc, f
 	}
 	if err != nil {
 		follow()
-		_ = reply(r, &wire.DoCallReply{Error: rpcFailure(calling, call.GetScope(), err)})
+		_ = reply(r, &wire.DoCallReply{Error: rpcFailure(calling, r, call.GetScope(), err)})
 		return
 	}
 	data := &wire.RpcData{Kind: &wire.RpcData_V8{V8: result.Bytes}}
@@ -160,21 +159,17 @@ func (h *handler) rpc(calling context.Context, cancel context.CancelCauseFunc, f
 	case target.JSON:
 		data.Kind = &wire.RpcData_Json{Json: string(result.Bytes)}
 	case result.Stream != nil || len(result.Bytes) > cellhost.RPCInline:
-		out := body.Out{Stream: result.Stream, Length: result.Length}
-		if out.Stream == nil {
-			out = body.Out{Stream: io.NopCloser(bytes.NewReader(result.Bytes)), Length: int64(len(result.Bytes))}
+		source, length := result.Stream, result.Length
+		if source == nil {
+			source, length = io.NopCloser(bytes.NewReader(result.Bytes)), int64(len(result.Bytes))
 		}
-		sending, err := body.Open(r, out)
-		if err != nil {
-			follow()
-			_ = reply(r, &wire.DoCallReply{Error: refused(wire.ErrorKind_ERROR_KIND_INTERNAL, "the RPC result: "+err.Error())})
-			return
-		}
-		data.Kind = &wire.RpcData_V8Stream{V8Stream: sending.Body.GetStream()}
+		kind := &wire.RpcData_V8Stream{}
+		data.Kind = kind
+		sending := body.Stream(source, length, func(handle uint64) { kind.V8Stream = handle })
 		follow()
-		if err := reply(r, &wire.DoCallReply{Result: &wire.DoCallReply_Data{Data: data}}); err != nil {
+		if err := reply(r, &wire.DoCallReply{Result: &wire.DoCallReply_Data{Data: data}}, sending.Uploads...); err != nil {
 			cancel(cellcall.ErrDisconnected)
-			sending.Abandon(wire.StreamCode_STREAM_CODE_DISCONNECTED, "the engine is gone")
+			sending.Abandon()
 			return
 		}
 		sending.Pump(calling, func(gone error) { cancel(readerGone(r, gone)) }, func(err error) wire.StreamCode { return resetCode(calling, err) })
@@ -200,10 +195,17 @@ func (h *handler) admit(ctx context.Context, r *cellhost.Request, call *wire.DoC
 	return nil
 }
 
-func refuseArgs(r *cellhost.Request, rpc *wire.DoRpc) {
-	if handle, ok := rpc.GetArgs().GetKind().(*wire.RpcData_V8Stream); ok {
-		_ = r.Node.Refuse(handle.V8Stream, r.Owner(), wire.StreamCode_STREAM_CODE_REFUSED)
+func take(r *cellhost.Request, call *wire.DoCall) (body.Claimed, error) {
+	args, streamed := call.GetRpc().GetArgs().GetKind().(*wire.RpcData_V8Stream)
+	if !streamed {
+		sent, _, err := outcome.Get(body.Claim(r, call.GetFetch().GetBody()))
+		return sent, err
 	}
+	stream, err := r.Node.Claim(args.V8Stream, r.Owner())
+	if err != nil {
+		return body.Claimed{}, fmt.Errorf("the RPC arguments: %w", err)
+	}
+	return body.Claimed{Stream: stream}, nil
 }
 
 func rpcBytes(data *wire.RpcData) []byte {
@@ -218,23 +220,17 @@ func isJSON(data *wire.RpcData) bool {
 	return ok
 }
 
-func (h *handler) fetch(calling context.Context, cancel context.CancelCauseFunc, follow func() bool, r *cellhost.Request, call *wire.DoCall, scope string, fetch *wire.DoFetch) (parked bool) {
+func (h *handler) fetch(calling context.Context, cancel context.CancelCauseFunc, follow func() bool, r *cellhost.Request, call *wire.DoCall, scope string, fetch *wire.DoFetch, sent body.Claimed) (parked bool) {
 	target := &cellcall.Call{
 		Scope: scope, Name: call.GetName(), Method: fetch.GetHead().GetMethod(), URL: fetch.GetHead().GetUrl(),
-		Header: http.Header{},
-		Origin: cellhost.Origin{Order: call.GetOrder(), Parent: call.GetParent(), DeliverAbort: call.GetDeliverAbortToHandler()},
+		Header:  http.Header{},
+		Origin:  cellhost.Origin{Order: call.GetOrder(), Parent: call.GetParent(), DeliverAbort: call.GetDeliverAbortToHandler()},
+		Visitor: r.VisitorHost(),
 	}
 	target.Header = body.Headers(fetch.GetHead().GetHeaders())
-	claimed, _, err := outcome.Get(body.Claim(r, fetch.GetBody()))
-	inline, stream := claimed.Inline, claimed.Stream
-	switch {
-	case err != nil:
-		_ = reply(r, &wire.DoCallReply{Error: refused(wire.ErrorKind_ERROR_KIND_INVALID_ARGUMENT, err.Error())})
-		return
-	case stream != nil:
-		target.Body = peertunnel.Body{Stream: body.NewReader(calling, stream, uploadCode), Length: stream.Length()}
-	default:
-		target.Body = peertunnel.Body{Bytes: inline}
+	target.Body = peertunnel.Body{Bytes: sent.Inline}
+	if sent.Stream != nil {
+		target.Body = peertunnel.Body{Stream: body.NewReader(calling, sent.Stream, uploadCode), Length: sent.Stream.Length()}
 	}
 
 	response, err := h.Cells.Fetch(calling, target)
@@ -243,7 +239,7 @@ func (h *handler) fetch(calling context.Context, cancel context.CancelCauseFunc,
 			_ = target.Body.Stream.Close()
 		}
 		follow()
-		_ = reply(r, &wire.DoCallReply{Error: fetchFailure(calling, scope, err)})
+		_ = reply(r, &wire.DoCallReply{Error: fetchFailure(calling, r, scope, err)})
 		return
 	}
 	answer := &wire.HttpResponse{Head: &wire.HttpResponseHead{Status: uint32(response.Status), Headers: body.WireHeaders(response.Header)}}
@@ -262,17 +258,12 @@ func (h *handler) fetch(calling context.Context, cancel context.CancelCauseFunc,
 	if length == 0 {
 		length = -1
 	}
-	sending, err := body.Open(r, body.Out{Bytes: response.Body.Bytes, Stream: response.Body.Stream, Length: length})
-	if err != nil {
-		follow()
-		_ = reply(r, &wire.DoCallReply{Error: refused(wire.ErrorKind_ERROR_KIND_INTERNAL, err.Error())})
-		return
-	}
+	sending := body.Prepare(body.Out{Bytes: response.Body.Bytes, Stream: response.Body.Stream, Length: length})
 	answer.Body = sending.Body
 	follow()
-	if err := reply(r, &wire.DoCallReply{Result: &wire.DoCallReply_Response{Response: answer}}); err != nil {
+	if err := reply(r, &wire.DoCallReply{Result: &wire.DoCallReply_Response{Response: answer}}, sending.Uploads...); err != nil {
 		cancel(cellcall.ErrDisconnected)
-		sending.Abandon(wire.StreamCode_STREAM_CODE_DISCONNECTED, "the engine is gone")
+		sending.Abandon()
 		return
 	}
 	sending.Pump(calling, func(gone error) { cancel(readerGone(r, gone)) }, func(err error) wire.StreamCode { return resetCode(calling, err) })
@@ -321,9 +312,9 @@ func uploadCode(cause error) wire.StreamCode {
 	return wire.StreamCode_STREAM_CODE_DISCONNECTED
 }
 
-func failure(calling context.Context, err error) *wire.Error {
+func failure(calling context.Context, r *cellhost.Request, err error) *wire.Error {
 	fault := classify(calling, err)
-	traceDecision(nil, "egress.do_call.failure", "failed", fault, slog.String("err", err.Error()))
+	traceDecision(r, "egress.do_call.failure", "failed", fault, slog.String("err", err.Error()))
 	return fault
 }
 
@@ -368,7 +359,7 @@ func classify(calling context.Context, err error) *wire.Error {
 	case errors.Is(err, cellhost.ErrEngineLost):
 		return refused(wire.ErrorKind_ERROR_KIND_RUNTIME_FAILED, err.Error())
 	case errors.As(err, &away):
-		return refused(wire.ErrorKind_ERROR_KIND_NODE_UNAVAILABLE, routingError(away))
+		return unreachable(away.Scope, "")
 	case errors.Is(err, cellcall.ErrShutdown):
 		return refused(wire.ErrorKind_ERROR_KIND_SHUTTING_DOWN, err.Error())
 	}
@@ -382,24 +373,16 @@ func classify(calling context.Context, err error) *wire.Error {
 
 const routingMarker = "__CELLOBJECTS_DO_ROUTING_ERROR__:"
 
-func routingError(away *cellcall.UnreachableError) string {
-	detail, _ := json.Marshal(struct {
-		Owner string `json:"owner"`
-		Scope string `json:"scope"`
-	}{away.Owner, away.Scope})
-	return routingMarker + string(detail)
-}
-
-func fetchFailure(calling context.Context, scope string, err error) *wire.Error {
+func fetchFailure(calling context.Context, r *cellhost.Request, scope string, err error) *wire.Error {
 	if context.Cause(calling) != nil || !errors.Is(err, cellcall.ErrNotRun) {
-		return failure(calling, err)
+		return failure(calling, r, err)
 	}
-	fault := neverRan(scope, "")
-	traceDecision(nil, "egress.do_call.failure", "failed", fault, slog.String("err", err.Error()))
+	fault := unreachable(scope, "")
+	traceDecision(r, "egress.do_call.failure", "failed", fault, slog.String("err", err.Error()))
 	return fault
 }
 
-func neverRan(scope, words string) *wire.Error {
+func unreachable(scope, words string) *wire.Error {
 	detail, _ := json.Marshal(struct {
 		Scope   string `json:"scope"`
 		Message string `json:"message,omitempty"`
@@ -419,19 +402,35 @@ func remoteRPCFailure(err error) string {
 	case errors.As(err, &status):
 		return "remote RPC failed with " + statusLine(status.Status)
 	case errors.As(err, &read):
-		return "remote RPC body: " + read.Err.Error()
+		return "remote RPC body: " + whyAway(read)
 	case errors.As(err, &away) && away.Stale():
 		return "remote RPC owner was stale"
 	case errors.As(err, &away):
-		return "remote RPC transport failed: " + away.Err.Error()
+		return "remote RPC transport failed: " + whyAway(away)
 	}
 	return ""
 }
 
+func whyAway(err error) string {
+	var (
+		system  syscall.Errno
+		timeout interface{ Timeout() bool }
+	)
+	switch {
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "it did not answer in time"
+	case errors.As(err, &system):
+		return system.Error()
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return io.ErrUnexpectedEOF.Error()
+	}
+	return "the connection to its node failed"
+}
+
 func statusLine(code int) string { return httpstatus.Display(code) }
 
-func rpcFailure(calling context.Context, scope string, err error) *wire.Error {
-	fault := failure(calling, err)
+func rpcFailure(calling context.Context, r *cellhost.Request, scope string, err error) *wire.Error {
+	fault := failure(calling, r, err)
 	var (
 		withheld *cellcall.GateError
 		gate     actor.GateError
@@ -443,9 +442,9 @@ func rpcFailure(calling context.Context, scope string, err error) *wire.Error {
 		var away *cellcall.UnreachableError
 		switch {
 		case errors.Is(err, cellcall.ErrNotRun):
-			return neverRan(scope, cellcall.ErrNotRun.Error())
+			return unreachable(scope, cellcall.ErrNotRun.Error())
 		case errors.Is(err, cellcall.ErrStaleOwner), errors.As(err, &away) && away.Stale():
-			return neverRan(scope, text)
+			return unreachable(scope, text)
 		case text != "":
 			fault.Message = text
 			return fault

@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/arith"
+	"github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/cache"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
@@ -62,7 +64,7 @@ func (p *preservedCache) forgetIn(dir string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for path := range p.entries {
-		if filepath.Dir(path) == dir {
+		if strings.HasPrefix(path, dir+string(filepath.Separator)) {
 			p.drop(path)
 		}
 	}
@@ -136,7 +138,9 @@ func (p *preservedCache) adopt(watch string) error {
 		for _, item := range items {
 			path := filepath.Join(dir, item.Name())
 			if item.IsDir() {
-				stack = append(stack, path)
+				if item.Name() != filepath.Base(place.Folder(""))+asideSuffix {
+					stack = append(stack, path)
+				}
 				continue
 			}
 			if filepath.Ext(path) != keptSuffix {

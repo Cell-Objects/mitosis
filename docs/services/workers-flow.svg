@@ -38,7 +38,6 @@
     </marker>
   </defs>
 
-  <!-- client and ingress: TLS ends outside cellobjects -->
   <rect class="d-panel" x="110" y="8" width="180" height="34" fill="currentColor"/>
   <rect class="d-ink" x="110" y="8" width="180" height="34" fill="none" stroke="currentColor" stroke-width="1"/>
   <text class="d-ink" x="200" y="29.5" fill="currentColor" text-anchor="middle">HTTP client</text>
@@ -49,7 +48,6 @@
   <text class="d-ink" x="200" y="82.5" fill="currentColor" text-anchor="middle">Ingress or load balancer</text>
   <text class="d-soft" x="200" y="96.5" fill="currentColor" text-anchor="middle">terminates TLS</text>
 
-  <!-- any node of the fleet can accept the request -->
   <path class="d-acc" d="M200 108 V120 H66 V131" fill="none" stroke="currentColor" stroke-width="1" marker-end="url(#wf-arrow)"/>
   <path class="d-acc" d="M200,108 V131" fill="none" stroke="currentColor" stroke-width="1" marker-end="url(#wf-arrow)"/>
   <path class="d-acc" d="M200 108 V120 H334 V131" fill="none" stroke="currentColor" stroke-width="1" marker-end="url(#wf-arrow)"/>
@@ -64,7 +62,6 @@
   <path class="d-acc" d="M200,164 V187" fill="none" stroke="currentColor" stroke-width="1" marker-end="url(#wf-arrow)"/>
   <text class="d-faint" x="208" y="180" fill="currentColor">any node</text>
 
-  <!-- the isolate of the accepting node -->
   <rect class="d-sunk" x="20" y="188" width="360" height="124" fill="currentColor"/>
   <rect class="d-ink" x="20" y="188" width="360" height="124" fill="none" stroke="currentColor" stroke-width="1"/>
   <text class="d-soft" x="200" y="211" fill="currentColor" text-anchor="middle">Worker deployment in a V8 isolate</text>
@@ -84,7 +81,6 @@
   <rect class="d-acc" x="228" y="272" width="124" height="30" fill="none" stroke="currentColor" stroke-width="1"/>
   <text class="d-ink mono" x="290" y="291" fill="currentColor" text-anchor="middle">env</text>
 
-  <!-- a binding call leaves the isolate, and its target decides where it goes -->
   <path class="d-acc" d="M290,302 V330" fill="none" stroke="currentColor" stroke-width="1"/>
   <path class="d-acc" d="M142,330 H338" fill="none" stroke="currentColor" stroke-width="1"/>
   <path class="d-acc" d="M142,330 V351" fill="none" stroke="currentColor" stroke-width="1" marker-end="url(#wf-arrow-acc)"/>

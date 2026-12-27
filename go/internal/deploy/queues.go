@@ -89,11 +89,11 @@ func (b *bindingReader) queueProducer(producer any) error {
 	if delay > queue.MaxDelaySeconds {
 		return errors.New("queue producer delivery_delay must be between 0 and 86400 seconds")
 	}
-	binding := map[string]any{"type": "queue", "name": name, "queue": target}
+	binding := map[string]any{"queue": target}
 	if found {
 		binding["delivery_delay"] = delay
 	}
-	b.add(binding)
+	b.add(protocol.BindingQueue, name, binding)
 	return nil
 }
 

@@ -354,6 +354,8 @@ type EffectCancelCellActivity struct {
 	GoingAway        bool `stepcodec:"omitzero"`
 }
 
+type EffectStopComes struct{ Cell CellId }
+
 type EffectRestore struct {
 	Op   OpId
 	Cell CellId
@@ -458,6 +460,7 @@ func (EffectReconcileWakeEntry) isEffect()  {}
 func (EffectReleaseOwner) isEffect()        {}
 func (EffectAdoptReleased) isEffect()       {}
 func (EffectCancelCellActivity) isEffect()  {}
+func (EffectStopComes) isEffect()           {}
 func (EffectRestore) isEffect()             {}
 func (EffectStartRuntime) isEffect()        {}
 func (EffectPublish) isEffect()             {}
@@ -533,6 +536,9 @@ func (e EffectReleaseOwner) Equal(other Effect) bool { return equalVariant(e, ot
 
 func (e EffectAdoptReleased) Clone() Effect           { return e }
 func (e EffectAdoptReleased) Equal(other Effect) bool { return equalVariant(e, other) }
+
+func (e EffectStopComes) Clone() Effect           { return e }
+func (e EffectStopComes) Equal(other Effect) bool { return equalVariant(e, other) }
 
 func (e EffectRestore) Clone() Effect           { return e }
 func (e EffectRestore) Equal(other Effect) bool { return equalVariant(e, other) }

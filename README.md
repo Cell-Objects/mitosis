@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://cellobjects.com/">Website</a> ·
   <a href="#whats-new">What's new</a> ·
-  <a href="#fixed-for-the-next-release">Fixed for next release</a> ·
+  <a href="#fixed-in-this-version">Fixed in this version</a> ·
   <a href="#how-complete-it-is">How complete it is</a> ·
   <a href="#install">Quickstart</a> ·
   <a href="docs/guarantees.md">Guarantees</a> ·
@@ -49,11 +49,10 @@ new: we wrote the node and the command line again, in Go.
 
 | In numbers | |
 | --- | --- |
-| **480 bugs fixed** | Found in celld, in its forks and in our own new code. Each has an entry in our bug list. |
+| **830 bugs fixed** | Found in celld, in its forks and in our own new code. Each has an entry in our bug list. |
 | **585 issues read** | Every issue of celld and of seven of its forks, checked one by one against our code. |
 | **43 forks searched** | 2,455 commits read, to learn which problems others ran into. |
-| **800+ small commits** | One step at a time, so that each step can be tested by itself. |
-| **4,000 tests** | And simulations that play crashes, lost messages and slow storage. |
+| **2,100 small commits** | One step at a time, so that each step can be tested by itself. |
 
 - **Fast when many people come at once.** With a new lifecycle method,
   [`isolateStart`](docs/cloudflare-compat.md#handlers), your app prepares itself before
@@ -92,13 +91,21 @@ new: we wrote the node and the command line again, in Go.
   through what people reported and repaired there, checked it against Mitosis, and
   fixed what applied to us. Credits are in [NOTICE](NOTICE).
 
-## Fixed for the next release
+- **Workflows, Dynamic Workers, facets and `connect()`.** Four services that the first
+  Go version did not have. They are released now, while [the full tests are still
+  running](#how-complete-it-is).
+- **One app disturbs the others less.** What visitors hold together has limits, so a
+  crowd at one door leaves a machine the memory that it needs to save.
+- **An app reaches public addresses only**, until you
+  [name an exception](docs/security.md#where-an-application-may-connect-to). If yours calls
+  a database on the same machine or the private network, name it before you update.
 
-These repairs are finished and tested on a branch. They are not in `main` yet:
-they come with the next release.
+## Fixed in this version
 
-**Workflows.** Workflows is under human review. These faults were found before
-its release, so no released version has them.
+These repairs came after the first Go version of 25 December.
+
+**Workflows.** These faults were found before its release, so no released
+version had them.
 
 - Restarting a workflow at a later step could run earlier steps again, even a
   payment.
@@ -152,6 +159,9 @@ its release, so no released version has them.
 
 - A Worker whose main handler uses `this`.
 - An app made of a great many small files.
+- `WebAssembly.compile()` and `WebAssembly.instantiate()` with bytes.
+- Work that a method gave to `waitUntil()` goes on when the method throws.
+- `.assetsignore`, in the format of `.gitignore`.
 
 ## How complete it is
 
@@ -172,10 +182,10 @@ fleet bucket.
 | R2: reads, writes, lists, multipart uploads | Works | [`r2`](examples/r2) |
 | Cron Triggers: one run for each occurrence across the fleet | Works | [`cron`](examples/cron) |
 | Static assets: asset-only or with a Worker, `_headers`, `_redirects` | Works | [`static-assets`](examples/static-assets) |
-| Workflows | Releasing in 32h (26 December), under human review | |
-| Dynamic Workers | Releasing in 32h (26 December) | |
-| Facets of Durable Objects | Releasing in 32h (26 December) | |
-| Raw TCP with `connect()` | Releasing in 32h (26 December) | |
+| Workflows | New in this version, under human review; full tests running | [`workflow`](examples/workflow) |
+| Dynamic Workers, for code that you trust | New in this version; full tests running | [`dynamic-worker-tails`](examples/dynamic-worker-tails) |
+| Facets of Durable Objects | New in this version; full tests running | [`facets`](examples/facets) |
+| Raw TCP with `connect()` | New in this version; full tests running | |
 | Containers, Sandboxes, Python Workers | Not in the new node; `rust-final` has them as experiments | |
 
 A service that is not there is refused when you deploy or when you first use it, with
@@ -183,7 +193,7 @@ a message that says so. The [Cloudflare compatibility](docs/cloudflare-compat.md
 lists each gap in the services that work. A product that needs the Cloudflare network,
 a GPU, or a browser farm is out of scope.
 
-**Bugs that are left:** our list still has about 390 open entries, most of them small.
+**Bugs that are left:** our list still has about 475 open entries, most of them small.
 This version is a beta.
 
 ## What it is
@@ -315,7 +325,7 @@ and put them side by side in one directory on your `PATH`:
 They run on Linux, x86-64 or ARM64. On a Mac they are meant for
 `cellobjects dev` only, and we have not tried them on one yet.
 
-You need Go 1.26 and Rust 1.98:
+You need Go 1.27 and Rust 1.98:
 
 ```sh
 git clone https://github.com/Cell-Objects/mitosis
@@ -431,21 +441,15 @@ cellobjects --bucket az://my-cells-container --listen 0.0.0.0:8080 \
   --internal-listen 10.0.0.12:8081 --advertise 10.0.0.12:8081
 ```
 
-A fleet runs one application, and every node loads its latest successfully
-committed deployment from `deploy/current.json`. `cellobjects deploy` invokes
-`esbuild` from `PATH` for Worker code, accepts the supported Wrangler config
-subset (including co-deployed or asset-only static assets), and writes the
-deployment objects directly, using the types in
-`go/internal/fleet/protocol`. Every node discovers owners and peers from
-bucket leases; there is no account or join service. Run `cellobjects --help` for
-the complete command line.
-
-An upgrade from v0.4.1 preserves the existing bucket and node data directories.
-Stop all old nodes, then start the new binaries with the same configuration.
-Startup upgrades the wake format automatically before a node serves traffic.
-Mixed versions cannot share a serving fleet.
-The [wake format contract](docs/guarantees.md#start-a-fleet-with-this-format)
-describes the startup checks and the boundary for existing fleet data.
+A fleet runs one application, or several on [shared
+nodes](docs/limitations.md#apps-that-share-an-engine), and every node loads the
+latest successfully committed deployment from `deploy/current.json`.
+`cellobjects deploy` invokes `esbuild` from `PATH` for Worker code, accepts the
+supported Wrangler config subset (including co-deployed or asset-only static
+assets), and writes the deployment objects directly, using the types in
+`go/internal/fleet/protocol`. Every node discovers owners and peers from bucket
+leases; there is no account or join service. Run `cellobjects --help` for the
+complete command line.
 
 Peer HTTP and the operator API use the internal listener. Put every
 advertised address on a trusted private network or an encrypted overlay such
@@ -459,6 +463,22 @@ requests carry a protocol version and depend on the trusted private network.
 Peer-control and reserved-cell operator requests use the fleet HMAC. This HMAC
 binds each body and supplies a clock limit and replay protection. Treat access
 to the bucket and its credentials as fleet administrator access.
+
+An application reaches public addresses only, with `fetch()`, WebSockets and
+`connect()` alike. To let it call a database or a helper program on the same
+machine or the private network, name it, with the host as the application writes
+it:
+
+```sh
+CELLOBJECTS_EGRESS_ALLOW=localhost:5432,10.0.0.5:6379
+```
+
+A server that reaches the internet only through `HTTP_PROXY` needs
+`CELLOBJECTS_EGRESS=open`, which opens everything that the server can reach, and
+mail through port 25 needs an entry such as `mail.example.com:25`. `cellobjects
+dev` is open, so an application on your own computer calls `localhost` as
+before. Read
+[where an application may connect to](docs/security.md#where-an-application-may-connect-to).
 
 ## Operate a fleet
 
@@ -592,7 +612,8 @@ The default is 128 MB, and it matches the limit of a Durable Object on
 Cloudflare; set `CELLOBJECTS_V8_HEAP_LIMIT_MB` to change it. Each hibernatable
 WebSocket client holds state in the heap, so the limit decides how many
 clients a cell can carry: approximately 50,000 at the default, and
-approximately 512 MB for 100,000.
+approximately 512 MB for 100,000. The bytes of `ArrayBuffer`s and WebAssembly
+lie outside the heap and have a limit of their own, twice that of the heap.
 
 An isolate above 90% of this limit refuses a new hibernatable WebSocket, and
 it accepts again when the use of the heap falls under 90%. An isolate that

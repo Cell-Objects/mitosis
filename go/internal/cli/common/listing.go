@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
+	"unicode"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 )
 
 type Resume struct {
@@ -139,11 +143,26 @@ func (l Listed) Report(env *Env, noun, resumeFlag string) {
 	if l.Abandoned || !l.More || l.Resume == nil {
 		return
 	}
+	if strings.Contains(*l.Resume, "\x00") {
+		env.Note("%d %s%s shown; more exist. The last one has a NUL character, which no command can be given, so %s cannot continue here: raise --limit or pass --all",
+			l.Printed, noun, plural(l.Printed), resumeFlag)
+		return
+	}
 	env.Note("%d %s%s shown; more exist. Continue with %s %s",
-		l.Printed, noun, plural(l.Printed), resumeFlag, *l.Resume)
+		l.Printed, noun, plural(l.Printed), resumeFlag, pasted(*l.Resume))
 	if env.StderrIsTerminal {
 		env.Note("Pass --all to list every %s.", noun)
 	}
+}
+
+func pasted(cursor string) Clean {
+	bare := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_./:@%+=,-", r)
+	}
+	if cursor != "" && strings.TrimFunc(cursor, bare) == "" && cursor[0] != '-' && cursor[0] != '=' {
+		return Clean(cursor)
+	}
+	return Clean("$'" + shown.Line(strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(cursor)) + "'")
 }
 
 func (l Listed) ReportAll(env *Env, noun string, elapsed time.Duration) {

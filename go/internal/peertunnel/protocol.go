@@ -1,7 +1,6 @@
 package peertunnel
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"math/big"
@@ -38,13 +37,6 @@ func Configure(server *http.Server, p policyline.Peer) {
 	}
 	if server.IdleTimeout == 0 {
 		server.IdleTimeout = p.Idle
-	}
-	connContext := server.ConnContext
-	server.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
-		if connContext != nil {
-			ctx = connContext(ctx, c)
-		}
-		return ConnContext(ctx, c)
 	}
 	connState := server.ConnState
 	server.ConnState = func(c net.Conn, state http.ConnState) {
@@ -88,6 +80,7 @@ const (
 	methodHeader    = "X-Cells-Method"
 	urlHeader       = "X-Cells-Url"
 	statusHeader    = "X-Cells-Status"
+	visitorHeader   = "X-Cells-Visitor-Host"
 	appPrefix       = "X-Cells-H-"
 )
 
@@ -141,10 +134,11 @@ type Fetch struct {
 	RequestID       RequestID
 	CapacityHandoff bool
 
-	Method string
-	URL    string
-	Header http.Header
-	Body   Body
+	Method  string
+	URL     string
+	Header  http.Header
+	Body    Body
+	Visitor string
 }
 
 type RPC struct {
@@ -155,6 +149,8 @@ type RPC struct {
 	ArgsStream io.ReadCloser
 	ArgsLength int64
 	JSON       bool
+	Visitor    string
+	Origin     any
 }
 
 const RPCInline = 1 << 20

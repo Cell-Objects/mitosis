@@ -29,11 +29,13 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/enginecalls/docall"
 	"github.com/Cell-Objects/mitosis-go/go/internal/enginecalls/hold"
 	"github.com/Cell-Objects/mitosis-go/go/internal/enginehost"
+	facetshost "github.com/Cell-Objects/mitosis-go/go/internal/facets/host"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/actorport"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/peerauth"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/cellcall"
+	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/peertunnel"
 	policyline "github.com/Cell-Objects/mitosis-go/go/internal/policy/line"
@@ -41,6 +43,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/parts"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/pressure"
 	"github.com/Cell-Objects/mitosis-go/go/internal/services/wake"
+	tcphost "github.com/Cell-Objects/mitosis-go/go/internal/tcp/host"
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
 	wshost "github.com/Cell-Objects/mitosis-go/go/internal/websockets/host"
 	wstunnel "github.com/Cell-Objects/mitosis-go/go/internal/websockets/tunnel"
@@ -50,6 +53,7 @@ type placed struct {
 	node    *conn.Node
 	id      string
 	replica *replicated
+	log     *slog.Logger
 }
 
 type cellsConfig struct {
@@ -61,9 +65,10 @@ type cellsConfig struct {
 	Region, Addr string
 	Root         string
 	State        string
-	Engine       func() (*enginehost.Instance, error)                   `required:"gives the load sample the engine's own figures"`
-	Place        func(ctx context.Context, cell string) (placed, error) `required:"picks the engine a cell starts on"`
-	Getenv       func(string) (string, bool)                            `required:"the settings"`
+	Engine       func() (*enginehost.Instance, error)                                      `required:"gives the load sample the engine's own figures"`
+	Place        func(ctx context.Context, cell string) (placed, error)                    `required:"picks the engine a cell starts on"`
+	MayRun       func(cell string, engine *conn.Node, app string, generation uint64) error `required:"keeps an object from the code of a script that did not make it"`
+	Getenv       func(string) (string, bool)                                               `required:"the settings"`
 	Lines        policyline.Rules
 	Halt         func(code int32, reason string) `required:"ends a node that lost its lease"`
 	RequestID    func() peertunnel.RequestID     `required:"names a call between nodes"`
@@ -86,6 +91,9 @@ type cells struct {
 	node         string
 	settings     settings
 	outboundPins uint
+	visitors     pressure.Visitors
+	unfinished   *line.Unfinished
+	unread       *line.Unfinished
 	alarmLedger  *actor.AlarmLedger
 	leaseTTLMs   uint64
 	names        place.Names
@@ -103,6 +111,7 @@ type cells struct {
 	peers   *peering
 	router  *router
 	sockets *wshost.Host
+	tcp     *tcphost.Table
 	splices *wstunnel.Splices
 	parking *wstunnel.Parking
 	doCalls func() int
@@ -131,7 +140,7 @@ func newCells(config cellsConfig) (*cells, error) {
 	}
 	c := &cells{log: config.Log, env: actor.NewEnv(), slots: config.Slots}
 	c.env.SetWall(func() uint64 { return uint64(max(config.Clock.Now().UnixMilli(), 0)) })
-	durable, err := newReplicated(to, config.Log, config.Store, config.ReplicaStore, config.Root, config.Getenv)
+	durable, err := newReplicated(to, c.slots.engines[0].log, config.Store, config.ReplicaStore, config.Root, config.Getenv)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +150,7 @@ func newCells(config cellsConfig) (*cells, error) {
 		if err := os.MkdirAll(root, 0o700); err != nil {
 			return nil, err
 		}
-		if slot.replica, err = newReplicatedWithLedger(to, config.Log, config.Store, config.ReplicaStore, root, config.Getenv, durable.ledger); err != nil {
+		if slot.replica, err = newReplicatedWithLedger(to, slot.log, config.Store, config.ReplicaStore, root, config.Getenv, durable.ledger, durable.turns); err != nil {
 			return nil, err
 		}
 	}
@@ -163,6 +172,10 @@ func newCells(config cellsConfig) (*cells, error) {
 		return nil, err
 	}
 	warnCeilingAboveCap(config.Log, settings.Config.Pressure)
+	c.visitors = c.settings.visitors(settings.Config.Pressure.HighBytes, fdLimit())
+	c.unfinished = line.NewUnfinished("bytes of bodies and messages", c.visitors.UnfinishedBytes, config.Lines.Visitor.GivesWay, config.Log)
+	c.unread = line.NewUnfinished("bytes of messages for clients that do not read", c.visitors.UnreadBytes, config.Lines.Visitor.GivesWay, config.Log)
+	c.slots.boundUploads(c.visitors.Uploads, config.Lines.Visitor.GivesWay)
 	if c.probe, err = newProber(rand.Reader); err != nil {
 		return nil, err
 	}
@@ -196,6 +209,7 @@ func newCells(config cellsConfig) (*cells, error) {
 		Announced: func(id uint64, cell string) (hibernatable, ok bool) { return c.sockets.Announced(id, cell) },
 		Log:       config.Log,
 		Resolve:   c.resolve(config.Place),
+		MayRun:    config.MayRun,
 		Reporter:  reporter{c},
 		Saved:     func(cell string, epoch, position uint64) { c.handle.Saved(cell, epoch, position) },
 		Notes:     c.alarms.notes,
@@ -206,6 +220,7 @@ func newCells(config cellsConfig) (*cells, error) {
 		},
 	}))
 	c.sockets, c.splices = newSockets(to, c, config.Log, config.Lines.Visitor.Socket)
+	c.tcp = newTCP(to, c)
 	c.sampler = newSampler(config.Log, config.Engine, c.slots, c.env.WallMs)
 	c.sampler.fleetClock = c.tellFleetClock
 	c.router = &router{cells: c}
@@ -239,12 +254,12 @@ func newCells(config cellsConfig) (*cells, error) {
 		AlarmDeathPauseMaxMs: c.settings.alarmDeathPauseMaxMs,
 		FirstSample:          c.sampler.sample(context.Background()),
 		Env:                  c.env, IDs: new(actor.Counter),
-		Engine: engines{c}, Replica: replica, Alarms: c.host, Wake: c.alarms.wake(to), Sockets: c.sockets.Sockets(),
+		Engine: engines{c}, Replica: replica, Alarms: c.host, Wake: c.alarms.wake(to), Sockets: transports{c.sockets.Sockets(), c.tcp},
 		Ownership:   connect(to, actorport.Ownership{Owners: c.fleet.owners, Leases: c.fleet.lease, Capacity: c.fleet.reader}),
 		NodeLease:   connect(to, actorport.NodeLease{Store: c.fleet.lease, MonoMs: c.env.MonoMs}),
 		Load:        sheddingBoard{LoadBoard: connect(to, actorport.LoadBoard{Live: c.fleet.live}), sampler: c.sampler},
 		LogRecovery: connect(to, actorport.LogRecovery{Recoverer: c.nodeLog.recoverer}),
-		Peers:       c.peers.offers(to),
+		Peers:       c.peers.offers(),
 		AlarmLedger: c.alarmLedger,
 		Halt:        config.Halt, Log: config.Log,
 	})
@@ -258,6 +273,7 @@ func newCells(config cellsConfig) (*cells, error) {
 	})}
 	hold.Register(c.host, c.gate, config.Log)
 	c.doCalls = docall.Register(c.host, connect(to, docall.Options{Cells: c.calls, Scope: c.dedicatedScope, Gate: c.gate, Parking: c.parking, Log: config.Log}))
+	facetshost.Register(c.host, c.facetsHost(to, time.Duration(settings.OperationDeadlineMs)*time.Millisecond))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var loop sync.WaitGroup
@@ -349,6 +365,7 @@ func (c *cells) close() {
 	}
 	cancel()
 	c.fleet.close()
+	c.tcp.Close()
 	c.parking.Close()
 	c.sockets.Close()
 	c.host.Close()
@@ -414,7 +431,7 @@ func (c *cells) route(ctx context.Context, at placed, message *wire.FromEngine) 
 	if at.replica != nil && at.replica.handle(ctx, at.id, message) {
 		return
 	}
-	c.host.Handle(ctx, at.node, message)
+	c.host.Handle(ctx, at.node, at.log, message)
 }
 
 func (c *cells) serve(ctx context.Context, at placed, request *conn.Request[*wire.FromEngine]) func() {
@@ -423,7 +440,7 @@ func (c *cells) serve(ctx context.Context, at placed, request *conn.Request[*wir
 			return work
 		}
 	}
-	return c.host.Serve(ctx, at.node, request)
+	return c.host.Serve(ctx, at.node, at.log, request)
 }
 
 func (c *cells) invalid(at placed, message *wire.FromEngine, why *conn.Refusal) {
@@ -448,10 +465,15 @@ func (c *cells) invalid(at placed, message *wire.FromEngine, why *conn.Refusal) 
 }
 
 func (c *cells) lost(at placed, cause error) {
-	c.host.Lost(at.node, cause)
-	c.sockets.Lost(at.node, cause)
+	if cells, requests := c.host.Lost(at.node, cause); cells+requests > 0 {
+		at.log.Warn("an engine is gone; its cells are dropped without a release", "event", "cellhost_engine_lost",
+			"cells", cells, "worker_requests", requests, "cause", cause)
+	}
+	if closed, kept := c.sockets.Lost(at.node); closed+kept > 0 {
+		at.log.Warn("an engine with WebSockets is gone", "event", "wshost_engine_lost", "closed", closed, "kept", kept, "cause", cause)
+	}
 	if err := c.handle.Tell(engineLost(at.id, cause)); err != nil {
-		c.log.Error("the actor did not take the loss of an engine", "event", "engine_lost_unposted", "engine", at.id, logline.Error(err))
+		at.log.Error("the actor did not take the loss of an engine", "event", "engine_lost_unposted", "engine", at.id, logline.Error(err))
 	}
 }
 
@@ -530,6 +552,8 @@ func (c *cells) countedDeaths(cell string) uint32 {
 	}
 	return 0
 }
+
+func (e engines) StopComes(cell string) { e.c.host.StopComes(cell) }
 
 func (e engines) AbortAlarm(cell string, op core.OpId, reason actor.CancelReason) {
 	e.c.host.AbortAlarm(cell, op, reason)
@@ -629,7 +653,7 @@ func (r *router) Fetch(ctx context.Context, call *cellcall.Call) (*cellcall.Resp
 	done := func() { over(); left() }
 	var upgraded net.Conn
 	answer, route, err := dispatch(derived, r, about, func(ctx context.Context) (actor.Answer[*cellhost.Response], error) {
-		answer, err := c.host.Fetch(ctx, &cellhost.Fetch{
+		answer, err := c.host.Fetch(cellhost.WithVisitor(ctx, call.Visitor), &cellhost.Fetch{
 			Cell: call.Scope, Client: about.Client, Name: call.Name, Method: call.Method, URL: call.URL, Header: call.Header,
 			Body: call.Body.Bytes, BodyStream: call.Body.Stream, BodyLength: call.Body.Length, Origin: origin,
 		})
@@ -687,12 +711,13 @@ func passedOn(upgraded net.Conn, err error, routed, upgrade bool) (net.Conn, err
 
 func (r *router) RPC(ctx context.Context, call *peertunnel.RPC) (peertunnel.Body, *cellcall.Route, error) {
 	c := r.cells
+	origin, _ := call.Origin.(cellhost.Origin)
 	about := actor.Call{Cell: call.Scope, Client: actor.ClientRequestID(c.host.NextRequest()), Origin: "local"}
 	derived, done := running(ctx)
 	answer, route, err := dispatch(derived, r, about, func(ctx context.Context) (actor.Answer[cellhost.RPCResult], error) {
-		return c.host.RPC(ctx, &cellhost.RPC{
+		return c.host.RPC(cellhost.WithVisitor(ctx, call.Visitor), &cellhost.RPC{
 			Cell: call.Scope, Client: about.Client, Name: call.Name, Method: call.Method, Args: call.Args,
-			ArgsStream: call.ArgsStream, ArgsLength: call.ArgsLength, JSON: call.JSON,
+			ArgsStream: call.ArgsStream, ArgsLength: call.ArgsLength, JSON: call.JSON, Origin: origin,
 		})
 	})
 	if err != nil || route != nil || answer.Body == nil {

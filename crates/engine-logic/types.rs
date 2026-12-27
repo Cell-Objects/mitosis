@@ -1,7 +1,5 @@
 pub type Ms = i64;
 
-pub type OpId = u64;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Channel {
     Response,

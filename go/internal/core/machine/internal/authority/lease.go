@@ -1,8 +1,6 @@
 package authority
 
-import (
-	"github.com/Cell-Objects/mitosis-go/go/internal/core"
-)
+import "github.com/Cell-Objects/mitosis-go/go/internal/core"
 
 type Lease struct {
 	node   core.NodeId

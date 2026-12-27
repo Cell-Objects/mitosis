@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use cellobjects::host_channels::AssetCallReq;
+use cellobjects::host_channels::ServiceTarget;
 use cellobjects::host_channels::SvcCallReq;
 use cellobjects::host_channels::SvcRpcReq;
 use cellobjects::WorkerRpcOperation;
@@ -16,18 +17,33 @@ use super::Bridge;
 
 const NO_REQUEST: &str = "a binding call needs a running request, and this code has none";
 
+fn wire_target(target: ServiceTarget) -> Option<v1::ServiceTarget> {
+    use v1::service_target::Target;
+    let target = match target {
+        ServiceTarget::Binding(name) => Target::Binding(name),
+        ServiceTarget::OwnExport { name, props } => Target::OwnExport(v1::Entrypoint {
+            name,
+            props: Bytes::from(props),
+            props_json: String::new(),
+        }),
+    };
+    Some(v1::ServiceTarget {
+        target: Some(target),
+    })
+}
+
 pub async fn call(bridge: Bridge, request: SvcCallReq) {
     let SvcCallReq {
         caller,
         cancel,
         generation,
-        script,
-        entrypoint,
+        target,
         url,
         method,
         body,
         body_guard,
         headers,
+        cf,
         reply,
     } = request;
     let Some(caller) = bridge.requests.get(caller) else {
@@ -36,7 +52,7 @@ pub async fn call(bridge: Bridge, request: SvcCallReq) {
     };
     let owner = caller.owner.clone();
     let working = caller.lane.as_ref().map(|lane| lane.work.enter());
-    let body = match request_body(&bridge, &owner, body, body_guard, false) {
+    let (body, upload) = match request_body(body, body_guard, false, None) {
         Ok(body) => body,
         Err(failure) => {
             let _ = reply.send(Err(anyhow::anyhow!("the request body: {failure}")));
@@ -50,18 +66,15 @@ pub async fn call(bridge: Bridge, request: SvcCallReq) {
         msg: Some(FromMsg::SvcCall(v1::SvcCall {
             ticket: None,
             generation,
-            script,
-            entrypoint: entrypoint.map(|entrypoint| v1::Entrypoint {
-                name: entrypoint.name,
-                props: Bytes::from(entrypoint.props.to_vec()),
-            }),
             head: Some(head(method, url, headers)),
-            body: body.map(|kind| v1::Body { kind: Some(kind) }),
+            body,
+            target: wire_target(target),
+            cf_json: cf,
         })),
         ..Default::default()
     };
     let mut reply = reply;
-    let answer = asked(&bridge, &caller, message, cancel, reply.closed()).await;
+    let answer = asked(&bridge, &caller, message, upload, cancel, reply.closed()).await;
     drop(working);
     let Some(answer) = answer else { return };
     let response = answer.and_then(|answer| match answer.msg {
@@ -79,9 +92,7 @@ pub async fn rpc(bridge: Bridge, request: SvcRpcReq) {
     let SvcRpcReq {
         caller,
         generation,
-        script,
-        entrypoint,
-        props,
+        target,
         operation,
         reply,
     } = request;
@@ -104,20 +115,16 @@ pub async fn rpc(bridge: Bridge, request: SvcRpcReq) {
         msg: Some(FromMsg::SvcRpc(v1::SvcRpc {
             ticket: None,
             generation,
-            script,
-            entrypoint: Some(v1::Entrypoint {
-                name: entrypoint,
-                props: Bytes::from(props),
-            }),
             operation: Some(v1::RpcOperation {
                 path,
                 kind: Some(kind),
             }),
+            target: wire_target(target),
         })),
         ..Default::default()
     };
     let mut reply = reply;
-    let answer = asked(&bridge, &caller, message, None, reply.closed()).await;
+    let answer = asked(&bridge, &caller, message, None, None, reply.closed()).await;
     drop(working);
     let Some(answer) = answer else { return };
     let result = answer.and_then(|answer| match answer.msg {
@@ -134,7 +141,6 @@ pub async fn asset(bridge: Bridge, request: AssetCallReq) {
     let AssetCallReq {
         caller,
         generation,
-        script,
         url,
         method,
         headers,
@@ -152,13 +158,12 @@ pub async fn asset(bridge: Bridge, request: AssetCallReq) {
         req_id: owner.req_id,
         msg: Some(FromMsg::AssetCall(v1::AssetCall {
             generation,
-            script,
             head: Some(head(method, url, headers)),
         })),
         ..Default::default()
     };
     let mut reply = reply;
-    let answer = asked(&bridge, &caller, message, None, reply.closed()).await;
+    let answer = asked(&bridge, &caller, message, None, None, reply.closed()).await;
     drop(working);
     let Some(answer) = answer else { return };
     let response = answer.and_then(|answer| match answer.msg {

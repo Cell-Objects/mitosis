@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/protocol"
 )
 
 func (b *bindingReader) d1Openers() error {
@@ -30,19 +32,11 @@ func (b *bindingReader) d1Openers() error {
 		if unsupported := unknownKeys(opener, "binding"); len(unsupported) > 0 {
 			return fmt.Errorf("d1 opener %s sets `%s`; a d1_openers entry has only `binding`", name, unsupported[0])
 		}
-		b.add(map[string]any{"type": "d1_opener", "name": name})
+		b.add(protocol.BindingD1Opener, name, nil)
 		b.openers++
 	}
 	if len(entries) > 0 && !slices.Contains(b.project.doClasses, D1Class) {
 		b.addRuntimeClass(D1Class)
 	}
 	return nil
-}
-
-func needsD1Open(metadata map[string]any) bool {
-	bindings, _ := metadata["bindings"].([]any)
-	return slices.ContainsFunc(bindings, func(binding any) bool {
-		kind, _ := textMember(binding, "type")
-		return kind == "d1_opener"
-	})
 }

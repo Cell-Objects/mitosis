@@ -8,7 +8,6 @@ use cellobjects::js::HttpResponse;
 use cellobjects::js::RequestBody;
 use cellobjects::js::RpcData;
 use cellobjects_engine_wire::conn::Error;
-use cellobjects_engine_wire::conn::Owner;
 use cellobjects_engine_wire::v1;
 use cellobjects_engine_wire::v1::from_engine::Msg as FromMsg;
 use cellobjects_engine_wire::v1::to_engine::Msg as ToMsg;
@@ -16,7 +15,9 @@ use cellobjects_engine_wire::v1::to_engine::Msg as ToMsg;
 use super::calls::Call;
 use super::calls::NotSent;
 use super::Bridge;
+use super::Left;
 use crate::bodies;
+use crate::bodies::Upload;
 use crate::cells::Caller;
 
 const INLINE_BODY: usize = 64 * 1024;
@@ -25,7 +26,7 @@ fn gone() -> anyhow::Error {
     anyhow::anyhow!("the calling Durable Object is stopping")
 }
 
-fn unsent(not_sent: NotSent) -> anyhow::Error {
+pub(super) fn unsent(not_sent: NotSent) -> anyhow::Error {
     match not_sent {
         NotSent::Gone => gone(),
         NotSent::Refused(Error::TooLarge) => {
@@ -35,17 +36,51 @@ fn unsent(not_sent: NotSent) -> anyhow::Error {
     }
 }
 
+async fn withdrawn(
+    caller: &Caller,
+    cancel: &mut Option<tokio::sync::oneshot::Receiver<Withdrawal>>,
+) -> Withdrawal {
+    if let Some(fires) = cancel.as_mut() {
+        let fired = fires.await;
+        *cancel = None;
+        match fired {
+            Ok(Withdrawal::Aborted) => return Withdrawal::Aborted,
+            Ok(Withdrawal::CallerGone) if caller.lane.is_none() => return Withdrawal::CallerGone,
+            Ok(Withdrawal::CallerGone) | Err(_) => {}
+        }
+    }
+    std::future::pending().await
+}
+
+pub(super) async fn unwanted(
+    caller: &Caller,
+    cancel: &mut Option<tokio::sync::oneshot::Receiver<Withdrawal>>,
+    gone: impl Future<Output = ()>,
+) {
+    tokio::select! {
+        _ = withdrawn(caller, cancel) => {}
+        _ = gone => {}
+    }
+}
+
 pub(super) async fn asked(
     bridge: &Bridge,
     caller: &Caller,
     message: v1::FromEngine,
-    cancel: Option<tokio::sync::oneshot::Receiver<Withdrawal>>,
+    upload: Option<Upload>,
+    mut cancel: Option<tokio::sync::oneshot::Receiver<Withdrawal>>,
     closed: impl Future<Output = ()>,
 ) -> Option<Result<v1::ToEngine, anyhow::Error>> {
     let mut gone = std::pin::pin!(caller.gone(closed));
     let mut call = match bridge
         .calls
-        .try_start(&bridge.conn, caller.lane.clone(), message, gone.as_mut())
+        .try_start(
+            &bridge.conn,
+            caller.lane.clone(),
+            message,
+            upload,
+            unwanted(caller, &mut cancel, gone.as_mut()),
+        )
         .await
     {
         Ok(call) => call,
@@ -58,18 +93,29 @@ async fn answered(
     bridge: &Bridge,
     caller: &Caller,
     message: v1::FromEngine,
+    upload: Option<Upload>,
+    left: Option<Left>,
     cancel: &mut Option<tokio::sync::oneshot::Receiver<Withdrawal>>,
     closed: impl Future<Output = ()>,
 ) -> Option<(Result<v1::DoCallReply, anyhow::Error>, bool)> {
     let mut gone = std::pin::pin!(caller.gone(closed));
     let mut call = match bridge
         .calls
-        .try_start(&bridge.conn, caller.lane.clone(), message, gone.as_mut())
+        .try_start(
+            &bridge.conn,
+            caller.lane.clone(),
+            message,
+            upload,
+            unwanted(caller, cancel, gone.as_mut()),
+        )
         .await
     {
         Ok(call) => call,
         Err(not_sent) => return Some((Err(unsent(not_sent)), false)),
     };
+    if let Some(left) = &left {
+        left.sent();
+    }
     let answer = settled_keeping(&mut call, caller, cancel, gone).await?;
     let reply = answer.and_then(|answer| match answer.msg {
         Some(ToMsg::DoCallReply(reply)) => Ok(reply),
@@ -110,28 +156,13 @@ async fn settled_keeping(
     let mut ended = std::pin::pin!(ended);
     let mut told = false;
     loop {
-        let aborted = async {
-            match cancel.as_mut() {
-                Some(cancel) => cancel.await.ok(),
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             biased;
             answer = call.answer() => return answer.ok().map(Ok),
             _ = &mut leaving => {
                 return Some(Err(gone()))
             }
-            fired = aborted => {
-                *cancel = None;
-                match fired {
-                    Some(Withdrawal::Aborted) => call.cancel(Withdrawal::Aborted).await,
-                    Some(Withdrawal::CallerGone) if caller.lane.is_none() => {
-                        call.cancel(Withdrawal::CallerGone).await;
-                    }
-                    Some(Withdrawal::CallerGone) | None => {}
-                }
-            }
+            why = withdrawn(caller, cancel) => call.cancel(why).await,
             _ = &mut ended, if !told => {
                 told = true;
                 call.cancel(Withdrawal::CallerGone).await;
@@ -140,46 +171,35 @@ async fn settled_keeping(
     }
 }
 
-pub(super) fn request_body(
-    bridge: &Bridge,
-    owner: &Owner,
-    body: RequestBody,
-    guard: cellobjects::js::RequestBodyGuard,
-    keep_empty: bool,
-) -> Result<Option<v1::body::Kind>, String> {
-    sized_request_body(bridge, owner, body, guard, keep_empty, None)
+pub(super) fn whole_body(bytes: impl Into<Bytes>) -> (Option<v1::Body>, Option<Upload>) {
+    let bytes = bytes.into();
+    if bytes.len() > INLINE_BODY {
+        return (None, Some(Upload::Whole(bytes)));
+    }
+    let kind = Some(v1::body::Kind::Inline(bytes));
+    (Some(v1::Body { kind }), None)
 }
 
-pub(super) fn sized_request_body(
-    bridge: &Bridge,
-    owner: &Owner,
+pub(super) fn request_body(
     body: RequestBody,
     mut guard: cellobjects::js::RequestBodyGuard,
     keep_empty: bool,
     length: Option<u64>,
-) -> Result<Option<v1::body::Kind>, String> {
-    let chunks = match body {
-        RequestBody::Bytes(bytes) if bytes.is_empty() && !keep_empty => return Ok(None),
-        RequestBody::Bytes(bytes) if bytes.len() <= INLINE_BODY => {
-            return Ok(Some(v1::body::Kind::Inline(bytes)))
+) -> Result<(Option<v1::Body>, Option<Upload>), String> {
+    Ok(match body {
+        RequestBody::Bytes(bytes) if bytes.is_empty() && !keep_empty => (None, None),
+        RequestBody::Bytes(bytes) => whole_body(bytes),
+        RequestBody::Stream(id) => {
+            let chunks = cellobjects::http_streams::take_body_stream(id)?;
+            guard.disarm();
+            (None, Some(Upload::Chunks(chunks, length)))
         }
-        RequestBody::Bytes(bytes) => {
-            let whole: cellobjects::js::HttpChunkStream =
-                Box::pin(futures_util::stream::once(async move { Ok(bytes.to_vec()) }));
-            whole
-        }
-        RequestBody::Stream(id) => cellobjects::http_streams::take_body_stream(id)?,
-    };
-    let handle = bodies::outgoing_sized(&bridge.conn, owner.clone(), &bridge.runtime, chunks, length)
-        .map_err(|failure| failure.to_string())?;
-    guard.disarm();
-    Ok(Some(v1::body::Kind::Stream(handle)))
+    })
 }
 
 pub async fn fetch(bridge: Bridge, request: DoCallReq) {
     let DoCallReq {
         caller,
-        request_id: _,
         cancel,
         deliver_abort_to_handler,
         scope,
@@ -200,29 +220,24 @@ pub async fn fetch(bridge: Bridge, request: DoCallReq) {
     };
     let owner = caller.owner.clone();
     let working = caller.lane.as_ref().map(|lane| lane.work.enter());
-    let body = match request_body(&bridge, &owner, body, body_guard, false) {
+    if let Some(order) = &order {
+        order.wait_to_leave().await;
+    }
+    let (body, upload) = match request_body(body, body_guard, false, None) {
         Ok(body) => body,
         Err(failure) => {
             let _ = reply.send(Err(anyhow::anyhow!("the request body: {failure}")));
             return;
         }
     };
-    let place = order.map(|place| {
-        let named = v1::CallOrder {
-            caller_req_id: owner.req_id,
-            caller_cell: owner.cell.clone(),
-            seq: place.seq(),
-        };
-        bridge.orders.keep(&named, &scope, place);
-        named
-    });
+    let (order, left) = order.map(|place| bridge.orders.keep(&owner, &scope, place)).unzip();
     let message = v1::FromEngine {
         cell: owner.cell.clone(),
         epoch: owner.epoch,
         req_id: owner.req_id,
         msg: Some(FromMsg::DoCall(v1::DoCall {
             ticket: None,
-            scope: scope.clone(),
+            scope,
             name,
             call: Some(v1::do_call::Call::Fetch(v1::DoFetch {
                 head: Some(v1::HttpRequestHead {
@@ -236,19 +251,16 @@ pub async fn fetch(bridge: Bridge, request: DoCallReq) {
                         })
                         .collect(),
                 }),
-                body: body.map(|kind| v1::Body { kind: Some(kind) }),
+                body,
             })),
             deliver_abort_to_handler,
-            order: place.clone(),
+            order,
             parent: None,
         })),
         ..Default::default()
     };
     let (mut cancel, mut reply) = (cancel, reply);
-    let answer = answered(&bridge, &caller, message, &mut cancel, reply.closed()).await;
-    if let Some(place) = &place {
-        drop(bridge.orders.take(place, &scope));
-    }
+    let answer = answered(&bridge, &caller, message, upload, left, &mut cancel, reply.closed()).await;
     drop(working);
     let Some((answer, withdrawn)) = answer else { return };
     let response = answer.and_then(|answer| match (answer.error, answer.result) {
@@ -340,6 +352,7 @@ pub async fn rpc(bridge: Bridge, request: RpcCallReq) {
         method,
         args,
         reply,
+        order,
     } = request;
     let Some(caller) = bridge.requests.get(caller) else {
         let _ = reply.send(Err(anyhow::anyhow!(
@@ -349,17 +362,10 @@ pub async fn rpc(bridge: Bridge, request: RpcCallReq) {
     };
     let owner = caller.owner.clone();
     let working = caller.lane.as_ref().map(|lane| lane.work.enter());
+    order.wait_to_leave().await;
     let json = matches!(args, RpcData::Json(_));
-    let args = match args {
-        RpcData::Json(json) => bodies::RpcValue::Inline(v1::rpc_data::Kind::Json(json)),
-        RpcData::V8(bytes) => match bodies::RpcValue::v8(&bridge.conn, owner.clone(), bytes) {
-            Ok(value) => value,
-            Err(failure) => {
-                let _ = reply.send(Err(anyhow::anyhow!("the RPC arguments: {failure}")));
-                return;
-            }
-        },
-    };
+    let (args, upload) = bodies::rpc_data(args);
+    let (order, left) = bridge.orders.keep(&owner, &scope, order);
     let message = v1::FromEngine {
         cell: owner.cell.clone(),
         epoch: owner.epoch,
@@ -370,12 +376,10 @@ pub async fn rpc(bridge: Bridge, request: RpcCallReq) {
             name,
             call: Some(v1::do_call::Call::Rpc(v1::DoRpc {
                 method,
-                args: Some(v1::RpcData {
-                    kind: Some(args.kind()),
-                }),
+                args: Some(args),
             })),
             deliver_abort_to_handler: false,
-            order: None,
+            order: Some(order),
             parent: None,
         })),
         ..Default::default()
@@ -387,24 +391,22 @@ pub async fn rpc(bridge: Bridge, request: RpcCallReq) {
             &bridge.conn,
             caller.lane.clone(),
             message,
+            upload,
             caller.gone(reply.closed()),
         )
         .await;
     let mut call = match started {
         Ok(call) => call,
         Err(not_sent) => {
-            drop(args);
             drop(working);
             let _ = reply.send(Err(unsent(not_sent)));
             return;
         }
     };
-    let (answered, unwanted) = tokio::sync::oneshot::channel::<()>();
-    args.send(&bridge.runtime, async move {
-        let _ = unwanted.await;
-    });
+    left.sent();
     let answer = settled(&mut call, &caller, None, caller.gone(reply.closed())).await;
-    drop(answered);
+    drop(left);
+    call.stop_upload();
     let Some(answer) = answer else {
         drop(working);
         return;

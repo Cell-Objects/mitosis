@@ -27,7 +27,8 @@ memory: it is **active** while it does work, and **idle** when it waits.
 cellobjects removes an idle cell from memory after `CELLOBJECTS_IDLE_EVICT_S` seconds
 without work, and earlier under memory pressure or at the residency cap.
 Without `CELLOBJECTS_IDLE_EVICT_S`, only pressure or the cap removes an idle
-cell. A cell that keeps its hibernatable WebSocket clients on its node is
+cell, and the instances of [Workflows](services/workflows.md) leave by
+themselves. A cell that keeps its hibernatable WebSocket clients on its node is
 **hibernated**. A cell that no node holds is **inactive**: it is only an
 object in the bucket and costs almost zero. Every cell starts inactive.
 
@@ -77,11 +78,16 @@ When an event sets an alarm before its response boundary, cellobjects does not
 send a successful response until a durable wake entry covers the alarm. A
 later `waitUntil` alarm does not delay the response of another event.
 
-A hibernated cell fires its alarm on the node that owns it. One node holds
-the waker role, and it wakes only the cells whose owner node has stopped.
+A hibernated cell fires its alarm on the node that owns it. The node keeps a
+note of each alarm in a folder of its own in the bucket, and every second it
+opens the cells whose notes are due. When a node stops or dies, the next living
+node by name takes over its notes within seconds. In case that one did not,
+every node looks through all folders once a minute. A node that runs no cells
+(`CELLOBJECTS_MAX_RESIDENT_CELLS=0`) takes over none.
 
 A Durable Object runs one copy of its alarm at a time. A handler that runs
-past `CELLOBJECTS_OPERATION_DEADLINE_MS` is logged (`alarm_running_long`) and
+past `CELLOBJECTS_OPERATION_DEADLINE_MS`, or past `CELLOBJECTS_ALARM_RUN_S` for
+an instance of a workflow, is logged (`alarm_running_long`) and
 is not fired again while it runs. Every copy gets an answer: one that outlives
 `CELLOBJECTS_HANDLER_BUDGET_S` is aborted again at each deadline, and one
 deadline later the node settles it as failed and retries the alarm
@@ -95,8 +101,9 @@ alarms run, with counts since the process started:
 - `single_flight=held`: no copy ever started beside a running copy of the same
   object that nothing had told to stop. `BROKEN`: at least one did, and each
   such start is an `alarm_second_copy` error that names the object.
-- `answer_lost`: copies the node had to settle itself. `longest_stop_ms`: the
-  longest a stopped copy ran on after its stop.
+- `counts={...}` has the totals. `AnswerLost` in it: copies the node had to
+  settle itself. `LongestStopMs`: the longest a stopped copy ran on after its
+  stop.
 - `alarm_copy_beside_stopping` and `alarm_stopped_copy_ended` lines show a copy
   that a reset or a drain stopped. `RUST_LOG=info,cellobjects::alarm_ledger=debug`
   logs the start and end of every copy.
@@ -127,7 +134,6 @@ alarms run, with counts since the process started:
 - [Add nodes](#add-nodes)
 - [Feed an autoscaler](#feed-an-autoscaler)
 - [Shut down and roll out a node](#shut-down-and-roll-out-a-node)
-- [Upgrade notes](#upgrade-notes)
 - [Diagnose a fleet](#diagnose-a-fleet)
 - [List Durable Objects](#list-durable-objects)
 - [Hot-cell overload](#hot-cell-overload)
@@ -137,10 +143,8 @@ alarms run, with counts since the process started:
 - [What cellobjects guarantees](guarantees.md)
 - [Limitations](limitations.md)
 - [Security](security.md)
-- [Telemetry](telemetry.md)
 - [Testing](testing.md)
 - [WebAssembly](wasm.md)
-- [Python Workers](services/workers.md#python-workers)
 
 ## Services
 
@@ -157,8 +161,8 @@ the Cloudflare service.
 - [Workflows](services/workflows.md)
 - [Cron Triggers](services/cron-triggers.md)
 - [Static assets](services/static-assets.md)
+- [Service bindings](services/service-bindings.md)
 - [Dynamic Workers](services/dynamic-workers.md)
-- [Containers](services/containers.md)
 
 ## Install
 
@@ -263,32 +267,148 @@ not build leaves the current one serving, and the node reports the error
 in its log and in the `/reload` response.
 
 An inactive Durable Object runs the new deployment at its next activation.
-A resident one moves when no request, alarm handler, or regular WebSocket
-is active, and it keeps its storage and its hibernatable WebSockets. A
-request that arrives during the move waits for the new code. An outbound
-call from a request that already runs in the object does not wait, so that
-request can finish on the old code. After
-`CELLOBJECTS_DEPLOY_MAX_AGE_S` seconds (default 60; 0 forces at once), cellobjects
-forces the move: it cancels the running work and closes regular WebSockets
-with code 1012, as Cloudflare does. During the move, a request on one
-deployment can call a Durable Object on the other, so two adjacent
-versions must accept each other's calls. `/state` reports the deployment
+A resident one moves at the first moment when no request, alarm handler, or
+regular WebSocket is active, and it keeps its storage and its hibernatable
+WebSockets. Until then it goes on with the old code, and new requests still
+enter it. After `CELLOBJECTS_DEPLOY_MAX_AGE_S` seconds (default 60; 0 forces
+at once), cellobjects forces the move: it cancels the running work and closes
+regular WebSockets with code 1012, as Cloudflare does. In the last 10 seconds
+before that (or the last sixth, if the time is set shorter than a minute) no
+new request enters the object, so that none is cancelled that has just
+begun. A request that arrives then, or during the move itself, waits for the
+new code. An outbound call from a request that already runs in the object
+does not wait, so that request can finish on the old code.
+
+So an object that is never quiet, because its requests overlap or a regular
+WebSocket stays open, goes on with the old code for 50 to 60 seconds. The time
+counts from the first deployment that the object missed. Another deployment
+does not begin it again. A node forces 128 objects at a time
+(`CELLOBJECTS_RELEASES`). If more are never quiet, the others have to wait for
+their turn, with the old code and an open door, and are then cancelled without
+those last 10 seconds.
+
+Until every object has moved, a request on the new deployment can call a
+Durable Object on the old one, and the other way round. So each version must
+accept the calls of the version before it, and if you deploy several times
+within a minute, of all versions of that minute. `/state` reports the deployment
 of each resident object.
+
+### An application of several scripts
+
+An application can have several scripts, each with its own Wrangler project.
+One of them is the **primary** script: visitors reach it.
+`deploy/current.json` names all of them, and each command below changes it
+with one write, so an application is never half deployed.
+
+A node runs all of them, also one that no other script binds: its queue and
+the alarms of its objects work. The scripts call each other through
+[service bindings](services/service-bindings.md).
+
+A script that another one uses goes first. For `api`, which visitors reach,
+and `mailer` beside it:
+
+```sh
+cellobjects deploy mailer --bucket "$CELLOBJECTS_BUCKET"
+cellobjects deploy api --primary --bucket "$CELLOBJECTS_BUCKET"
+```
+
+`mailer` is the first script in the bucket, so it is the primary one until
+the second command. After that, deploy either of them in any order, without
+`--primary`:
+
+| command | the application afterwards |
+| --- | --- |
+| `deploy`, a name it has | That script is new. The primary script stays |
+| `deploy`, a new name | One script more. The primary script stays |
+| `deploy --primary` | The script is the primary one. The one before stays, as an ordinary script |
+| `deploy --rename OLD` | `OLD` has this name now, and keeps its place and all it stored |
+| `deploy --replace OLD` | The script takes the place of `OLD`, which leaves |
+| `delete NAME` | `NAME` leaves |
+
+A deploy is refused if the scripts cannot be one application: a script binds one
+that is not there, two of them export a Durable Object class of one name, two
+have a workflow of one name, two consume one queue, or a script that is not the
+primary one has cron triggers. It is refused too if a class of the deployed script
+cannot name an object (letters, digits, `_` and `$`, at most 190 bytes), or if a D1
+database without a `database_id` has the name that is the id of another one. With
+`--app` it is refused if a shared node (`--dedicated-apps`) does not run it yet: several
+scripts, Workflows, Worker Loaders or cron triggers.
+
+Where the bucket has only applications of a shared node, a deploy without `--app` stops
+and names them. `--primary` says that it is to be the fleet's own application beside them.
+A script of that one and an application of a shared node cannot have one name, because
+their Durable Objects would be the same ones. A deploy never makes two of one name: it
+refuses the second one, and says which `deploy/current.json` to delete if the first one is
+given up. It never stops one that is there already: it warns, and goes on.
+
+A deploy of one script makes a new version of the whole application. The
+objects of the other scripts move to it too, as described above: each at its
+first quiet moment, and a visitor waits only while the object starts again,
+or in the last seconds before the move is forced.
+
+**A new name.** After a change of `name` in the Wrangler configuration, say which
+script it was, once:
+
+```sh
+cellobjects deploy chat --rename lobby --bucket "$CELLOBJECTS_BUCKET"
+```
+
+`chat` goes on with everything that `lobby` had: its Durable Objects, their alarms
+and open WebSockets, its workflows, its schedule and its unfinished R2 uploads.
+What `lobby` stored stays under the word `lobby`, so three rules follow:
+
+- No other script can have the name `lobby` from now on. Only `chat` can take it
+  back, with `--rename chat`.
+- A script that left with `delete` or `--replace` keeps its name in the same way: no
+  renamed script can take it.
+- A service binding to `lobby` still finds `chat`. See
+  [service bindings](services/service-bindings.md#a-script-gets-a-new-name).
+
+Without `--rename`, the deploy is refused if the two have an object class, a
+workflow, a queue or cron triggers in common. Otherwise it adds a second script.
+
+Everyone who deploys this application needs a `cellobjects` that knows `--rename`.
+An older one refuses to deploy `chat`: "named deployment pointer
+deploy/chat/current.json does not identify script". It can still deploy another
+script, and then that one is alone in the application. The nodes that run `chat`
+refuse this, log `deployment_adoption_failed` with the repair, and go on; a node that
+starts then, or that has not seen the rename yet, takes it. The repair is to deploy
+the script once under its first name, `lobby`, and then to rename it again. An older
+node refuses the application after a rename.
+Before you go back to an older version, give each script its first name again.
+
+`deploy --replace OLD` is for another script in the place of `OLD`: it starts empty,
+and what `OLD` stored stays in the bucket. While another script binds `OLD`, `OLD`
+cannot leave: deploy that one without the binding first. If you meant `--rename`,
+put the old one back with `deploy lobby --replace chat`. Its objects are there again,
+but it can never be called `chat`, because `chat` counts as a script that left; any
+other new name is free.
+
+**A delete.** Nothing the script stored is deleted. Its objects and its
+workflows wait in the bucket, and go on when a script of that name is
+deployed again. A queue that no script consumes keeps its messages for four
+days. The primary script cannot be deleted: another one has to take
+its place first. Nor can a script that another one binds.
 
 ## Develop an application locally
 
 ```sh
-cellobjects dev [PROJECT_DIR_OR_CONFIG]
+cellobjects dev [PROJECT_DIR_OR_CONFIG ...]
 ```
 
 The command starts a local object store, deploys the application, and runs
 one node. It does not need Docker or a cloud bucket. The Worker listener
 is `http://127.0.0.1:9876` by default.
 
+An application of several scripts is started with the project of each, for
+example `cellobjects dev api mailer`. The first is the one that visitors reach,
+and its folder has the local state. A change in any of them builds and restarts
+the application.
+
 | flag | effect |
 | --- | --- |
 | `--port PORT` | The Worker listener port |
-| `--host ADDR` | The Worker listener interface. The operator listener stays on loopback |
+| `--host ADDR` | The Worker listener interface. The operator listener stays on loopback. The node believes forwarded headers here ([security](security.md#say-whether-a-proxy-stands-in-front)) |
 | `--logs` | Show the node warning and information logs |
 | `--clean` | Delete `.cellobjects/dev` before the start |
 | `--watch-ignore GLOB` | Ignore one more project-relative glob. Repeatable. Not valid with `--no-watch` |
@@ -306,7 +426,10 @@ value and variable references are not supported. In `.env` files, the
 command skips, with a warning, an entry that is not a valid binding name
 or that collides with another binding; in `.dev.vars` such an entry stops
 the build. `cellobjects deploy` does not read these files. Add `.dev.vars`,
-`.env`, `.env.local`, and `.cellobjects/` to `.gitignore`.
+`.env`, and `.env.local` to `.gitignore`. `.cellobjects`, where the command keeps
+a copy of the values, needs no line there: the command puts a `.gitignore` of its
+own into it, so git leaves it out. (Git goes on with a file that was committed
+before; `git rm -r --cached .cellobjects` takes it out.)
 
 The command keeps the local state in `.cellobjects/dev`, across restarts and
 configuration changes. cellobjects does not migrate stored state, so a stored
@@ -314,14 +437,23 @@ value from an earlier configuration can make the application fail with an
 error that looks unrelated. Use `--clean` to start from an empty state.
 `--clean` deletes nothing else under `.cellobjects`.
 
+The state is always in the project itself: the command does not start while
+`.cellobjects` is a symbolic link or has one in it, because a project that you
+got from somebody else could otherwise write to your files through it. The state
+directory is open to your user alone, as the values of `.dev.vars` are in it.
+
 The command watches the project directory and rebuilds on a source,
 configuration, or dotenv change. The current application serves during the
 build, and a failed build does not replace it. The watcher ignores
-`.cellobjects`, `.git`, `.wrangler`, `node_modules`, and `target` at each depth,
-and it does not watch files outside the project.
+`.cellobjects`, `.git`, `.wrangler`, `node_modules`, and `target` at each depth.
+It follows a symbolic link that stands in the project, as the bundler does, and
+watches no other file outside the project.
 
 The local object store is not available to a fleet node or an operator
-subcommand; they need a supported cloud bucket.
+subcommand; they need a supported cloud bucket. The node's operator listener asks
+for a token that is new in each run, because a website in your browser can send
+requests to your computer too. To use the listener yourself, set
+`CELLOBJECTS_OPERATOR_TOKEN` before you start the command.
 
 ## Operate D1, KV, and R2
 
@@ -364,6 +496,14 @@ key and `--json` for one JSON object per key.
 Every cellobjects command writes data to stdout and messages to stderr. A closed
 stdout pipe is a successful stop.
 
+A key, a name or a value may hold characters that a terminal obeys, such as a line
+break, a tab or a colour code. The commands print those as escapes (`\n`, `\x1b`), on
+a terminal and in a pipe alike, so one key is one line. The same goes for the marks
+that set the direction of a text, U+200E and U+200F among them, which names in
+Hebrew and Arabic may have. A script that needs the exact bytes takes `--json`;
+`kv get`, `r2 get` and `kv bulk get` print them as they are. The `--after KEY` of a
+listing is quoted for bash and zsh where it has to be, so it can be pasted.
+
 ## Start a node
 
 For local development, the default listener is sufficient:
@@ -395,9 +535,12 @@ A node measures its lease on two clocks of the kernel, `CLOCK_BOOTTIME` and
 `CLOCK_MONOTONIC_RAW`, and does not start on Linux without them. If a container
 refuses them, allow `clock_gettime` in its seccomp profile. gVisor answers the
 second one with the clock that the time service corrects, and the node cannot
-tell: do not run a fleet of more than one node inside it. A node whose counter
-the kernel calibrated wrongly by more than 0.25% gives its cells away after 15
-minutes, and its log says `fleet_clock_drift`.
+tell: do not run a fleet of more than one node inside it.
+
+The nodes also vote on the time of day, for the alarms. When their clocks are
+more than 100 ms apart at the start, the log says `fleet_clock_rough`. A node
+that gets no vote for more than a minute counts on by itself, and its log says
+`fleet_clock_alone`.
 
 ## Add nodes
 
@@ -421,9 +564,10 @@ VM from a memory snapshot either: start it afresh. A copy or a restore that
 the node notices starts as a new disk, sets the old fragments aside in
 `peerlog-of-<old id>`, and logs an Error that says how to go back.
 
-Peer traffic has no TLS and cell fetch and RPC traffic is not signed, and
-the internal listener has an unauthenticated operator API unless
-`CELLOBJECTS_OPERATOR_TOKEN` is set. Put the
+Peer traffic has no TLS. A call between nodes (cell fetch, RPC, WebSocket) is
+signed for the node it goes to, but not for which cell it names or what it
+carries, and its answer is not signed. The internal listener has an
+unauthenticated operator API unless `CELLOBJECTS_OPERATOR_TOKEN` is set. Put the
 advertised addresses on a trusted private network or an encrypted overlay
 such as WireGuard or Tailscale, and never expose the internal listener to
 the internet. See [security](security.md).
@@ -454,7 +598,7 @@ with code 1012 so that the clients reconnect. A fleet without
 `CELLOBJECTS_IDLE_EVICT_S` therefore balances only the cells that hibernate on
 their own. A draining node and a node with a cold-activation backlog
 (`restoring`) receive no cells. Nothing moves while a node reports a lease
-without a weight, so a rolling upgrade to this version completes first.
+without a weight.
 `POST /rebalance/pause` on any node pauses balancing for the fleet, and
 `POST /rebalance/resume` on the same node resumes it.
 
@@ -485,7 +629,7 @@ values are sampled every second.
 | `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
-| `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
+| `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`; under `cells`, `.runtime` is the pool of D1, KV and queues, which no script shares): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
 
 A `live_empty` count that persists for more than 30 seconds means that
 isolate maintenance does not run. A persistent `retiring` count means that
@@ -498,7 +642,12 @@ fleet leaves the cells dormant on the survivors, and each later activation
 must shed a resident cell.
 
 `/.well-known/cellobjects/health` on the public listener is a boolean. It
-reports 503 during a drain and before a joining node settles.
+reports 503 during a drain and before a joining node settles. In an engine pool
+it also answers for the application that the request's host names. One that
+sleeps is well when the node can start it: the check starts nothing and reads
+nothing from the bucket. So an application that was never deployed is called
+well, and its visitors get 503. One whose last deployment failed is ill until
+another one is published.
 
 ## Shut down and roll out a node
 
@@ -527,7 +676,8 @@ rejects the removed `CELLOBJECTS_SHUTDOWN_DRAIN_MS` and
 
 Under systemd, also set `OOMPolicy=continue`: without it systemd stops the
 whole node when memory runs out and Linux kills one engine
-([The supervisor](guarantees.md#the-supervisor)).
+([The supervisor](guarantees.md#the-supervisor)). If several nodes share a
+server, give each unit a `MemoryMax=` of its own ([Memory](limitations.md#memory)).
 
 Concurrent stops do not flood the survivors: a draining node claims a
 fleet drain token, so nodes hand off one at a time. A node that cannot
@@ -553,7 +703,10 @@ service operation. A WebSocket client must reconnect.
 To roll out a new version, use the rolling update of your orchestrator:
 stop each node with SIGTERM, wait for its replacement to report healthy,
 and then move to the next node. cellobjects paces the handoffs and readiness
-itself.
+itself. Update the nodes first, and then the `cellobjects` program on the
+computers that you work from: `cellobjects d1`, `kv` and `queue` take a result
+only from a node that signed it, which nodes from before 26 December 2026 do
+not do. The command then says so, and may have run all the same.
 
 A node is two programs of one build: the node and `cellobjects-engine`, which
 runs the applications. Put both in place by a rename (write the new file
@@ -573,40 +726,6 @@ stopped database first. If an upload fails, the next process uses normal
 recovery. The internal operator API is alpha and can change in any
 release, so keep operator tooling and cellobjects releases together.
 
-## Upgrade notes
-
-- **v0.1.0 to v0.2.0: stop all.** Stop every v0.1.0 node, then start
-  v0.2.0. The two versions use different peer addresses and data formats,
-  so a fleet must not mix them.
-- **v0.2.1 to v0.3.0: rolling.** The default durability changes from
-  `bucket` to `fleet`. Do not start a v0.2.x binary after a node runs
-  v0.3.0 unless its shutdown log contains
-  `node-log close: sealed epoch`. Otherwise, the downgrade can lose
-  acknowledged writes.
-- **v0.3.0 to v0.4.0: stop all.** The peer protocol changes, and a v0.3.0
-  node cannot read new large KV values, so a mixed fleet can make
-  committed KV values unavailable.
-- **v0.4.0 to v0.4.1: rolling.** Paged restore starts one lease lifetime
-  after the last v0.4.0 node stops. Do not start a v0.4.0 binary after
-  that: it cannot restore a paged cell.
-- **v0.5.1 to v0.6.0: stop all with `fleet` durability.** A v0.6.0 node
-  refuses to start against a v0.5.1 follower. A `bucket` durability fleet
-  can roll.
-- **v0.6.0 to v0.6.1: rolling.** Until every node runs v0.6.1, do not set
-  `CELLOBJECTS_LTX_RETENTION_SECS`, do not deploy a Python Worker, and do not
-  raise `CELLOBJECTS_MAX_ASSET_FILE_BYTES` above 25 MiB. A rollback to v0.6.0
-  can roll after you unset `CELLOBJECTS_LTX_RETENTION_SECS` on every node.
-- **v0.6.1 to v0.6.2: rolling.** Until every node runs v0.6.2, a handler
-  failure on the owner of a forwarded Durable Object fetch can reach the
-  caller as a 500 response. A v0.6.2 pair rejects the caller's `stub.fetch()`
-  instead, as a local owner does. A rollback to v0.6.1 can also roll.
-- **v0.6.2 to v0.6.3: rolling.** A v0.6.3 node no longer trusts the
-  emSign ECC Root CA - G3 certificate or the eight compromised eMudhra
-  intermediate CA certificates for outbound TLS, so upgrade each node
-  promptly. Until every node runs v0.6.3, a v0.6.2 node can still acquire a
-  cell whose ownership record was lost and start the cell with an empty
-  database. A rollback to v0.6.2 can also roll.
-
 ## Diagnose a fleet
 
 `cellobjects diagnose` reads the node leases and probes each live peer. It does
@@ -624,6 +743,46 @@ The report shows expired leases, bad advertised addresses, unreachable
 peers, authentication failures, and protocol mismatches. Each node line
 shows `restoring`, the cold activations in progress. During a rolling
 update, wait for `restoring=0` on every node before you restart the next.
+
+### Find the reason of a failed request
+
+A visitor whose request failed reads `Worker failed (request_id 5f0c…)` and no
+reason. Take the 32 digits and look for them in the logs of the nodes:
+
+```sh
+journalctl -u cellobjects -o cat | grep 5f0c2f6a8b1e4d7793a0c5e2d4b81f60
+```
+
+The line has the error's words behind `error=`, on one line whatever is in them:
+a line break is written `\n`. It is a warning, so it is missing with `RUST_LOG=error`,
+and also when the log's reader is so slow that the node drops lines. The same
+`request_id` is in the trace, if it is on. `cellobjects dev` shows the words in the
+browser.
+
+What a Worker writes with `console.log` may have several lines, such as a stack
+trace or printed JSON. All but the first begin with a tab, so a line that begins at
+the left edge is the node's own. This joins them again, one record a line:
+
+```sh
+journalctl -u cellobjects -o cat | sed -z 's/\n\t/\\n/g' | grep -E 'cell_console: ((app|engine)="[^"]*" )*ERROR'
+```
+
+In a node with several applications or scripts the text is already on one line. The
+script stands at its end. The application stands before the text.
+
+In a node with several applications every line says whose it is, as soon as the node
+knows its applications: `app="alpha"`, or `engine="shard.one"` for an engine that
+several of them share, or `app=""` for what is nobody's, such as the node's lease.
+It is the first name in the line, and what an application or a foreign server wrote
+comes after it. So this finds the lines of one application, and `app=""` those of
+nobody:
+
+```sh
+journalctl -u cellobjects -o cat | grep '^[^"]* app="alpha"'
+```
+
+What an engine says of an object that it may not have is a line of that engine, and
+the object stands behind `claimed=`.
 
 ## List Durable Objects
 
@@ -703,8 +862,7 @@ each time.
 **What it leaves behind.** Its data stays where it was, in the last epoch that
 ran. Each try raises the epoch in the ownership record, `cells/<cell>/own.json`,
 and stores nothing else. Nodes built before 2026-12-15 also stored a whole copy
-of the object's database at each try, under `cells/<cell>/ltx/e<epoch>/` (ledger
-27.9).
+of the object's database at each try, under `cells/<cell>/ltx/e<epoch>/`.
 
 **How to get it back.** Deploy a version that has the class again. The object
 starts with the data it had.
@@ -718,13 +876,16 @@ open without them.
 
 ## Hot-cell overload
 
-cellobjects admits at most 64 concurrent fetch events for one Durable Object
+cellobjects admits at most 64 unanswered requests at once for one Durable Object
 (`CELLOBJECTS_MAX_CELL_REQUESTS`). A Queue broker admits 256 concurrent producer
 calls, commits at most 64 in one transaction, and overlaps up to four
 transactions.
 
-Over the limit, cellobjects returns `503` with `Retry-After: 1` and
-`X-CellObjects-Overload: cell`, and does not start the event. The Queue response
+Over the limit, cellobjects does not start the event. The Worker's call gets a
+`503` with `Retry-After: 1` and `X-CellObjects-Overload: cell`. If the Worker
+passes that on, or does not catch the error, the visitor gets the same as a
+`429`: one object is full, and not the node, which a proxy would leave alone for
+a while after a `503`. The Queue response
 body is `{"error":"cell admission refused"}`, and a caught Queue producer
 error contains `cell overload: admission refused`. A load generator must
 count these responses as rejected work. cellobjects logs `cell_overload_refused`
@@ -752,15 +913,17 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLOBJECTS_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
 | `CELLOBJECTS_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLOBJECTS_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |
 | `CELLOBJECTS_OPERATOR_TOKEN` | A bearer token every internal-listener route requires, the same on every node and every operator command (unset: the listener is open; empty: the node refuses to start). See [security](security.md#require-an-operator-token) |
+| `CELLOBJECTS_EGRESS` | Where an application may connect to. `public` (default): public addresses only, and of the machine's own only its websites. `open`: everything that the server can reach but the node's own internal listener, and `fetch()` uses `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. `cellobjects dev` is `open` unless you set this, in the environment or in the settings file. See [security](security.md#where-an-application-may-connect-to) |
+| `CELLOBJECTS_EGRESS_ALLOW` | Exceptions to `public`, separated by commas, each host as the application writes it: `localhost:5432` for a database on the same machine, `10.0.0.5:5432` for one on the private network, `10.0.0.0/8` for a whole network, `mail.example.com:25` for `connect()` to a mail server |
 | `CELLOBJECTS_NODE` | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..` |
 | `CELLOBJECTS_WATCH` | The local work directory for SQLite and replication |
 | `CELLOBJECTS_ESBUILD` | The path of the esbuild executable |
 | `CELLOBJECTS_ACTIVATIONS` | Concurrent cold-cell activations (default: 8 per CPU, at least 16, at most 128) |
 | `CELLOBJECTS_DEPLOY_POLL_S` | The deployment pointer poll interval in seconds (default: 30) |
-| `CELLOBJECTS_DEPLOY_MAX_AGE_S` | Seconds before cellobjects forces a resident Durable Object onto a new deployment (default: 60; 0 forces at once) |
+| `CELLOBJECTS_DEPLOY_MAX_AGE_S` | Seconds before cellobjects forces a resident Durable Object onto a new deployment (default: 60; 0 forces at once). A busy object lets no new request in for the last 10 of them, or the last sixth if that is shorter |
 | `CELLOBJECTS_OPERATION_DEADLINE_MS` | The deadline for a non-restore operation (default: 15000) |
 | `CELLOBJECTS_ALARM_SUMMARY_S` | How often, at most, a node logs its `alarm_summary` line while alarms run (default: 3600) |
-| `CELLOBJECTS_MAX_CELL_REQUESTS` | Concurrent fetch events for one Durable Object (default: 64) |
+| `CELLOBJECTS_MAX_CELL_REQUESTS` | Requests that one Durable Object has not answered yet, at once (default: 64) |
 | `CELLOBJECTS_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
 | `CELLOBJECTS_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLOBJECTS_IDLE_EVICT_S` | Seconds after which an idle cell leaves memory and hibernates (unset: only pressure or the residency cap removes an idle cell) |
@@ -771,14 +934,14 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLOBJECTS_LOG_PIPELINE` | Fleet log rounds in flight (default: 4) |
 | `CELLOBJECTS_LOG_HEDGE_MS` | The wait before a second copy of a slow log append. The default is adaptive: 4 times the slowest recent append, at least 250 ms. `0` disables the copy |
 | `CELLOBJECTS_LTX_TRUNCATE_PAGES` | The WAL size, in pages, at which cellobjects truncates the WAL at the next checkpoint (default: 128, 512 KiB). A database larger than 4 MiB waits until the WAL is larger than the database. `0` disables it |
-| `CELLOBJECTS_LTX_COMPACTION` | `1` (default) creates additive L1 objects, so a takeover reads tens of objects instead of thousands. Set `0` on every node of a mixed fleet until all nodes read v0.5.2 block objects |
+| `CELLOBJECTS_LTX_COMPACTION` | `1` (default) creates additive L1 objects, so a takeover reads tens of objects instead of thousands. `0` turns it off |
 | `CELLOBJECTS_LTX_COMPACTION_MIN_TXIDS` | The TXID distance that queues an L1 compaction (default: 256) |
 | `CELLOBJECTS_LTX_COMPACTIONS` | Concurrent L1 compactions per node (default: 2) |
-| `CELLOBJECTS_LTX_PAGED` | `1` (default): a takeover of a chain of at least `CELLOBJECTS_LTX_PAGED_MIN_MB` reads pages from the bucket on first use instead of a full download. Until the background fill completes, a page fault blocks the cell's isolate, so a large query can take minutes. Set `0` to download every chain. Set `0` on every node of a mixed fleet with a node before v0.4.1, which permanently refuses a paged cell. The `paged_gate` log event reports when paging turns on or off |
+| `CELLOBJECTS_LTX_PAGED` | `1` (default): a takeover of a chain of at least `CELLOBJECTS_LTX_PAGED_MIN_MB` reads pages from the bucket on first use instead of a full download. Until the background fill completes, a page fault blocks the cell's isolate, so a large query can take minutes. Set `0` to download every chain |
 | `CELLOBJECTS_LTX_PAGED_MIN_MB` | The chain size, in MiB, from which a restore pages (default: 256; `0` pages every chain) |
 | `CELLOBJECTS_LTX_HYDRATE_MBPS` | The background fill rate of a paged cell, in MiB per second, one cell at a time per node (default: 16; `0` keeps the cell sparse) |
 | `CELLOBJECTS_LTX_DURABILITY_TIMEOUT_SECS` | The budget for one durability proof, and for the final snapshot of a handoff (default: 10). A queued write waits at most six budgets. A slow store can need more |
-| `CELLOBJECTS_TOKIO_THREADS` | The engine's worker threads (default: the CPU count, plus the most isolates one Worker may have but not over 64, so that requests that never end leave some). The `host_runtime` log event at startup reports `worker_count` |
+| `CELLOBJECTS_TOKIO_THREADS` | The engine's worker threads (default: the CPU count, plus the most isolates one Worker may have but not over 64, so that requests that never end leave some). |
 | `RUST_LOG` | The runtime log filter |
 
 An L1 compaction merges at most 256 source objects within a 64 MiB buffer.
@@ -792,14 +955,14 @@ empty value or the former default:
 | --- | --- |
 | `CELLOBJECTS_OUTPUT_GATE` | cellobjects always waits for the durability proof before it acknowledges a write |
 | `CELLOBJECTS_SHUTDOWN_DRAIN_MS`, `CELLOBJECTS_DRAIN_TOKEN_WAIT_MS` | Rejected at startup. Use `CELLOBJECTS_SHUTDOWN_TOTAL_MS` |
-| `CELLOBJECTS_OTEL_SINK` | Set `CELLOBJECTS_OTEL=1` for the fleet bucket or set `CELLOBJECTS_OTEL` to the collector base URL for OTLP |
+| `CELLOBJECTS_OTEL_SINK` | Remove it. This version sends no telemetry, and a node with `CELLOBJECTS_OTEL` set to anything but `0` does not start |
 | `CELLOBJECTS_AI_BINDING`, `CELLOBJECTS_AI_URL` | The AI adapter is removed. Call the provider from application code and remove the AI binding |
-| `CELLOBJECTS_CLOUD_RESTART_ON_DEPLOY` | A managed deployment adopts the new code in place. Credential rotation can still restart the process |
+| `CELLOBJECTS_CLOUD_RESTART_ON_DEPLOY` | Remove it. A node takes up a new deployment without a restart |
 | `CELLOBJECTS_STORAGE_PROBE` | A node always checks the storage contract. A violation prevents startup; an ambiguous transport error produces a warning |
 | `CELLOBJECTS_EVICTIONS` | A node runs at most four concurrent evictions |
 | `CELLOBJECTS_LOG_CAPTURE_WORKERS` | A node uses at most eight log capture workers |
 | `CELLOBJECTS_REBALANCE_BATCH_CELLS` | A balancing batch moves at most 32 idle cells |
-| `CELLOBJECTS_PRESENCE_SHADOW` | A managed node sends its serving status and owned-cell count. Use `cellobjects diagnose --read-only` to check leases |
+| `CELLOBJECTS_PRESENCE_SHADOW` | Remove it. `cellobjects diagnose --read-only` shows the leases |
 | `CELLOBJECTS_LOG_BUNDLE` | Fleet durability always bundles uploads |
 | `CELLOBJECTS_QUEUE_PRODUCER_GROUP_MS` | A Queue owner groups producer calls with a 4 ms timer |
 | `CELLOBJECTS_LOG_GROUP_COMMIT_MS` | A node waits 1 ms before a fleet log capture when Queue writes are pending |

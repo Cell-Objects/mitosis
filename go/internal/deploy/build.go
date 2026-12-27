@@ -12,6 +12,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/fleetjson"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/protocol"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/config"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
 )
 
@@ -48,7 +49,7 @@ func (d Deployer) warn(line string) {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	_, _ = io.WriteString(stderr, line+"\n")
+	_, _ = io.WriteString(stderr, shown.Line(line)+"\n")
 }
 
 type Built struct {
@@ -62,6 +63,7 @@ type Built struct {
 	Images       []string
 	FenceImage   *string
 	UploadImages bool
+	Place        Place
 }
 
 func (d Deployer) Build(ctx context.Context, options Options) (*Built, error) {
@@ -69,7 +71,7 @@ func (d Deployer) Build(ctx context.Context, options Options) (*Built, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := project.runnable(); err != nil {
+	if err := protocol.ValidateRequiredFeatures(requiredFeatures(project, false)); err != nil {
 		if trace.CLI.On() {
 			trace.CLI.Event(ctx, "deploy.refused", slog.String("reason", "not run by this build"), trace.Err(err))
 		}
@@ -167,6 +169,7 @@ func (d Deployer) assemble(ctx context.Context, project *project, root string, o
 		Images:       images,
 		FenceImage:   fence,
 		UploadImages: !options.LocalImages,
+		Place:        options.Place,
 	}, nil
 }
 
@@ -244,9 +247,9 @@ func requiredFeatures(project *project, hasWasm bool) []string {
 		{project.hasKV, protocol.FeatureKVV1},
 		{project.hasQueues, protocol.FeatureQueuesV1},
 		{project.hasR2, protocol.FeatureR2V1},
-		{needsR2Remote(project.metadata), protocol.FeatureR2RemoteBucketsV1},
-		{needsD1Open(project.metadata), protocol.FeatureD1OpenV1},
-		{needsR2RemoteOpen(project.metadata), protocol.FeatureR2RemoteOpenV1},
+		{declares(project.metadata, protocol.BindingR2RemoteBucket), protocol.FeatureR2RemoteBucketsV1},
+		{declares(project.metadata, protocol.BindingD1Opener), protocol.FeatureD1OpenV1},
+		{declares(project.metadata, protocol.BindingR2RemoteOpener), protocol.FeatureR2RemoteOpenV1},
 		{slices.Contains(flags, any("sqlite_vec")), protocol.FeatureSqliteVecV1},
 		{hasWasm, protocol.FeatureWasmV1},
 		{project.python != nil, protocol.FeaturePythonWorkersV1},

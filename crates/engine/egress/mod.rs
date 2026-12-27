@@ -7,6 +7,7 @@ mod kv;
 pub mod queue;
 mod r2;
 mod service;
+mod tcp;
 mod ws_connect;
 
 use std::collections::HashMap;
@@ -25,10 +26,13 @@ use cellobjects::host_channels::GateReq;
 use cellobjects::host_channels::KvBlobReq;
 use cellobjects::host_channels::R2Req;
 use cellobjects::host_channels::RpcCallReq;
+use cellobjects::host_channels::TcpConnectReq;
 use cellobjects::js::CallOrder;
 use cellobjects::js::DoCallReq;
+use cellobjects::js::Way;
 use cellobjects_engine_wire::conn::Conn;
 use cellobjects_engine_wire::conn::EngineSide;
+use cellobjects_engine_wire::conn::Owner;
 use cellobjects_engine_wire::v1;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -51,6 +55,7 @@ pub struct Channels {
     r2: UnboundedReceiver<R2Req>,
     facet: UnboundedReceiver<FacetReq>,
     ws_connect: UnboundedReceiver<cellobjects::ws_registry::OutboundWsReq>,
+    tcp: UnboundedReceiver<TcpConnectReq>,
 }
 
 pub fn install() -> Channels {
@@ -82,6 +87,8 @@ pub fn install() -> Channels {
     cellobjects::host_channels::set_facet_tx(facet_tx);
     let (ws_connect_tx, ws_connect) = tokio::sync::mpsc::unbounded_channel();
     cellobjects::host_channels::set_outbound_ws_tx(ws_connect_tx);
+    let (tcp_tx, tcp) = tokio::sync::mpsc::unbounded_channel();
+    cellobjects::host_channels::set_tcp_tx(tcp_tx);
     Channels {
         gate,
         do_call,
@@ -95,6 +102,7 @@ pub fn install() -> Channels {
         r2,
         facet,
         ws_connect,
+        tcp,
     }
 }
 
@@ -106,6 +114,7 @@ pub struct Bridge {
     pub orders: Arc<Orders>,
     pub calls: Arc<Calls>,
     pub sockets: Arc<crate::websockets::Sockets>,
+    pub cells: Arc<crate::cells::Cells>,
 }
 
 impl Channels {
@@ -123,11 +132,13 @@ impl Channels {
             mut r2,
             facet: mut facets,
             mut ws_connect,
+            mut tcp,
         } = self;
         let runtime = bridge.runtime.clone();
+        let on = bridge.clone();
         runtime.spawn(async move {
             while let Some(request) = facets.recv().await {
-                facet::refuse(request);
+                on.runtime.spawn(facet::ask(on.clone(), request));
             }
         });
         let on = bridge.clone();
@@ -147,21 +158,21 @@ impl Channels {
         let on = bridge.clone();
         runtime.spawn(async move {
             while let Some(request) = svc_call.recv().await {
-                crate::trace::js("svc_call", request.caller, &[("script", &request.script), ("method", &request.method), ("url", &request.url)]);
+                crate::trace::js("svc_call", request.caller, &[("target", &request.target.label()), ("method", &request.method), ("url", &request.url)]);
                 on.runtime.spawn(service::call(on.clone(), request));
             }
         });
         let on = bridge.clone();
         runtime.spawn(async move {
             while let Some(request) = svc_rpc.recv().await {
-                crate::trace::js("svc_rpc", request.caller, &[("script", &request.script), ("entrypoint", &request.entrypoint)]);
+                crate::trace::js("svc_rpc", request.caller, &[("target", &request.target.label())]);
                 on.runtime.spawn(service::rpc(on.clone(), request));
             }
         });
         let on = bridge.clone();
         runtime.spawn(async move {
             while let Some(request) = asset.recv().await {
-                crate::trace::js("asset_call", request.caller, &[("script", &request.script), ("method", &request.method), ("url", &request.url)]);
+                crate::trace::js("asset_call", request.caller, &[("method", &request.method), ("url", &request.url)]);
                 on.runtime.spawn(service::asset(on.clone(), request));
             }
         });
@@ -195,6 +206,13 @@ impl Channels {
         });
         let on = bridge.clone();
         runtime.spawn(async move {
+            while let Some(request) = tcp.recv().await {
+                crate::trace::js("tcp_connect", request.caller, &[("host", &request.host), ("port", &request.port), ("secure", &request.secure)]);
+                on.runtime.spawn(tcp::connect(on.clone(), request));
+            }
+        });
+        let on = bridge.clone();
+        runtime.spawn(async move {
             while let Some(request) = fetch.recv().await {
                 crate::trace::js("fetch", request.caller, &[("method", &request.method), ("url", &request.url), ("redirect", &request.redirect)]);
                 on.runtime.spawn(fetch::fetch(on.clone(), request));
@@ -211,11 +229,33 @@ impl Channels {
 
 #[derive(Default)]
 pub struct Orders {
-    waiting: Mutex<HashMap<(u64, String, u64, String), CallOrder>>,
+    left: Mutex<HashMap<OrderKey, Option<CallOrder>>>,
+}
+
+type OrderKey = (u64, String, u64, String);
+
+struct Left {
+    orders: Arc<Orders>,
+    key: OrderKey,
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        let place = self.orders.locked().remove(&self.key);
+        drop(place);
+    }
+}
+
+impl Left {
+    fn sent(&self) {
+        if let Some(Some(place)) = self.orders.locked().get(&self.key) {
+            place.is(Way::Left);
+        }
+    }
 }
 
 impl Orders {
-    fn key(order: &v1::CallOrder, target: &str) -> (u64, String, u64, String) {
+    fn key(order: &v1::CallOrder, target: &str) -> OrderKey {
         (
             order.caller_req_id,
             order.caller_cell.clone(),
@@ -224,18 +264,36 @@ impl Orders {
         )
     }
 
-    fn keep(&self, order: &v1::CallOrder, target: &str, place: CallOrder) {
-        self.waiting
-            .lock()
-            .expect("orders poisoned")
-            .insert(Self::key(order, target), place);
+    fn locked(&self) -> std::sync::MutexGuard<'_, HashMap<OrderKey, Option<CallOrder>>> {
+        self.left.lock().expect("orders poisoned")
     }
 
-    pub fn take(&self, order: &v1::CallOrder, target: &str) -> Option<CallOrder> {
-        self.waiting
-            .lock()
-            .expect("orders poisoned")
-            .remove(&Self::key(order, target))
+    fn keep(self: &Arc<Self>, caller: &Owner, target: &str, place: CallOrder) -> (v1::CallOrder, Left) {
+        let order = v1::CallOrder {
+            caller_req_id: caller.req_id,
+            caller_cell: caller.cell.clone(),
+            seq: place.seq(),
+        };
+        let key = Self::key(&order, target);
+        self.locked().insert(key.clone(), Some(place));
+        let orders = self.clone();
+        (order, Left { orders, key })
+    }
+
+    pub fn take(&self, order: Option<&v1::CallOrder>, target: &str) -> Option<CallOrder> {
+        let place = self.locked().get_mut(&Self::key(order?, target))?.take()?;
+        place.is(Way::Here);
+        Some(place)
+    }
+
+    pub fn give_back(&self, order: Option<&v1::CallOrder>, target: &str, place: Option<CallOrder>) {
+        let (Some(order), Some(place)) = (order, place) else {
+            return;
+        };
+        place.is(Way::Left);
+        if let Some(entry) = self.locked().get_mut(&Self::key(order, target)) {
+            *entry = Some(place);
+        }
     }
 }
 
@@ -321,102 +379,5 @@ fn streams_of(reply: &v1::ToEngine) -> Vec<u64> {
         | None => [None, None],
     };
     named.into_iter().flatten().filter(|handle| *handle != 0).collect()
-}
-
-fn streams_of_request(request: &v1::FromEngine) -> Vec<u64> {
-    use v1::from_engine::Msg;
-    fn body(body: Option<&v1::Body>) -> Option<u64> {
-        match body?.kind.as_ref()? {
-            v1::body::Kind::Stream(handle) => Some(*handle),
-            v1::body::Kind::Inline(_) => None,
-        }
-    }
-    let named = match &request.msg {
-        Some(Msg::Fetch(fetch)) => body(fetch.body.as_ref()),
-        Some(Msg::DoCall(call)) => match &call.call {
-            Some(v1::do_call::Call::Fetch(fetch)) => body(fetch.body.as_ref()),
-            Some(v1::do_call::Call::Rpc(rpc)) => {
-                match rpc.args.as_ref().and_then(|args| args.kind.as_ref()) {
-                    Some(v1::rpc_data::Kind::V8Stream(handle)) => Some(*handle),
-                    Some(v1::rpc_data::Kind::V8(_) | v1::rpc_data::Kind::Json(_)) | None => None,
-                }
-            }
-            None => None,
-        },
-        Some(Msg::SvcCall(call)) => body(call.body.as_ref()),
-        Some(Msg::R2(op)) => match &op.op {
-            Some(v1::r2_op::Op::Put(put)) => body(put.body.as_ref()),
-            Some(v1::r2_op::Op::MpPart(part)) => body(part.body.as_ref()),
-            Some(
-                v1::r2_op::Op::Head(_)
-                | v1::r2_op::Op::Get(_)
-                | v1::r2_op::Op::Delete(_)
-                | v1::r2_op::Op::List(_)
-                | v1::r2_op::Op::MpBegin(_)
-                | v1::r2_op::Op::MpResume(_)
-                | v1::r2_op::Op::MpComplete(_)
-                | v1::r2_op::Op::MpAbort(_),
-            )
-            | None => None,
-        },
-        Some(Msg::KvBlob(blob)) => body(blob.value.as_ref()),
-        Some(Msg::Tcp(_) | Msg::Container(_) | Msg::Facet(_) | Msg::WsConnect(_)) => None,
-        Some(
-            Msg::PageRunRequest(_)
-            | Msg::HoldOutput(_)
-            | Msg::SvcRpc(_)
-            | Msg::AssetCall(_)
-            | Msg::QueueDispatch(_)
-            | Msg::CancelEgress(_)
-            | Msg::InitReply(_)
-            | Msg::LoadGenerationReply(_)
-            | Msg::AdoptGenerationReply(_)
-            | Msg::CaptureReply(_)
-            | Msg::SetSheddingReply(_)
-            | Msg::SetFleetClockReply(_)
-            | Msg::CensusReply(_)
-            | Msg::TrimReply(_)
-            | Msg::FetchWorkerReply(_)
-            | Msg::RpcWorkerReply(_)
-            | Msg::QueueBatchReply(_)
-            | Msg::OpenCaptureReply(_)
-            | Msg::OpenCellReply(_)
-            | Msg::PublishCellReply(_)
-            | Msg::ReleaseCellReply(_)
-            | Msg::CheckpointReply(_)
-            | Msg::CompareReply(_)
-            | Msg::RegisterPagedReply(_)
-            | Msg::CloseCaptureReply(_)
-            | Msg::UnregisterPagedReply(_)
-            | Msg::FetchCellReply(_)
-            | Msg::RpcCellReply(_)
-            | Msg::FireAlarmReply(_)
-            | Msg::WsOpenReply(_)
-            | Msg::WsInReply(_)
-            | Msg::WsClosedReply(_)
-            | Msg::WsAdoptReply(_)
-            | Msg::WsNoteReply(_)
-            | Msg::Answered(_)
-            | Msg::Retired(_)
-            | Msg::TurnReport(_)
-            | Msg::AlarmMoved(_)
-            | Msg::ArmWake(_)
-            | Msg::WsOut(_)
-            | Msg::WsInStarted(_)
-            | Msg::CaptureDone(_)
-            | Msg::GenerationDrained(_)
-            | Msg::EngineMem(_)
-            | Msg::Stream(_)
-            | Msg::LaneCredit(_)
-            | Msg::PagedFilled(_)
-            | Msg::WsState(_)
-            | Msg::WsAutoResponse(_)
-            | Msg::ConsoleRecord(_)
-            | Msg::CpuLimitHit(_)
-            | Msg::WsTaken(_),
-        )
-        | None => None,
-    };
-    named.filter(|handle| *handle != 0).into_iter().collect()
 }
 

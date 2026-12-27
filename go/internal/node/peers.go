@@ -24,12 +24,12 @@ import (
 )
 
 type peering struct {
-	auth      *peerauth.Auth
-	client    *peertunnel.Client
-	server    *peertunnel.Server
-	aborts    *cellcall.Aborter
-	control   *http.Client
-	authorize func(http.Header) bool
+	auth    *peerauth.Auth
+	client  *peertunnel.Client
+	server  *peertunnel.Server
+	aborts  *cellcall.Aborter
+	ask     peerauth.Asker
+	control *http.Transport
 
 	mu      sync.Mutex
 	arrived map[arrival]context.CancelCauseFunc
@@ -40,7 +40,7 @@ type arrival struct {
 	id    peertunnel.RequestID
 }
 
-const handoffTimeout = 5 * time.Second
+const questionTimeout = 5 * time.Second
 
 func tokenRefusal(status int, header http.Header, sent bool) string {
 	reason, _ := common.TokenRefusal(&http.Response{StatusCode: status, Header: header}, sent)
@@ -52,24 +52,18 @@ func newPeering(to *connections, log *slog.Logger, key peerauth.Key, node string
 	if err != nil {
 		return nil, err
 	}
-	p := &peering{auth: auth, authorize: authorize, arrived: map[arrival]context.CancelCauseFunc{}}
+	p := &peering{auth: auth, arrived: map[arrival]context.CancelCauseFunc{}}
 	p.client = peertunnel.NewClient(connect(to, peertunnel.Options{Signer: auth, Authorize: authorize, Refusal: tokenRefusal, Lines: lines}))
-	p.aborts = cellcall.NewAborter(connect(to, cellcall.AborterOptions{Signer: auth, Authorize: authorize, Log: log, Lines: lines}))
-	p.server = peertunnel.NewServer(connect(to, &cellcall.Owner{Router: calls, Sockets: sockets, Splices: splices}), auth, log)
-	transport := line.Transport(lines.Idle)
-	transport.Proxy, transport.MaxIdleConnsPerHost = nil, 4
-	transport.DialContext = line.Dialer(lines.Reach, lines.Probes(), nil).DialContext
-	p.control = &http.Client{
-		Timeout:       handoffTimeout,
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	p.server = peertunnel.NewServer(connect(to, &cellcall.Owner{Router: calls, Sockets: sockets, Splices: splices, Log: log}), auth, log)
+	p.control = line.Transport(lines.Idle)
+	p.control.Proxy, p.control.MaxIdleConnsPerHost = nil, 4
+	p.control.DialContext = line.Dialer(lines.Reach, lines.Probes(), nil).DialContext
+	p.ask = connect(to, peerauth.Asker{Auth: auth, Carrier: p.control, Authorize: authorize, Timeout: questionTimeout})
+	p.aborts = cellcall.NewAborter(cellcall.AborterOptions{Ask: p.ask, Log: log})
 	return p, nil
 }
 
-func (p *peering) offers(to *connections) actor.Peers {
-	return connect(to, actorport.Peers{Signer: p.auth, HTTP: p.control, Authorize: p.authorize})
-}
+func (p *peering) offers() actor.Peers { return actorport.Peers{Ask: p.ask} }
 
 func (p *peering) close() {
 	p.aborts.Close()

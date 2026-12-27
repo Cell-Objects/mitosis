@@ -6,7 +6,8 @@ import (
 	"sync"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core"
-	"github.com/Cell-Objects/mitosis-go/go/internal/replica/facets"
+	"github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
+	"github.com/Cell-Objects/mitosis-go/go/internal/facets/streams"
 	"github.com/Cell-Objects/mitosis-go/go/internal/replica/replicator"
 )
 
@@ -14,16 +15,22 @@ type Replication interface {
 	Restore(ctx context.Context, cell string, spec core.RestoreSpec, allowPaged bool) (replicator.Activation, error)
 	LocalCells() ([]core.LocalCell, error)
 	Resident(cell string, epoch uint64) bool
+	GivenUp(room string, epoch uint64) bool
 	Hydrated(cell string, epoch uint64)
 	AwaitDurable(ctx context.Context, cell string, epoch, position uint64) (uint64, core.ProofSource, error)
 	HandoffGate(ctx context.Context, cell string, epoch uint64, revocable bool) error
-	Evict(ctx context.Context, cell string, epoch uint64, preserveLocal bool, abandon *replicator.Abandon) error
-	Release(ctx context.Context, cell string, epoch uint64) error
-	ReleaseUnstarted(ctx context.Context, cell string, epoch uint64) error
+	BringToEvict(ctx context.Context, cell string, epoch uint64, preserveLocal bool, abandon *replicator.Abandon) (*replicator.Brought, error)
+	BringToRelease(ctx context.Context, cell string, epoch uint64) (*replicator.Brought, error)
+	BringUnstarted(ctx context.Context, cell string, epoch uint64) (*replicator.Brought, error)
 	CloseInPlace(ctx context.Context, cell string, epoch uint64) error
 	Discard(cell string, epoch uint64)
+	Serves(stream string, epoch uint64) bool
+	Proven(ctx context.Context, facet string, epoch uint64) error
+	SavedForGood(ctx context.Context, stream string, epoch uint64) error
+	StillOurs(ctx context.Context, stream string, epoch uint64) error
 	DeleteLocal(cell string, epoch uint64)
 	DeleteStreams(ctx context.Context, stream string) error
+	FacetsBelow(ctx context.Context, parent string, epoch uint64) ([]place.Number, error)
 	Ledger() *replicator.Ledger
 	Settle(ctx context.Context)
 	Close(ctx context.Context) error
@@ -41,7 +48,7 @@ type Slot struct {
 	serial  uint64
 }
 
-var _ facets.Replication = (*Slot)(nil)
+var _ streams.Replication = (*Slot)(nil)
 
 func NewSlot() *Slot { return new(Slot) }
 
@@ -98,6 +105,43 @@ func (s *Slot) Discard(cell string, epoch uint64) {
 	}
 }
 
+func (s *Slot) CloseInPlace(ctx context.Context, cell string, epoch uint64) error {
+	r, _, err := s.get()
+	if err != nil {
+		return err
+	}
+	return r.CloseInPlace(ctx, cell, epoch)
+}
+
+func (s *Slot) Serves(stream string, epoch uint64) bool {
+	r, _, err := s.get()
+	return err == nil && r.Serves(stream, epoch)
+}
+
+func (s *Slot) Proven(ctx context.Context, facet string, epoch uint64) error {
+	r, _, err := s.get()
+	if err != nil {
+		return err
+	}
+	return r.Proven(ctx, facet, epoch)
+}
+
+func (s *Slot) SavedForGood(ctx context.Context, stream string, epoch uint64) error {
+	r, _, err := s.get()
+	if err != nil {
+		return err
+	}
+	return r.SavedForGood(ctx, stream, epoch)
+}
+
+func (s *Slot) StillOurs(ctx context.Context, stream string, epoch uint64) error {
+	r, _, err := s.get()
+	if err != nil {
+		return err
+	}
+	return r.StillOurs(ctx, stream, epoch)
+}
+
 func (s *Slot) DeleteLocal(cell string, epoch uint64) {
 	if r, _, err := s.get(); err == nil {
 		r.DeleteLocal(cell, epoch)
@@ -110,6 +154,14 @@ func (s *Slot) DeleteStreams(ctx context.Context, stream string) error {
 		return err
 	}
 	return r.DeleteStreams(ctx, stream)
+}
+
+func (s *Slot) FacetsBelow(ctx context.Context, parent string, epoch uint64) ([]place.Number, error) {
+	r, _, err := s.get()
+	if err != nil {
+		return nil, err
+	}
+	return r.FacetsBelow(ctx, parent, epoch)
 }
 
 func (s *Slot) Hydrated(cell string, epoch uint64) {

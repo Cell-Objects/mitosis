@@ -6,6 +6,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/protocol"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 )
 
 const r2CredentialPrefix = "CELLOBJECTS_R2__"
@@ -33,7 +36,7 @@ func (b *bindingReader) r2() error {
 		if !ok {
 			return fmt.Errorf("r2 binding %s has no `bucket_name`; cellobjects uses the name to place the bucket's keys in the fleet bucket", name)
 		}
-		if !validResourceName(bucket) {
+		if !scope.ValidResourceName(bucket) {
 			return fmt.Errorf("invalid r2 bucket name %s: use letters, digits, `-` and `_` "+
 				"(not starting with `-`), at most 64 characters", quoted(bucket))
 		}
@@ -50,7 +53,7 @@ func (b *bindingReader) r2() error {
 					"a bucket of its own is an `r2_remote_buckets` entry", name)
 			}
 		}
-		b.add(map[string]any{"type": "r2_bucket", "name": name, "bucket_name": bucket})
+		b.add(protocol.BindingR2Bucket, name, map[string]any{"bucket_name": bucket})
 	}
 	return nil
 }
@@ -116,7 +119,7 @@ func readR2RemoteBuckets(value any) ([]any, error) {
 		}
 		places[at] = true
 		bindings = append(bindings, map[string]any{
-			"type": "r2_remote_bucket", "name": name, "endpoint": endpoint, "bucket": bucket, "region": region,
+			"type": string(protocol.BindingR2RemoteBucket), "name": name, "endpoint": endpoint, "bucket": bucket, "region": region,
 		})
 	}
 	return bindings, nil
@@ -197,12 +200,4 @@ func checkR2Credentials(remoteBuckets []any, vars map[string]string) error {
 		}
 	}
 	return nil
-}
-
-func needsR2Remote(metadata map[string]any) bool {
-	bindings, _ := metadata["bindings"].([]any)
-	return slices.ContainsFunc(bindings, func(binding any) bool {
-		kind, _ := textMember(binding, "type")
-		return kind == "r2_remote_bucket"
-	})
 }

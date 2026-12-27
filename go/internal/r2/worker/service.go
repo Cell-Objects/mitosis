@@ -222,6 +222,7 @@ func (s *Service) Open(c Caller, opener string, config r2.RemoteConfig) (string,
 	if !c.Openers[opener] {
 		return "", fmt.Errorf("this deployment has no R2 remote opener %q", opener)
 	}
+	config.App = c.Tenant
 	return s.store.Open(c.Generation, config)
 }
 

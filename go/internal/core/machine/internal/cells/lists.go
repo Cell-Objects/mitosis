@@ -18,7 +18,8 @@ type lists struct {
 	ops                            ordered.OrderedMap[core.OpId, core.CellId]
 	timedOutStarts                 ordered.OrderedMap[core.OpId, core.CellId]
 	drainOrder, moveOrder          ordered.OrderedMap[string, core.CellId]
-	versions                       ordered.OrderedMap[uint64, *ordered.OrderedSet[core.CellId]]
+	versions, passedOver           byVersion
+	stopComes                      ordered.OrderedSet[core.CellId]
 	heaps                          ordered.OrderedMap[core.HeapId, *heap]
 	noHeap                         ordered.OrderedMap[string, core.CellId]
 	shedLast                       ordered.OrderedMap[string, core.CellId]
@@ -30,6 +31,8 @@ type lists struct {
 	renewing uint
 }
 
+type byVersion = ordered.OrderedMap[uint64, *ordered.OrderedSet[core.CellId]]
+
 type heap struct {
 	rooms    uint
 	mayLeave ordered.OrderedMap[string, core.CellId]
@@ -37,6 +40,7 @@ type heap struct {
 
 type keys struct {
 	quiescing, swapping, adopting, resuming, confirming bool
+	stopComes                                           bool
 	startPlace, evicting, releasable                    bool
 	place, held, outbound, renewing                     bool
 
@@ -44,7 +48,7 @@ type keys struct {
 	phaseOp, releaseOp, runOp  option.Opt[core.OpId]
 	timedOut                   option.Opt[core.OpId]
 	drain, move, shed, last    option.Opt[string]
-	version                    option.Opt[uint64]
+	version, passedOver        option.Opt[uint64]
 	heap                       option.Opt[core.HeapId]
 	sockets                    uint
 }
@@ -76,7 +80,13 @@ func (r Room) keys(id core.CellId) keys {
 			k.timedOut = option.Some(p.Op)
 		}
 	case Resident:
-		if r.Release.IsNone() {
+		switch {
+		case r.Release.IsSome():
+		case p.Run.StopComes:
+			k.stopComes = true
+		case r.PassedOver:
+			k.passedOver = option.Some(p.Run.Version)
+		default:
 			k.version = option.Some(p.Run.Version)
 		}
 	case Quiescing:
@@ -105,6 +115,7 @@ func (l *lists) change(id core.CellId, was, now keys) {
 	member(&l.startPlaces, id, was.startPlace, now.startPlace)
 	member(&l.evicting, id, was.evicting, now.evicting)
 	member(&l.releasable, id, was.releasable, now.releasable)
+	member(&l.stopComes, id, was.stopComes, now.stopComes)
 
 	rekey(&l.activationQueue, id, was.activationSeq, now.activationSeq)
 	rekey(&l.capacityQueue, id, was.capacitySeq, now.capacitySeq)
@@ -116,7 +127,8 @@ func (l *lists) change(id core.CellId, was, now keys) {
 	rekey(&l.moveOrder, id, was.move, now.move)
 	rekey(&l.shedLast, id, was.last, now.last)
 
-	l.changeVersion(id, was.version, now.version)
+	changeVersion(&l.versions, id, was.version, now.version)
+	changeVersion(&l.passedOver, id, was.passedOver, now.passedOver)
 	l.changeHeap(id, was, now)
 
 	count(&l.places, was.place, now.place)
@@ -126,22 +138,22 @@ func (l *lists) change(id core.CellId, was, now keys) {
 	l.sockets = l.sockets - was.sockets + now.sockets
 }
 
-func (l *lists) changeVersion(id core.CellId, was, now option.Opt[uint64]) {
+func changeVersion(list *byVersion, id core.CellId, was, now option.Opt[uint64]) {
 	if was == now {
 		return
 	}
 	if version, ok := was.Get(); ok {
-		rooms, _ := l.versions.Get(version)
+		rooms, _ := list.Get(version)
 		rooms.Delete(id)
 		if rooms.Len() == 0 {
-			l.versions.Delete(version)
+			list.Delete(version)
 		}
 	}
 	if version, ok := now.Get(); ok {
-		rooms, known := l.versions.Get(version)
+		rooms, known := list.Get(version)
 		if !known {
 			rooms = &ordered.OrderedSet[core.CellId]{}
-			l.versions.Set(version, rooms)
+			list.Set(version, rooms)
 		}
 		rooms.Insert(id)
 	}
@@ -204,20 +216,24 @@ func count(total *uint, was, now bool) {
 	}
 }
 
+func cloneVersions(list byVersion) byVersion {
+	return list.Clone(func(rooms *ordered.OrderedSet[core.CellId]) *ordered.OrderedSet[core.CellId] {
+		copied := rooms.Clone()
+		return &copied
+	})
+}
+
 func (l *lists) clone() lists {
 	return lists{
 		quiescing: l.quiescing.Clone(), swapping: l.swapping.Clone(),
 		releasing: l.releasing.Clone(), adopting: l.adopting.Clone(),
 		resuming: l.resuming.Clone(), confirming: l.confirming.Clone(),
 		startPlaces: l.startPlaces.Clone(), evicting: l.evicting.Clone(),
-		releasable:      l.releasable.Clone(),
+		releasable: l.releasable.Clone(), stopComes: l.stopComes.Clone(),
 		activationQueue: l.activationQueue.Clone(nil), capacityQueue: l.capacityQueue.Clone(nil),
 		ops: l.ops.Clone(nil), timedOutStarts: l.timedOutStarts.Clone(nil),
 		drainOrder: l.drainOrder.Clone(nil), moveOrder: l.moveOrder.Clone(nil),
-		versions: l.versions.Clone(func(rooms *ordered.OrderedSet[core.CellId]) *ordered.OrderedSet[core.CellId] {
-			copied := rooms.Clone()
-			return &copied
-		}),
+		versions: cloneVersions(l.versions), passedOver: cloneVersions(l.passedOver),
 		heaps: l.heaps.Clone(func(h *heap) *heap {
 			return &heap{rooms: h.rooms, mayLeave: h.mayLeave.Clone(nil)}
 		}),

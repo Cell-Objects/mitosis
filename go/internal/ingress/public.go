@@ -3,8 +3,10 @@ package ingress
 import (
 	"context"
 	"errors"
-	"net"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"sync"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/assets"
@@ -21,15 +23,14 @@ func isHealth(path string) bool {
 }
 
 func (s *Server) servePublic(x *exchange) {
-	if tooManyHeaders(x.header) {
-		x.headTooLarge()
+	if !x.settle() {
 		return
 	}
 	if isHealth(x.path) {
-		if !s.Draining() && s.ready.Load() && (s.config.AppHealthy == nil || s.config.AppHealthy(x.ctx, x.r.Host)) && s.config.Node.Healthy(x.ctx) {
-			x.text(http.StatusOK, `{"ok":true}`)
+		if !s.Draining() && s.ready.Load() && (s.config.AppHealthy == nil || s.config.AppHealthy(x.ctx, x.host)) && s.config.Node.Healthy(x.ctx) {
+			x.sentence(http.StatusOK, reply.Fixed(`{"ok":true}`))
 		} else {
-			x.text(http.StatusServiceUnavailable, `{"ok":false}`)
+			x.sentence(http.StatusServiceUnavailable, reply.Fixed(`{"ok":false}`))
 		}
 		return
 	}
@@ -40,33 +41,38 @@ func (s *Server) servePublic(x *exchange) {
 	var deployment Deployment
 	if s.config.PublicDeployment != nil {
 		var err error
-		deployment, err = s.config.PublicDeployment(x.ctx, x.r.Host)
+		deployment, x.log, err = s.config.PublicDeployment(x.ctx, x.host)
 		if errors.Is(err, ErrUnknownApp) {
-			x.text(http.StatusNotFound, `{"error":"not_found"}`)
+			x.sentence(http.StatusNotFound, reply.Fixed(`{"error":"not_found"}`))
 			return
 		}
 		if err != nil {
-			x.text(http.StatusServiceUnavailable, err.Error())
+			x.fault(http.StatusServiceUnavailable, reply.Fixed("assigned deployment unavailable"), err)
 			return
 		}
 	} else {
 		deployment = s.config.Deployment()
 	}
 	if deployment == nil {
-		x.text(http.StatusNotFound, `{"error":"not_found"}`)
+		x.sentence(http.StatusNotFound, reply.Fixed(`{"error":"not_found"}`))
 		return
 	}
 	release := sync.OnceFunc(deployment.Release)
 	defer release()
-	if resolver := deployment.Assets(); resolver != nil && resolver.AssetOnly() {
-		s.serveFiles(x, resolver)
-		return
+	resolver, upgrade := deployment.Assets(), wshub.IsUpgrade(x.header)
+	if resolver != nil && (resolver.AssetOnly() || !upgrade) {
+		response, found, err := outcome.Get(resolver.Visit(x.r.Method, x.path, x.query, x.header))
+		switch {
+		case err != nil:
+			x.assetFailed(err)
+			return
+		case found:
+			x.asset(response)
+			return
+		}
 	}
-	if wshub.IsUpgrade(x.header) {
+	if upgrade {
 		s.serveWebSocket(x, deployment, release)
-		return
-	}
-	if (x.r.Method == http.MethodGet || x.r.Method == http.MethodHead) && s.serveAsset(x, deployment) {
 		return
 	}
 	x.body.lowerUpload(deployment.UploadSilence())
@@ -74,9 +80,21 @@ func (s *Server) servePublic(x *exchange) {
 	if !ok {
 		return
 	}
+	if body.Stream != nil {
+		place, ok := x.takePlace(deployment.Uploads())
+		if !ok {
+			return
+		}
+		defer place.End()
+	}
 	response, err := deployment.Fetch(x.ctx, x.request(body))
 	if err != nil {
 		x.workerError(err)
+		return
+	}
+	if !x.body.leaveLine() {
+		x.reject(response, "the request gave way to others")
+		x.tooSlow()
 		return
 	}
 	x.response(response)
@@ -85,17 +103,21 @@ func (s *Server) servePublic(x *exchange) {
 func (x *exchange) draining() {
 	x.w.Header()["Retry-After"] = []string{"1"}
 	x.closing = true
-	x.text(http.StatusServiceUnavailable, `{"ok":false,"draining":true}`)
+	x.sentence(http.StatusServiceUnavailable, reply.Fixed(`{"ok":false,"draining":true}`))
 }
 
 func (x *exchange) request(body peertunnel.Body) *Request {
 	return &Request{
-		RequestID: x.server.config.RequestID(), Method: x.r.Method, URL: x.url(), Header: x.header, Body: body,
+		Number: x.number(), Method: x.r.Method, URL: x.url, Header: x.header, Body: body, Held: x.held,
 	}
 }
 
 func (x *exchange) silentUpload() {
-	x.text(http.StatusRequestTimeout, "the upload brought nothing for "+x.body.uploadLimit().String())
+	x.sentence(http.StatusRequestTimeout, reply.Fixed("the upload brought nothing for").Lasting(x.body.uploadLimit()))
+}
+
+func (x *exchange) tooSlow() {
+	x.sentence(http.StatusRequestTimeout, reply.Fixed("the upload came too slowly while others needed its room; try again later"))
 }
 
 func (x *exchange) workerError(err error) {
@@ -104,55 +126,25 @@ func (x *exchange) workerError(err error) {
 	switch {
 	case silent(context.Cause(x.ctx)):
 		x.silentUpload()
+	case gaveWay(context.Cause(x.ctx)):
+		x.tooSlow()
 	case errors.Is(err, cellcall.ErrShutdown):
 		x.draining()
 	case errors.Is(err, peertunnel.ErrBodyTooLarge):
-		x.text(http.StatusRequestEntityTooLarge, "request body too large")
+		x.sentence(http.StatusRequestEntityTooLarge, reply.Fixed("request body too large"))
 	case cellcall.Overload(err):
 		x.answer(cellcall.Overloaded())
 	case errors.As(err, &refused):
-		x.text(http.StatusServiceUnavailable, "Worker refused: "+err.Error())
+		x.w.Header()["Retry-After"] = []string{"1"}
+		x.refuse(http.StatusServiceUnavailable, reply.Fixed("Worker refused: this node has no room, try again"), "Worker refused: "+err.Error())
 	default:
-		x.text(http.StatusInternalServerError, "Worker failed: "+err.Error())
-	}
-}
-
-func (s *Server) serveAsset(x *exchange, deployment Deployment) bool {
-	resolver := deployment.Assets()
-	if resolver == nil || resolver.WorkerFirst(x.path) {
-		return false
-	}
-	response, err := outcome.Pointer(resolver.Ingress(x.path, x.query, x.r.Method == http.MethodHead, x.header))
-	if err != nil {
-		x.assetFailed(err)
-		return true
-	}
-	if response == nil {
-		return false
-	}
-	x.asset(response)
-	return true
-}
-
-func (s *Server) serveFiles(x *exchange, resolver *assets.Resolver) {
-	reads := x.r.Method == http.MethodGet || x.r.Method == http.MethodHead
-	response, err := outcome.Pointer(resolver.Ingress(x.path, x.query, x.r.Method != http.MethodGet, x.header))
-	switch {
-	case err != nil:
-		x.assetFailed(err)
-	case response == nil, !reads && response.Status == http.StatusNotFound:
-		x.text(http.StatusNotFound, "Not found")
-	case !reads && len(response.Header["Location"]) == 0:
-		x.w.Header()["Allow"] = []string{"GET, HEAD"}
-		x.text(http.StatusMethodNotAllowed, "Method not allowed")
-	default:
-		x.asset(response)
+		x.fault(http.StatusInternalServerError, reply.Fixed("Worker failed"), err)
 	}
 }
 
 func (x *exchange) assetFailed(err error) {
-	x.server.config.Log.Error("asset response failed", "path", x.path, logline.Error(err))
-	x.text(http.StatusBadGateway, "Active deployment asset is unavailable")
+	x.number().In(x.log).Error("asset response failed", "path", x.pathInLog(), logline.Error(err))
+	x.fault(http.StatusBadGateway, reply.Fixed("Active deployment asset is unavailable"), err)
 }
 
 func (x *exchange) asset(response *assets.Response) {
@@ -164,59 +156,84 @@ func (x *exchange) asset(response *assets.Response) {
 }
 
 func (s *Server) serveWebSocket(x *exchange, deployment Deployment, release func()) {
-	if status, err := wshub.CheckHandshake(x.r.Method, x.header); err != nil {
-		x.traceHandshake("refused", err.Error())
-		x.text(status, "ws upgrade: "+err.Error())
+	if status, refusal := wshub.CheckHandshake(x.r); status != 0 {
+		x.traceHandshake("refused", refusal.String())
+		x.sentence(status, refusal)
 		return
 	}
-	data, err := x.collect(s.config.MaxBody)
-	if err != nil {
-		x.refuseBody("request", err)
+	if !s.startSocket() {
+		x.traceHandshake("refused", "as many WebSockets as the node may hold")
+		x.tooMany(reply.Fixed("this node holds as many WebSockets as it may; try again later"))
 		return
 	}
-	response, err := deployment.Fetch(x.ctx, x.request(peertunnel.Body{Bytes: data}))
-	if err != nil {
-		x.text(http.StatusInternalServerError, "Worker failed: "+err.Error())
+	var carry func()
+	defer func() {
+		if carry == nil {
+			s.endSocket()
+		}
+	}()
+	if carry = s.handshake(x, deployment); carry == nil {
 		return
+	}
+	release()
+	s.running.Add(1)
+	x.kept = true
+	cancel, log := x.cancel, x.log
+	go func() {
+		defer s.running.Add(-1)
+		defer s.endSocket()
+		defer cancel(nil)
+		defer contain(log)
+		carry()
+	}()
+}
+
+func contain(log *slog.Logger) {
+	if reason := recover(); reason != nil {
+		log.Error("a WebSocket ended with a panic", "event", "websocket_panic", "reason", fmt.Sprint(reason), "stack", string(debug.Stack()))
+	}
+}
+
+func (s *Server) handshake(x *exchange, deployment Deployment) (carry func()) {
+	response, err := deployment.Fetch(x.ctx, x.request(peertunnel.Body{}))
+	if err != nil {
+		x.workerError(err)
+		return nil
 	}
 	if response.WebSocket == nil && response.Upgraded == nil {
 		x.traceHandshake("answered", "the Worker answered without a socket")
 		x.response(response)
-		return
+		return nil
 	}
 	if response.Status != http.StatusSwitchingProtocols {
 		x.traceHandshake("rejected", "unsupported WebSocket route")
 		x.reject(response, "unsupported WebSocket route")
-		x.text(http.StatusBadGateway, "unsupported WebSocket route")
-		return
+		x.fault(http.StatusBadGateway, reply.Fixed("unsupported WebSocket route"), fmt.Errorf("the Worker answered with a WebSocket and the status %d", response.Status))
+		return nil
 	}
 	for name, values := range response.Header {
 		for _, value := range values {
 			if wshub.ForwardsHeader(name) && (!reply.ValidName(name) || !reply.ValidValue(value)) {
 				x.traceHandshake("rejected", "invalid WebSocket response header: "+name)
 				x.reject(response, "invalid WebSocket response header: "+name)
-				x.text(http.StatusBadGateway, "invalid WebSocket response header")
-				return
+				x.fault(http.StatusBadGateway, reply.Fixed("invalid WebSocket response header"), headerError(name))
+				return nil
 			}
 		}
 	}
 	x.admit()
 	conn, err := wshub.Upgrade(x.w, x.r, response.Header)
 	if err != nil {
+		x.traceHandshake("rejected", err.Error())
 		x.reject(response, err.Error())
-		x.text(http.StatusBadRequest, "ws upgrade: "+err.Error())
-		return
+		x.cut(err)
+		return nil
 	}
-	release()
-	if response.Upgraded != nil {
+	if owner := response.Upgraded; owner != nil {
 		x.traceHandshake("spliced", "a socket of another node")
-		s.splice(conn, response.Upgraded)
-		return
+		return func() { s.splices.Run(conn, owner) }
 	}
-	x.traceHandshake("accepted", response.WebSocket.Cell)
-	s.config.Sockets.Serve(s.ctx, *response.WebSocket, conn)
-}
-
-func (s *Server) splice(client, owner net.Conn) {
-	s.splices.Run(client, owner)
+	socket := *response.WebSocket
+	x.traceHandshake("accepted", socket.Cell)
+	return func() { s.config.Sockets.Serve(s.ctx, socket, conn) }
 }

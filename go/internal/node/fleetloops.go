@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/actor"
-	"github.com/Cell-Objects/mitosis-go/go/internal/core/coretypes"
 	"github.com/Cell-Objects/mitosis-go/go/internal/enginehost"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/leases/capacity"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/leases/draintoken"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/leases/fleetloop"
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/optoken"
@@ -71,8 +71,9 @@ func (n *Node) openReadiness(ctx context.Context, gate *fleetloop.ReadyGate) {
 
 type fleetNode struct{ n *Node }
 
-func (f fleetNode) FleetLeasesSampled(issuedMonoMs, receivedMs uint64, peers []coretypes.CapacityPeer) {
-	_ = f.n.cells.handle.Tell(actor.MsgFleetLeasesSampled{IssuedMonoMs: issuedMonoMs, ReceivedMs: receivedMs, Peers: peers})
+func (f fleetNode) FleetLeasesSampled(issuedMonoMs, receivedMs uint64, sample capacity.View) {
+	_ = f.n.cells.handle.Tell(actor.MsgFleetLeasesSampled{IssuedMonoMs: issuedMonoMs, ReceivedMs: receivedMs, Peers: sample.Peers})
+	f.n.cells.alarms.fleetSampled(receivedMs, sample)
 }
 
 func (f fleetNode) MayDonate() bool {
@@ -129,7 +130,7 @@ func (h tokenHold) Renew(ctx context.Context) bool { return h.client.Renew(ctx, 
 func (h tokenHold) Release(ctx context.Context)    { h.client.Release(ctx, h.hold) }
 
 func (n *Node) watchEngine(ctx context.Context, bound time.Duration) {
-	down, err := awaitEngineGone(ctx, n.process, bound)
+	down, err := awaitEngineGone(ctx, n.first.process, bound)
 	if err == nil {
 		return
 	}

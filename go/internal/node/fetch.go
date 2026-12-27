@@ -34,24 +34,26 @@ import (
 const uploadBuffer = 64 << 10
 
 type generation struct {
-	app           string
-	node          *Node
-	instance      *enginehost.Instance
-	id            uint64
-	script        string
-	version       string
-	prefix        string
-	class         string
-	worker        *wire.Worker
-	uploadSilence time.Duration
-	assets        *assets.Resolver
+	slot     *appSlot
+	node     *Node
+	instance *enginehost.Instance
+	id       uint64
+	pointer  string
+	ids      map[string]string
+	primary  *script
+	scripts  map[string]*script
+	classes  map[string]*script
+	uploads  *line.Unfinished
 }
 
 var _ ingress.Deployment = (*generation)(nil)
 
-func (g *generation) Assets() *assets.Resolver     { return g.assets }
-func (g *generation) Release()                     {}
-func (g *generation) UploadSilence() time.Duration { return g.uploadSilence }
+func (g *generation) Assets() *assets.Resolver { return g.primary.assets }
+func (g *generation) Release()                 {}
+
+func (g *generation) UploadSilence() time.Duration { return g.primary.app.UploadSilence }
+
+func (g *generation) Uploads() *line.Unfinished { return g.uploads }
 
 type EngineError struct{ Err error }
 
@@ -73,6 +75,14 @@ func streamCode(ctx context.Context) wire.StreamCode {
 const inlineBody = 64 << 10
 
 func (g *generation) Fetch(ctx context.Context, request *ingress.Request) (*cellcall.Response, error) {
+	return g.fetch(cellhost.WithVisitor(ctx, request.Header.Get("Host")), g.primary, nil, request)
+}
+
+func (g *generation) callOf(ctx context.Context, s *script) cellhost.WorkerCall {
+	return cellhost.WorkerCall{App: g.slot.id, Generation: g.id, Script: s.id(), Chain: cellhost.ChainOf(ctx)}
+}
+
+func (g *generation) fetch(ctx context.Context, s *script, entrypoint *wire.Entrypoint, request *ingress.Request) (*cellcall.Response, error) {
 	engine := g.instance.Node
 	host := g.node.cells.host
 	owner := conn.Owner{ReqID: host.NextRequest()}
@@ -80,26 +90,26 @@ func (g *generation) Fetch(ctx context.Context, request *ingress.Request) (*cell
 	parking.Open(owner.ReqID)
 	defer parking.Release(owner.ReqID)
 	traceWorker(ctx, owner.ReqID, g.id)
-	if err := host.TrackAppWorker(engine, owner.ReqID, g.app, g.id); err != nil {
-		return nil, &EngineError{Err: err}
+	if err := host.TrackWorkerCall(engine, owner.ReqID, g.callOf(ctx, s)); err != nil {
+		return nil, g.lost(request, err)
 	}
 	host.HoldGiven(owner.ReqID)
 	defer host.ReleaseGiven(owner.ReqID)
 	fetch := &wire.FetchWorker{
-		Generation: g.id, Tenant: g.worker.GetTenant(), Script: g.script,
-		Head: &wire.HttpRequestHead{Method: request.Method, Url: request.URL, Headers: wireHeaders(request.Header)},
+		Generation: g.id, Tenant: s.worker.GetTenant(), Script: s.id(), Entrypoint: entrypoint,
+		Head: &wire.HttpRequestHead{Method: request.Method, Url: request.URL, Headers: wireHeaders(request.Header)}, CfJson: request.CF,
 	}
 	source, length := io.Reader(request.Body.Stream), max(request.Body.Length, -1)
 	streams := request.Body.Stream != nil || len(request.Body.Bytes) > inlineBody
 	if streams && request.Body.Stream == nil {
 		source, length = bytes.NewReader(request.Body.Bytes), int64(len(request.Body.Bytes))
 	}
-	var upload *conn.Upload
+	var uploads []*conn.Upload
 	switch {
 	case streams:
-		upload = &conn.Upload{Length: length, Name: func(handle uint64) {
+		uploads = []*conn.Upload{{Length: length, Name: func(handle uint64) {
 			fetch.Body = &wire.Body{Kind: &wire.Body_Stream{Stream: handle}}
-		}}
+		}}}
 	case len(request.Body.Bytes) > 0:
 		fetch.Body = &wire.Body{Kind: &wire.Body_Inline{Inline: request.Body.Bytes}}
 	}
@@ -108,23 +118,34 @@ func (g *generation) Fetch(ctx context.Context, request *ingress.Request) (*cell
 	unread := wire.StreamCode_STREAM_CODE_DISCONNECTED
 	defer func() { brought.End(&conn.StreamError{Code: unread}) }()
 	o := engine.AskWith(ctx, &wire.ToEngine{ReqId: owner.ReqID, Msg: &wire.ToEngine_FetchWorker{FetchWorker: fetch}}, conn.Options[*wire.FromEngine]{
-		Line:   g.line(ctx),
-		Upload: upload,
+		Line:    g.line(ctx),
+		Uploads: uploads,
 		Sent: func(uint64) {
-			if upload != nil {
-				go sendBody(ctx, upload.Stream(), source)
+			if len(uploads) == 0 {
+				request.Held.End()
+				return
 			}
+			go func(from io.Reader) {
+				defer request.Held.End()
+				sendBody(ctx, uploads[0].Stream(), from)
+			}(source)
+			source, request.Body = nil, peertunnel.Body{}
 		},
 		Answer: &brought,
 	})
 	switch o := o.(type) {
 	case conn.Answered[*wire.FromEngine]:
 		unread = wire.StreamCode_STREAM_CODE_CANCELLED
-		return g.response(ctx, owner, o.Reply.GetFetchWorkerReply())
+		response, err := g.response(ctx, owner, o.Reply.GetFetchWorkerReply())
+		if err != nil {
+			request.Number.In(g.slot.log).Warn("a Worker's answer could not be passed on", "event", "worker_answer_refused", logline.Error(err))
+		}
+		return response, err
 	case conn.Refused[*wire.FromEngine]:
-		return nil, g.failure(o.Err)
+		return nil, g.failure(request, o.Err)
 	case conn.Failed[*wire.FromEngine]:
-		return nil, g.failure(o.Err)
+		host.WorkerAnswered(owner.ReqID)
+		return nil, g.failure(request, o.Err)
 	case conn.Unknown[*wire.FromEngine]:
 		var abandoned *conn.AbandonedError
 		switch {
@@ -136,14 +157,14 @@ func (g *generation) Fetch(ctx context.Context, request *ingress.Request) (*cell
 			if errors.Is(o.Cause, conn.ErrLineFull) {
 				return nil, &ingress.RefusedError{Reason: lineFullText}
 			}
-			return nil, refusal(o.Cause)
+			return nil, g.lost(request, o.Cause)
 		case errors.As(o.Cause, &abandoned):
 			g.abort(ctx, owner.ReqID, abandoned.Op)
 			return nil, context.Cause(ctx)
 		}
-		return nil, g.failure(o.Cause)
+		return nil, g.failure(request, o.Cause)
 	}
-	return nil, &EngineError{Err: conn.ErrOf(o)}
+	return nil, g.lost(request, conn.ErrOf(o))
 }
 
 const lineFullText = "node is at its stateless request limit"
@@ -152,10 +173,10 @@ func (g *generation) line(ctx context.Context) *conn.Line {
 	waited := false
 	return &conn.Line{Patience: g.node.cells.settings.admissionWait, Still: func(byNumber bool) bool {
 		if byNumber {
-			g.node.busy.refuse(g.node.log, time.Now())
+			g.slot.busy.refuse(g.slot.engineSlot.log)
 		} else if !waited {
 			waited = true
-			g.node.busy.waited.Add(1)
+			g.slot.busy.waited.Add(1)
 			if trace.Node.On() {
 				trace.Node.Event(ctx, "node.line_wait", slog.Uint64("generation", g.id), slog.Duration("after", g.node.cells.settings.admissionWait))
 			}
@@ -166,22 +187,14 @@ func (g *generation) line(ctx context.Context) *conn.Line {
 
 type busy struct {
 	refused, waited atomic.Uint64
-
-	mu     sync.Mutex
-	logged time.Time
-	quiet  uint64
+	told            logline.Minute
 }
 
-func (b *busy) refuse(log *slog.Logger, now time.Time) {
+func (b *busy) refuse(log *slog.Logger) {
 	b.refused.Add(1)
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.logged.IsZero() && now.Sub(b.logged) < time.Minute {
-		b.quiet++
-		return
+	if quiet, due := b.told.Due(); due {
+		log.Warn("the line to the engine is full; requests to the Worker are refused", "event", "worker_line_full", "not_logged", quiet)
 	}
-	log.Warn("the line to the engine is full; requests to the Worker are refused", "event", "worker_line_full", "not_logged", b.quiet)
-	b.logged, b.quiet = now, 0
 }
 
 func (g *generation) abort(ctx context.Context, id, op uint64) {
@@ -194,16 +207,21 @@ func (g *generation) abort(ctx context.Context, id, op uint64) {
 	if abort.Reason == wire.AbortReason_ABORT_REASON_SHUTTING_DOWN {
 		g.node.cells.host.WorkerStops(id)
 	}
+	g.node.cells.host.WorkerAnswered(id)
 	_ = g.instance.Node.Send(context.WithoutCancel(ctx), &wire.ToEngine{Msg: &wire.ToEngine_Abort{Abort: abort}})
 }
 
-func (g *generation) failure(err error) error {
+func (g *generation) lost(request *ingress.Request, err error) error {
+	request.Number.In(g.slot.log).Warn("a request was lost with its engine", "event", "request_engine_lost", logline.Error(err))
+	return &EngineError{Err: err}
+}
+
+func (g *generation) failure(request *ingress.Request, err error) error {
 	var peer *conn.PeerError
 	if !errors.As(err, &peer) {
-		g.node.log.Warn("a request was lost with its engine", "event", "request_engine_lost", logline.Error(err))
-		return &EngineError{Err: err}
+		return g.lost(request, err)
 	}
-	g.node.log.Warn("a request failed in the Worker", "event", "request_failed",
+	request.Number.In(g.slot.log).Warn("a request failed in the Worker", "event", "request_failed",
 		"kind", strings.ToLower(strings.TrimPrefix(peer.Kind.String(), "ERROR_KIND_")), logline.ErrorText(peer.Words()))
 	switch peer.Kind {
 	case wire.ErrorKind_ERROR_KIND_NODE_FULL, wire.ErrorKind_ERROR_KIND_NODE_PRESSURED, wire.ErrorKind_ERROR_KIND_CAPACITY_EXHAUSTED:
@@ -231,14 +249,6 @@ func (g *generation) failure(err error) error {
 	return errors.New(peer.Words())
 }
 
-func refusal(err error) error {
-	var stream *conn.StreamError
-	if errors.As(err, &stream) && stream.Code == wire.StreamCode_STREAM_CODE_LIMIT {
-		return &ingress.RefusedError{Reason: "too many request bodies are in flight"}
-	}
-	return &EngineError{Err: err}
-}
-
 func (g *generation) response(ctx context.Context, owner conn.Owner, reply *wire.FetchWorkerReply) (_ *cellcall.Response, err error) {
 	answer := reply.GetResponse()
 	response := &cellcall.Response{Status: int(answer.GetHead().GetStatus()), Header: http.Header{}}
@@ -260,7 +270,7 @@ func (g *generation) response(ctx context.Context, owner conn.Owner, reply *wire
 			}
 			response.Upgraded = wstunnel.Ending(stream, cancel)
 		} else {
-			if target == nil || !g.node.cells.host.MayAnswerWith(owner.ReqID, target.GetId(), target.GetScope(), g.app) {
+			if target == nil || !g.node.cells.host.MayAnswerWith(owner.ReqID, target.GetId(), target.GetScope(), g.slot.id) {
 				return nil, errors.New("the Worker answered with a WebSocket that its calls did not get")
 			}
 			hibernatable, taken := g.node.cells.sockets.Take(target.GetId(), target.GetScope())
@@ -279,6 +289,9 @@ func (g *generation) response(ctx context.Context, owner conn.Owner, reply *wire
 	for _, header := range answer.GetHead().GetHeaders() {
 		name := http.CanonicalHeaderKey(header.GetName())
 		response.Header[name] = append(response.Header[name], string(header.GetValue()))
+	}
+	if own := answer.GetWebsocket().GetWorkerWsId() != 0; !own && answer.GetBody().GetStream() == 0 {
+		g.node.cells.host.WorkerAnswered(owner.ReqID)
 	}
 	switch body := answer.GetBody().GetKind().(type) {
 	case *wire.Body_Inline:
@@ -299,13 +312,8 @@ func (g *generation) response(ctx context.Context, owner conn.Owner, reply *wire
 }
 
 func (g *generation) superseded() bool {
-	for _, slot := range g.node.cells.slots.ordered {
-		if slot.id == g.app {
-			current := slot.current.Load()
-			return current != nil && current != g
-		}
-	}
-	return false
+	current := g.slot.current.Load()
+	return current != nil && current != g
 }
 
 func wireHeaders(header http.Header) []*wire.Header {
@@ -401,5 +409,6 @@ func (b *engineBody) Close() error {
 		b.host.WorkerStops(b.request)
 	}
 	b.stream.Cancel(streamCode(b.ctx))
+	b.host.WorkerAnswered(b.request)
 	return nil
 }

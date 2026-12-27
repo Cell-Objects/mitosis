@@ -19,7 +19,7 @@ type command struct {
 	database    string
 	sql, file   *string
 	project     *string
-	fleet       common.FleetFlags
+	fleet       common.AppFlags
 	json        bool
 	allowPublic bool
 }

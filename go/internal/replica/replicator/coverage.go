@@ -53,6 +53,9 @@ func (r *Replicator) CoveredTXID(ctx context.Context, cell string, epoch, needed
 func (l *Ledger) coveredTXID(key cellKey) (uint64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.isGone(key.cell) {
+		return math.MaxUint64, true
+	}
 	covered, ok := l.covered[key]
 	return covered, ok
 }

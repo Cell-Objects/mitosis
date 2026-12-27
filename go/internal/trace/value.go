@@ -65,11 +65,11 @@ func (e *encoder) value(v any, depth int, typed, vars bool) {
 		if x == nil {
 			e.b = append(e.b, "null"...)
 		} else {
-			e.text(x.Redacted())
+			e.text(x.String())
 		}
 		return
 	case url.URL:
-		e.text(x.Redacted())
+		e.text(x.String())
 		return
 	case proto.Message:
 		if x == nil {

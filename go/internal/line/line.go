@@ -69,6 +69,8 @@ func Server(head, idle time.Duration) *http.Server {
 	return &http.Server{ReadHeaderTimeout: head, IdleTimeout: idle}
 }
 
+const MaxAnswerHead = 400 << 10
+
 func Transport(idle time.Duration) *http.Transport {
 	return &http.Transport{IdleConnTimeout: idle}
 }

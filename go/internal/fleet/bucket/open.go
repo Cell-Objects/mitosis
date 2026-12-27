@@ -35,18 +35,18 @@ func ParseSpec(spec string) Spec {
 }
 
 type OpenOptions struct {
-	URL                 string
-	Endpoint            string
-	Region              string
-	Credentials         *StaticCredentials `optional:"the environment's or the machine's credentials"`
-	App                 string
-	NoProxy             bool
-	Dial                DialFunc `optional:"a plain connection: the node's own buckets go wherever the operator says"`
-	Remote, NoRedirects bool
-	Env                 Environment `optional:"the process's environment"`
-	AzureEnv            AzureEnv
-	Timeouts            Timeouts
-	Store               StoreOptions
+	URL         string
+	Endpoint    string
+	Region      string
+	Credentials *StaticCredentials `optional:"the environment's or the machine's credentials"`
+	App         string
+	NoProxy     bool
+	Dial        DialFunc `optional:"a plain connection: the node's own buckets go wherever the operator says"`
+	Remote      bool
+	Env         Environment `optional:"the process's environment"`
+	AzureEnv    AzureEnv
+	Timeouts    Timeouts
+	Store       StoreOptions
 }
 
 func Open(ctx context.Context, o OpenOptions) (*Store, error) {
@@ -66,7 +66,7 @@ func Open(ctx context.Context, o OpenOptions) (*Store, error) {
 		if o.NoProxy {
 			return nil, configError("%s %s:// bucket cannot ignore the proxy settings", article, scheme)
 		}
-		if o.Dial != nil || o.Remote || o.NoRedirects {
+		if o.Dial != nil || o.Remote {
 			return nil, configError("%s %s:// bucket cannot be an application's own R2 bucket", article, scheme)
 		}
 		if o.Endpoint != "" {
@@ -90,7 +90,7 @@ func Open(ctx context.Context, o OpenOptions) (*Store, error) {
 	case BackendS3:
 		b, err = OpenS3(S3Options{
 			Bucket: spec.Name, Endpoint: o.Endpoint, Region: o.Region, Credentials: o.Credentials,
-			App: o.App, NoProxy: o.NoProxy, Dial: o.Dial, Remote: o.Remote, NoRedirects: o.NoRedirects,
+			App: o.App, NoProxy: o.NoProxy, Dial: o.Dial, Remote: o.Remote,
 			Env: o.Env, Timeouts: o.Timeouts,
 		})
 	case BackendGCS:

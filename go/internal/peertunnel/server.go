@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -35,7 +34,7 @@ type Owner interface {
 
 type Verifier interface {
 	Source() string
-	Verify(method, pathAndQuery string, header http.Header, body []byte, expectedTarget string) error
+	Open(method, pathAndQuery string, header http.Header, expectedTarget string, body io.Reader, limit int64) ([]byte, error)
 }
 
 type Server struct {
@@ -106,24 +105,9 @@ func (s *Server) exit(c *call) {
 	s.calls.Done()
 }
 
-type provenKey struct{}
-
-func ConnContext(ctx context.Context, _ net.Conn) context.Context {
-	return context.WithValue(ctx, provenKey{}, new(atomic.Bool))
-}
-
 func (s *Server) admit(r *http.Request) error {
-	proven, _ := r.Context().Value(provenKey{}).(*atomic.Bool)
-	if proven != nil && proven.Load() {
-		return nil
-	}
-	if err := s.verifier.Verify(r.Method, r.RequestURI, r.Header, nil, s.verifier.Source()); err != nil {
-		return err
-	}
-	if proven != nil && r.ProtoMajor == 2 {
-		proven.Store(true)
-	}
-	return nil
+	_, err := s.verifier.Open(r.Method, r.RequestURI, r.Header, s.verifier.Source(), http.NoBody, 0)
+	return err
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +121,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost || r.URL.Path != fetchPath && r.URL.Path != rpcPath {
-		reply.Write(w, http.StatusNotFound, "unknown peer call")
+		reply.WriteWords(w, http.StatusNotFound, "unknown peer call")
 		return
 	}
 	ctx, cancel := context.WithCancelCause(traceServe(s.ctx, r))
@@ -145,7 +129,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c := &call{w: w, r: r, control: http.NewResponseController(w), cancel: cancel}
 	if !s.enter(c) {
 		w.Header().Set(StaleRouteHeader, StaleRouteValue)
-		reply.Write(w, http.StatusServiceUnavailable, ErrShutdown.Error())
+		reply.WriteWords(w, http.StatusServiceUnavailable, ErrShutdown.Error())
 		return
 	}
 	defer s.exit(c)
@@ -214,7 +198,7 @@ func (s *Server) dispatch(ctx context.Context, c *call) *Answer {
 	}
 	fetch := &Fetch{
 		Scope: scope, Name: name, Method: header.Get(methodHeader), URL: header.Get(urlHeader),
-		CapacityHandoff: len(header[handoffHeader]) > 0, Header: fromAppHeader(header),
+		CapacityHandoff: len(header[handoffHeader]) > 0, Header: fromAppHeader(header), Visitor: header.Get(visitorHeader),
 	}
 	if id, ok := ParseRequestID(header.Get(requestIDHeader)); ok {
 		fetch.RequestID = id
@@ -227,7 +211,7 @@ func (s *Server) dispatch(ctx context.Context, c *call) *Answer {
 
 func (s *Server) rpc(ctx context.Context, scope, name string, c *call) *Answer {
 	header := c.r.Header
-	rpc := &RPC{Scope: scope, Name: name, JSON: header.Get("Content-Type") != "application/octet-stream"}
+	rpc := &RPC{Scope: scope, Name: name, JSON: header.Get("Content-Type") != "application/octet-stream", Visitor: header.Get(visitorHeader)}
 	var ok bool
 	if rpc.Method, ok = visible(header.Get(rpcMethodHeader)); !ok || len(header[rpcMethodHeader]) == 0 {
 		return Text(http.StatusBadRequest, "RPC method header is missing")
@@ -261,7 +245,7 @@ func Deny(w http.ResponseWriter, err error) {
 			w.Header().Set(StaleRouteHeader, StaleRouteValue)
 		}
 	}
-	reply.Write(w, status, err.Error())
+	reply.WriteWords(w, status, err.Error())
 }
 
 func Text(status int, body string) *Answer {

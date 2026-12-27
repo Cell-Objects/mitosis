@@ -28,7 +28,7 @@ type refusals struct {
 
 func (r *refusals) note(err error, dialing bool) {
 	var denied *Denied
-	if r.log == nil || !errors.As(err, &denied) {
+	if r == nil || !errors.As(err, &denied) {
 		return
 	}
 	t := denied.Target
@@ -81,8 +81,14 @@ func (r *refusals) note(err error, dialing bool) {
 		summary()
 	}
 	if write {
-		r.log.Warn("worker egress refused", "event", "egress_refused", "channel", channel, "scheme", dash(t.Scheme),
-			"host", bare(t.Host), "port", strconv.Itoa(int(t.Port)), "ip", bare(ip), "reason", bare(denied.Why), "from", dash(t.From))
+		var advice []any
+		if entry := denied.entry(); entry != "" {
+			advice = []any{"advice", "to open it, add " + entry + " to " + AllowVar}
+		}
+		r.log.Warn("worker egress refused", append([]any{
+			"event", "egress_refused", "channel", channel, "scheme", dash(t.Scheme),
+			"host", bare(t.Host), "port", strconv.Itoa(int(t.Port)), "ip", bare(ip), "reason", bare(denied.Why), "from", dash(t.From),
+		}, advice...)...)
 	}
 }
 

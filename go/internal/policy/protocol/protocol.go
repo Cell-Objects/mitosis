@@ -37,7 +37,7 @@ var Contracts = []Contract{
 		Name:     "engine protocol: every message between the node and an engine",
 		Packages: []string{"proto/engine/v1", "go/internal/engine/wire", "go/internal/engine/conn"},
 		Schema:   "proto/engine/v1/engine.proto; docs/engine-protocol.md",
-		Version:  "wire.ProtocolVersion=22",
+		Version:  "wire.ProtocolVersion=25",
 		Golden:   []string{"proto/engine/v1/testdata/golden.txt", "proto/engine/v1/testdata/version.txt"},
 		Writers:  []Writer{ThisBuild, Engine},
 		Encoding: Protobuf,
@@ -46,7 +46,7 @@ var Contracts = []Contract{
 	{
 		Name:     "peer calls: a request for a cell another node owns (/peer/call/, /peer/abort/)",
 		Packages: []string{"go/internal/peertunnel", "go/internal/fleet/peerauth"},
-		Schema:   "go/internal/peertunnel/doc.go: HTTP/2, x-cells-* headers, HMAC proof per connection",
+		Schema:   "go/internal/peertunnel/doc.go: HTTP/2, x-cells-* headers, an HMAC proof on every call",
 		Version:  "peerauth.ProtocolVersion=5",
 		Writers:  []Writer{ThisBuild, OtherGoVersions},
 		Encoding: Headers,
@@ -93,7 +93,7 @@ var Contracts = []Contract{
 		Decoding: "a note is an empty object, read by its name only (alarm.ParseNote; one it cannot read is left alone)",
 	},
 	{
-		Name:     "deployment records: manifest, asset index, deploy pointer, Queue consumer attachment",
+		Name:     "deployment records: manifest, asset index, deploy pointer",
 		Packages: []string{"go/internal/fleet/protocol", "go/internal/deploy"},
 		Schema:   "go/internal/fleet/protocol/doc.go",
 		Version:  "manifest schema_version=1",

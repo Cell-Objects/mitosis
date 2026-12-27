@@ -13,6 +13,7 @@ var packageTargets = map[string]string{
 	"internal/node":                    "cellobjects",
 	"internal/ingress":                 "cellobjects",
 	"internal/enginecalls":             "cellobjects",
+	"internal/servicebindings":         "cellobjects",
 	"internal/actor":                   "cellobjects::actor",
 	"internal/replica":                 "cellobjects::ltx_repl",
 	"internal/nodelog":                 "cellobjects::node_log",

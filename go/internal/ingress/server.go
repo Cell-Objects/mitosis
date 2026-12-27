@@ -41,6 +41,8 @@ type Server struct {
 	running          atomic.Int64
 	serving          sync.WaitGroup
 	conns            connections
+	otherName        sync.Once
+	visitors         visitors
 }
 
 type connections struct {
@@ -86,6 +88,7 @@ func New(config Config) *Server {
 		config.StallLimit = config.Lines.Visitor.NotReading
 	}
 	s := &Server{config: config, splices: config.Splices}
+	s.visitors.limit, s.visitors.every = int64(config.VisitorConnections), roomEvery
 	if s.splices == nil {
 		s.splices = &wstunnel.Splices{Linger: config.Lines.Visitor.Socket.Close}
 	}
@@ -96,7 +99,9 @@ func New(config Config) *Server {
 			endUnanswered(w)
 			return
 		}
-		s.newExchange(w, r).run(s.servePublic)
+		x := s.newExchange(w, r)
+		x.held, x.candid = config.Unfinished.Begin(x.giveWay), config.ShowErrors
+		x.run(s.servePublic)
 	})
 	s.internal = s.httpServer("internal", peer.Idle, peer.Idle, s.gate)
 	peertunnel.Configure(s.internal, peer)
@@ -129,7 +134,7 @@ func (s *Server) httpServer(surface string, head, idle time.Duration, handle htt
 func (s *Server) gate(w http.ResponseWriter, r *http.Request) {
 	admitted := s.config.Operator.Admit(r)
 	x := s.newExchange(w, r)
-	x.uncounted = strings.HasPrefix(x.path, "/peer/")
+	x.uncounted, x.candid = strings.HasPrefix(x.path, "/peer/"), true
 	x.run(func(x *exchange) {
 		switch {
 		case r.ProtoMajor == 1 && tooManyHeaders(x.header):
@@ -159,15 +164,17 @@ func (s *Server) serveRecovery(x *exchange) {
 	x.text(http.StatusServiceUnavailable, "predecessor recovery in progress")
 }
 
-func (s *Server) ServeInternal(listener net.Listener) { s.serve(s.internal, listener, -1) }
-
-func (s *Server) ServePublic(listener net.Listener) {
-	s.serve(s.public, listener, s.config.StallLimit)
+func (s *Server) ServeInternal(listener net.Listener) {
+	s.serve(s.internal, stallListener{listener, -1})
 }
 
-func (s *Server) serve(server *http.Server, listener net.Listener, stallLimit time.Duration) {
+func (s *Server) ServePublic(listener net.Listener) {
+	s.serve(s.public, visitorListener{stallListener{listener, s.config.StallLimit}, s})
+}
+
+func (s *Server) serve(server *http.Server, listener net.Listener) {
 	s.serving.Go(func() {
-		err := server.Serve(stallListener{listener, stallLimit})
+		err := server.Serve(listener)
 		if !errors.Is(err, http.ErrServerClosed) {
 			s.config.Log.Error("a listener stopped", "event", "listener_failed", "address", listener.Addr(), logline.Error(err))
 		}
@@ -179,7 +186,9 @@ type stallListener struct {
 	limit time.Duration
 }
 
-func (l stallListener) Accept() (net.Conn, error) {
+func (l stallListener) Accept() (net.Conn, error) { return l.accept() }
+
+func (l stallListener) accept() (*conn, error) {
 	accepted, err := l.Listener.Accept()
 	if err != nil {
 		return nil, err
@@ -292,7 +301,7 @@ func (a *admission) describe() []string {
 	a.mu.Unlock()
 	described := make([]string, len(waiting))
 	for i, x := range waiting {
-		described[i] = fmt.Sprintf("%s %s %v", x.r.Method, x.path, time.Since(x.began).Round(time.Millisecond))
+		described[i] = fmt.Sprintf("%s %s %v", x.r.Method, x.pathInLog(), time.Since(x.began).Round(time.Millisecond))
 	}
 	return described
 }

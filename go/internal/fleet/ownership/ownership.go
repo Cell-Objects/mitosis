@@ -10,6 +10,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/records"
+	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/parts"
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
@@ -22,17 +23,19 @@ type Bucket interface {
 }
 
 type Options struct {
-	Bucket Bucket `required:"the owner records"`
-	Node   string
-	MonoMs func() uint64 `required:"times how long a lost record is held"`
-	Logger *slog.Logger
+	Bucket      Bucket `required:"the owner records"`
+	Node        string
+	MonoMs      func() uint64 `required:"times how long a lost record is held"`
+	Logger      *slog.Logger
+	LeaseIsOurs func(ctx context.Context) bool `optional:"only a node that holds no objects gives up what it owns"`
 }
 
 type Store struct {
-	bucket Bucket
-	node   string
-	logger *slog.Logger
-	lost   lostRecords
+	bucket      Bucket
+	node        string
+	leaseIsOurs func(ctx context.Context) bool
+	logger      *slog.Logger
+	lost        lostRecords
 }
 
 func New(o Options) *Store {
@@ -40,7 +43,7 @@ func New(o Options) *Store {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	return &Store{bucket: o.Bucket, node: o.Node, logger: o.Logger, lost: lostRecords{monoMs: o.MonoMs}}
+	return &Store{bucket: o.Bucket, node: o.Node, leaseIsOurs: o.LeaseIsOurs, logger: o.Logger, lost: lostRecords{monoMs: o.MonoMs}}
 }
 
 var ErrRecordLost = errors.New("ownership record lost")
@@ -53,7 +56,6 @@ var (
 )
 
 func (s *Store) Read(ctx context.Context, cell string) outcome.Read[core.OwnerRecord] {
-
 	var stored outcome.Found[[]byte]
 	switch read := s.bucket.Lookup(ctx, records.OwnerKey(cell)).(type) {
 	case outcome.Found[[]byte]:
@@ -87,8 +89,36 @@ func (s *Store) Read(ctx context.Context, cell string) outcome.Read[core.OwnerRe
 	return outcome.Found[core.OwnerRecord]{Value: record, Token: stored.Token}
 }
 
-func (s *Store) ReadForClaim(ctx context.Context, cell string) outcome.Read[core.OwnerRecord] {
+func (s *Store) GiveUp(ctx context.Context, cell string) {
+	if s.leaseIsOurs == nil {
+		return
+	}
+	record, found, err := outcome.Get(s.Read(ctx, cell))
+	if err != nil {
+		s.notGivenUp(ctx, cell, err)
+		return
+	}
+	if !found || record.Node != option.Some(s.node) {
+		return
+	}
+	if !s.leaseIsOurs(ctx) {
+		return
+	}
+	result := s.write(ctx, cell, records.Owner{Epoch: record.Epoch}, bucket.IfToken(record.Etag))
+	if err := outcome.WriteErr(result); err != nil {
+		s.notGivenUp(ctx, cell, err)
+		return
+	}
+	s.logger.InfoContext(ctx, "an object that this server's last run held is given up, because this run holds no objects; the next server that is asked opens it",
+		"event", "ownership_given_up", "cell", cell, "epoch", record.Epoch)
+}
 
+func (s *Store) notGivenUp(ctx context.Context, cell string, err error) {
+	s.logger.WarnContext(ctx, "an object that this server's last run held could perhaps not be given up; this is tried again when somebody asks for the object",
+		"event", "ownership_give_up_failed", "cell", cell, logline.Error(err))
+}
+
+func (s *Store) ReadForClaim(ctx context.Context, cell string) outcome.Read[core.OwnerRecord] {
 	if s.lost.held(cell) {
 		if trace.Fleet.On() {
 			trace.Fleet.Event(ctx, "fleet.ownership.read_for_claim", trace.Cell(cell), trace.Outcome("lost_held"))
@@ -96,7 +126,12 @@ func (s *Store) ReadForClaim(ctx context.Context, cell string) outcome.Read[core
 		return outcome.Failed[core.OwnerRecord]{Err: fmt.Errorf("%w: %s", ErrRecordLost, cell)}
 	}
 	result := s.Read(ctx, cell)
-	_, found, err := outcome.Get(result)
+	record, found, err := outcome.Get(result)
+	if s.leaseIsOurs != nil && found && record.Node == option.Some(s.node) {
+		s.GiveUp(ctx, cell)
+		result = s.Read(ctx, cell)
+		_, found, err = outcome.Get(result)
+	}
 	if err != nil || found {
 		return result
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/services/wake"
 	"github.com/Cell-Objects/mitosis-go/go/internal/testhooks"
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
+	"github.com/Cell-Objects/mitosis-go/go/internal/workflows"
 )
 
 const (
@@ -95,6 +96,8 @@ func (a *Actor) execute(effect core.Effect, immediate *[]core.Event) {
 		a.startAdoption(e)
 	case core.EffectCancelCellActivity:
 		a.cancelCellActivity(e, immediate)
+	case core.EffectStopComes:
+		a.opts.Engine.StopComes(e.Cell)
 	case core.EffectRestore:
 		a.restore(e)
 	case core.EffectStartRuntime:
@@ -121,9 +124,17 @@ func (a *Actor) execute(effect core.Effect, immediate *[]core.Event) {
 			testhooks.Pause("evict.ensuring", e.Cell, func() string { return fmt.Sprintf("epoch=%d", e.Epoch) })
 			err := replica.EnsureDurable(ctx, e.Cell, e.Epoch, e.Revocable)
 			a.warn(err, "durability proof failed", e.Cell)
-			return Completed{Event: core.EventDurabilityChecked{Op: e.Op, Result: unitResult(err, core.FailureAmbiguous)}}
+			done := Completed{Event: core.EventDurabilityChecked{Op: e.Op, Result: unitResult(err, core.FailureAmbiguous)}}
+			if errors.Is(err, ErrStopLostItsProof) {
+				done.lost = &lostRun{cell: e.Cell, epoch: e.Epoch, op: e.Op}
+			}
+			return done
 		})
 	case core.EffectAwaitDurable:
+		if e.Position == NeverProven {
+			*immediate = append(*immediate, core.EventDurableReached{Op: e.Op, Result: option.Err[uint64](core.FailureDefinite), Source: core.ProofSourceBucket})
+			return
+		}
 		replica := a.opts.Replica
 		a.start("await_durable", e.Op, e.Cell, func(ctx context.Context) Completed {
 			if trace.Actor.On() {
@@ -193,7 +204,7 @@ func (a *Actor) refusedSocket(cell string) {
 	if a.socketsLogged && now-a.socketsLoggedMs < refusedSocketLogEveryMs {
 		return
 	}
-	a.log.Warn("refused WebSockets: their cell does not run here, is leaving, or its outbound budget is spent",
+	a.log.Warn("refused connections: their cell does not run here, is leaving, or its outbound budget is spent",
 		"cell", cell, "refused", a.socketsRefused)
 	a.socketsRefused, a.socketsLoggedMs, a.socketsLogged = 0, now, true
 }
@@ -281,16 +292,12 @@ type noteProgress struct {
 }
 
 func (a *Actor) carryOut(effects []core.Effect, immediate *[]core.Event) {
-	marked := false
-	for i, effect := range effects {
-		if _, cuts := effect.(core.EffectCancelCellActivity); cuts && !marked {
-			marked = true
-			for _, later := range effects[i:] {
-				if cut, is := later.(core.EffectCancelCellActivity); is {
-					a.opts.DrainPins.Mark(cut.Requests, CancelStopping)
-				}
-			}
+	for _, effect := range effects {
+		if cut, is := effect.(core.EffectCancelCellActivity); is {
+			a.opts.DrainPins.Mark(cut.Requests, CancelStopping)
 		}
+	}
+	for _, effect := range effects {
 		a.execute(effect, immediate)
 	}
 }
@@ -350,7 +357,9 @@ func (a *Actor) coverAlarm(cell string, immediate *[]core.Event) {
 
 func (a *Actor) restore(e core.EffectRestore) {
 	replica := a.opts.Replica
+	before := a.lostRuns[e.Cell]
 	a.startTimed("restore", e.Op, e.Cell, stageRestore, func(ctx context.Context) core.Event {
+		before.awaitEnd(ctx, a.opts.Env)
 		outcome, err := replica.Restore(ctx, e.Cell, e.Spec)
 		a.warn(err, "restore failed", e.Cell)
 		return core.EventRestoreCompleted{Op: e.Op, Result: toResult(outcome, err, core.FailureDefinite)}
@@ -363,21 +372,25 @@ func (a *Actor) startRuntime(e core.EffectStartRuntime) {
 	if timing := a.routes[e.Cell]; timing != nil {
 		fresh = timing.fresh.UnwrapOr(false)
 	}
-	var owed func(ctx context.Context)
+	var owed func(ctx context.Context) (lost bool)
 	var ref watchRef
 	if proof, found := a.owedProofs[e.Cell]; found {
 		delete(a.owedProofs, e.Cell)
 		if proof.epoch == e.Epoch {
 			var lost context.Context
 			lost, ref = a.watchProof(e.Cell, proof.engine)
-			owed = func(ctx context.Context) { a.proveCommitted(ctx, "eviction_given_up", e.Cell, e.Epoch, lost) }
+			owed = func(ctx context.Context) bool {
+				return a.proveCommitted(ctx, "eviction_given_up", e.Cell, e.Epoch, lost)
+			}
 		}
 	}
 	a.starts[e.Cell] = e.Op
 	engineOf := make(chan string, 1)
+	var unproven *lostRun
 	a.startTimed("start_runtime", e.Op, e.Cell, stageIsolateStartup, func(ctx context.Context) core.Event {
-		if owed != nil {
-			owed(ctx)
+		if owed != nil && owed(ctx) {
+			unproven = &lostRun{cell: e.Cell, epoch: e.Epoch, op: e.Op}
+			return core.EventRuntimeLost{Op: e.Op}
 		}
 		placed, err := engine.Start(ctx, e.Cell, e.Epoch, fresh)
 		if err != nil {
@@ -399,7 +412,7 @@ func (a *Actor) startRuntime(e core.EffectStartRuntime) {
 		case done.started.engine = <-engineOf:
 		default:
 		}
-		done.watched = ref
+		done.watched, done.lost = ref, unproven
 		return done
 	}
 }
@@ -523,8 +536,8 @@ func (a *Actor) stopRuntime(e core.EffectStopRuntime) {
 		a.start("swap_out", e.Op, e.Cell, func(ctx context.Context) Completed {
 			testhooks.Pause("swap.out", e.Cell, func() string { return fmt.Sprintf("epoch=%d", e.Epoch) })
 			done := release(ctx)
-			if _, stopped := done.Event.(core.EventRuntimeStopped); stopped {
-				a.proveCommitted(ctx, "swap", e.Cell, e.Epoch, lost)
+			if _, stopped := done.Event.(core.EventRuntimeStopped); stopped && a.proveCommitted(ctx, "swap", e.Cell, e.Epoch, lost) {
+				done = Completed{Event: core.EventRuntimeLost{Op: e.Op}, lost: &lostRun{cell: e.Cell, epoch: e.Epoch, op: e.Op}}
 			}
 			done.watched = ref
 			return done
@@ -669,6 +682,10 @@ func (a *Actor) fireAlarm(e core.EffectFireAlarm) {
 			}
 		}()
 		result := option.Err[core.AlarmFinishedOutcome](core.FailureAmbiguous)
+		ordinaryMs := uint64(0)
+		if workflows.IsInstance(e.Cell) {
+			ordinaryMs = a.opts.AlarmRunMs
+		}
 		overran, resent, lost := false, false, false
 		refused, pauseMs := 0, uint64(0)
 	waiting:
@@ -717,7 +734,7 @@ func (a *Actor) fireAlarm(e core.EffectFireAlarm) {
 					slog.Uint64("give_up_ms", backstop.giveUpMs), slog.Bool("stop_asked", stopAsked), slog.Int("refused", refused),
 					slog.Bool("abort", step == backstopAbort), slog.Bool("relay", step == backstopRelay), slog.Bool("give_up", step == backstopGiveUp))
 			}
-			if !overran && !paused {
+			if !overran && !paused && elapsed >= ordinaryMs {
 				overran = true
 				ledger.RanLong()
 				a.log.Warn("alarm handler still running past the operation deadline; it is not fired again while it runs",

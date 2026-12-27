@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/actor"
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
@@ -66,10 +67,11 @@ type RPC struct {
 	ArgsStream io.ReadCloser
 	ArgsLength int64
 	JSON       bool
+	Origin     Origin
 }
 
 func (h *Host) admitLocked(c *cell, node *conn.Node, id uint64) *request {
-	r := &request{id: id, cell: c, node: node}
+	r := &request{id: id, cell: c, node: node, chain: Chain{Running: new(atomic.Int32)}}
 	h.requests[id] = r
 	h.given[id] = &givenSockets{keys: 1}
 	if c != nil {
@@ -97,17 +99,27 @@ func (h *Host) tunnelOf(r *request, upgrade *wire.WsUpgrade) (net.Conn, bool) {
 }
 
 func (h *Host) TrackWorker(node *conn.Node, id uint64) error {
-	return h.TrackAppWorker(node, id, "", 0)
+	return h.TrackWorkerCall(node, id, WorkerCall{})
 }
 
-func (h *Host) TrackAppWorker(node *conn.Node, id uint64, app string, generation uint64) error {
+type WorkerCall struct {
+	App        string
+	Generation uint64
+	Script     string
+	Chain      Chain
+}
+
+func (h *Host) TrackWorkerCall(node *conn.Node, id uint64, call WorkerCall) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.requests[id] != nil {
 		return fmt.Errorf("request id %d is in use", id)
 	}
 	r := h.admitLocked(nil, node, id)
-	r.app, r.generation = app, generation
+	r.call = call
+	if call.Chain.Running != nil {
+		r.chain = call.Chain
+	}
 	return nil
 }
 
@@ -120,6 +132,14 @@ func (h *Host) UntrackWorker(id uint64) {
 }
 
 func (h *Host) WorkerStops(id uint64) { h.leaves(id) }
+
+func (h *Host) WorkerAnswered(id uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r := h.requests[id]; r != nil {
+		r.answered = true
+	}
+}
 
 func (h *Host) leaves(id uint64) {
 	h.mu.Lock()
@@ -171,6 +191,7 @@ func (h *Host) begin(ctx context.Context, name string, client actor.ClientReques
 	}
 	r := h.admitLocked(c, c.node, id)
 	r.unsent = true
+	r.chain = ChainOf(ctx)
 	if cut := actor.Cut(ctx); cut != nil {
 		h.dropLocked(r)
 		traceAbort(r, "not_begun", cut)
@@ -212,7 +233,7 @@ func (h *Host) settle(r *request, failure *wire.Error, positions *wire.GatePosit
 	return t, nil
 }
 
-func (h *Host) run(ctx context.Context, c *cell, r *request, m *wire.ToEngine, brought *lifecycle.Scope, feed func()) (*wire.FromEngine, error) {
+func (h *Host) run(ctx context.Context, c *cell, r *request, m *wire.ToEngine, brought *lifecycle.Scope, uploads []*conn.Upload, body *source) (*wire.FromEngine, error) {
 	m.Cell, m.Epoch, m.ReqId = c.name, c.epoch, r.id
 	traceSend(ctx, m)
 	waiting, release := actor.UntilCut(ctx)
@@ -227,10 +248,12 @@ func (h *Host) run(ctx context.Context, c *cell, r *request, m *wire.ToEngine, b
 			traceAbort(r, "sent_behind", nil)
 			h.sendAbort(c.node, c.name, c.epoch, &wire.Abort{Target: &wire.Abort_TargetReqId{TargetReqId: r.id}}, reason)
 		}
-		feed()
+		for _, upload := range uploads {
+			h.feed(ctx, upload.Stream(), body)
+		}
 	}
 	outcome := c.node.AskWith(ctx, m, conn.Options[*wire.FromEngine]{
-		Queue: waiting, Cut: func() error { return actor.Cut(ctx) }, Sent: sent, Answer: brought,
+		Queue: waiting, Cut: func() error { return actor.Cut(ctx) }, Uploads: uploads, Sent: sent, Answer: brought,
 		Late: func(o conn.Outcome[*wire.FromEngine]) { h.saved(c, lateAnswer(o), "late-answer") },
 	})
 	reply, left, err := h.requestReply(ctx, waiting, r, outcome)
@@ -280,6 +303,31 @@ func neverRan(o conn.Outcome[*wire.FromEngine], err error) (actor.NotRunError, b
 	return actor.NotRunError{}, false
 }
 
+type arrival struct {
+	streams lifecycle.Scope
+	unread  wire.StreamCode
+	body    *conn.RecvStream
+	err     error
+}
+
+func (a *arrival) take(node *conn.Node, handle uint64, owner conn.Owner) {
+	a.unread = wire.StreamCode_STREAM_CODE_CLOSED
+	a.body, a.err = node.Claim(handle, owner)
+}
+
+func (a *arrival) passOn() (*conn.RecvStream, error) {
+	body := a.body
+	a.body = nil
+	return body, a.err
+}
+
+func (a *arrival) end() {
+	if a.body != nil {
+		a.body.Cancel(a.unread)
+	}
+	a.streams.End(&conn.StreamError{Code: a.unread})
+}
+
 func (h *Host) Fetch(ctx context.Context, f *Fetch) (actor.Answer[*Response], error) {
 	body := newSource(f.BodyStream)
 	answer, err := h.fetch(ctx, f, body)
@@ -308,33 +356,30 @@ func (h *Host) fetch(ctx context.Context, f *Fetch, source *source) (_ actor.Ans
 	if f.Name != "" {
 		fetch.Name = &f.Name
 	}
-	var upload *conn.SendStream
+	var uploads []*conn.Upload
 	switch {
 	case f.BodyStream != nil:
-		if upload, err = c.node.OpenStream(owner, max(f.BodyLength, -1)); err != nil {
-			h.drop(r)
-			return answer, fmt.Errorf("the request body: %w", err)
-		}
-		fetch.Body = &wire.Body{Kind: &wire.Body_Stream{Stream: upload.Handle()}}
+		uploads = []*conn.Upload{{Length: max(f.BodyLength, -1), Name: func(handle uint64) {
+			fetch.Body = &wire.Body{Kind: &wire.Body_Stream{Stream: handle}}
+		}}}
 	case len(f.Body) > 0:
 		fetch.Body = &wire.Body{Kind: &wire.Body_Inline{Inline: f.Body}}
 	}
-	var brought lifecycle.Scope
-	unread := wire.StreamCode_STREAM_CODE_DISCONNECTED
-	defer func() { brought.End(&conn.StreamError{Code: unread}) }()
-	reply, err := h.run(ctx, c, r, &wire.ToEngine{Msg: &wire.ToEngine_FetchCell{FetchCell: fetch}}, &brought, func() { h.feed(ctx, upload, source) })
+	came := arrival{unread: wire.StreamCode_STREAM_CODE_DISCONNECTED}
+	defer came.end()
+	reply, err := h.run(ctx, c, r, &wire.ToEngine{Msg: &wire.ToEngine_FetchCell{FetchCell: fetch}}, &came.streams, uploads, source)
 	if err != nil {
 		return answer, err
 	}
-	unread = wire.StreamCode_STREAM_CODE_CLOSED
 	result := reply.GetFetchCellReply()
+	came.take(c.node, result.GetResponse().GetBody().GetStream(), owner)
 	if err := h.awaitHolds(ctx, r, result.GetError(), true); err != nil {
 		h.saved(c, result.GetPositions(), "no-alarm-note")
 		return answer, err
 	}
 	t, err := h.settle(r, result.GetError(), result.GetPositions())
 	if err != nil {
-		unread = wire.StreamCode_STREAM_CODE_GATE_REFUSED
+		came.unread = wire.StreamCode_STREAM_CODE_GATE_REFUSED
 		return answer, err
 	}
 	answer.Sampled, answer.Write, answer.Observed, answer.Epoch = t.sampled, t.write, t.observed, c.epoch
@@ -370,7 +415,7 @@ func (h *Host) fetch(ctx context.Context, f *Fetch, source *source) (_ actor.Ans
 	case *wire.Body_Inline:
 		response.Body = body.Inline
 	case *wire.Body_Stream:
-		stream, err := c.node.Claim(body.Stream, owner)
+		stream, err := came.passOn()
 		if err != nil {
 			return answer, fmt.Errorf("the response body: %w", err)
 		}
@@ -396,12 +441,12 @@ func (h *Host) rpc(ctx context.Context, call *RPC, args *source) (actor.Answer[R
 		return answer, err
 	}
 	owner := conn.Owner{Cell: c.name, Epoch: c.epoch, ReqID: r.id}
-	rpc := &wire.RpcCell{Method: call.Method, Args: &wire.RpcData{Kind: &wire.RpcData_V8{V8: call.Args}}}
+	rpc := &wire.RpcCell{Method: call.Method, Args: &wire.RpcData{Kind: &wire.RpcData_V8{V8: call.Args}}, Order: call.Origin.Order}
 	length := call.ArgsLength
 	if args == nil && !call.JSON && len(call.Args) > RPCInline {
 		args, length = newSource(io.NopCloser(bytes.NewReader(call.Args))), int64(len(call.Args))
 	}
-	var upload *conn.SendStream
+	var uploads []*conn.Upload
 	switch {
 	case call.JSON && args != nil:
 		h.drop(r)
@@ -409,31 +454,28 @@ func (h *Host) rpc(ctx context.Context, call *RPC, args *source) (actor.Answer[R
 	case call.JSON:
 		rpc.Args.Kind = &wire.RpcData_Json{Json: string(call.Args)}
 	case args != nil:
-		if upload, err = c.node.OpenStream(owner, max(length, -1)); err != nil {
-			h.drop(r)
-			return answer, fmt.Errorf("the RPC arguments: %w", err)
-		}
-		rpc.Args.Kind = &wire.RpcData_V8Stream{V8Stream: upload.Handle()}
+		uploads = []*conn.Upload{{Length: max(length, -1), Name: func(handle uint64) {
+			rpc.Args.Kind = &wire.RpcData_V8Stream{V8Stream: handle}
+		}}}
 	}
 	if call.Name != "" {
 		rpc.Name = &call.Name
 	}
-	var brought lifecycle.Scope
-	unread := wire.StreamCode_STREAM_CODE_DISCONNECTED
-	defer func() { brought.End(&conn.StreamError{Code: unread}) }()
-	reply, err := h.run(ctx, c, r, &wire.ToEngine{Msg: &wire.ToEngine_RpcCell{RpcCell: rpc}}, &brought, func() { h.feed(ctx, upload, args) })
+	came := arrival{unread: wire.StreamCode_STREAM_CODE_DISCONNECTED}
+	defer came.end()
+	reply, err := h.run(ctx, c, r, &wire.ToEngine{Msg: &wire.ToEngine_RpcCell{RpcCell: rpc}}, &came.streams, uploads, args)
 	if err != nil {
 		return answer, err
 	}
-	unread = wire.StreamCode_STREAM_CODE_CLOSED
 	result := reply.GetRpcCellReply()
+	came.take(c.node, result.GetData().GetV8Stream(), owner)
 	if err := h.awaitHolds(ctx, r, result.GetError(), true); err != nil {
 		h.saved(c, result.GetPositions(), "no-alarm-note")
 		return answer, err
 	}
 	t, err := h.settle(r, result.GetError(), result.GetPositions())
 	if err != nil {
-		unread = wire.StreamCode_STREAM_CODE_GATE_REFUSED
+		came.unread = wire.StreamCode_STREAM_CODE_GATE_REFUSED
 		return answer, err
 	}
 	answer.Sampled, answer.Write, answer.Observed, answer.Epoch = t.sampled, t.write, t.observed, c.epoch
@@ -446,7 +488,7 @@ func (h *Host) rpc(ctx context.Context, call *RPC, args *source) (actor.Answer[R
 	case *wire.RpcData_V8:
 		answer.Value.Value = data.V8
 	case *wire.RpcData_V8Stream:
-		stream, err := c.node.Claim(data.V8Stream, owner)
+		stream, err := came.passOn()
 		if err != nil {
 			return answer, fmt.Errorf("the RPC result: %w", err)
 		}
@@ -497,9 +539,6 @@ func (s *source) settle(err error) {
 }
 
 func (h *Host) feed(ctx context.Context, to *conn.SendStream, s *source) {
-	if s == nil {
-		return
-	}
 	s.fed = true
 	h.work.Go(func() { h.upload(ctx, to, s.from) })
 }

@@ -23,8 +23,22 @@ func (t *Table) CheckDerived() (wrong []string) {
 	return d.words
 }
 
+type differ struct{ words []string }
+
+func (d *differ) text(name string, mine, again any) {
+	if mine != again {
+		d.words = append(d.words, fmt.Sprintf("%s is %+v, should be %+v", name, mine, again))
+	}
+}
+
+func list[T comparable](d *differ, name string, mine, again []T) {
+	if !slices.Equal(mine, again) {
+		d.words = append(d.words, fmt.Sprintf("%s are %+v, should be %+v", name, mine, again))
+	}
+}
+
 func (r Room) flaws() (flaws []string) {
-	runs := answersToday(View(r.Phase))
+	_, runs := running(r.Phase)
 	_, firing := r.Alarm.(Firing)
 	_, leaving := r.Phase.(EnsuringDurability)
 	if firing && (!runs || leaving) {
@@ -49,12 +63,12 @@ func (r Room) flaws() (flaws []string) {
 
 type remade struct {
 	quiescing, swapping, releasing, adopting, resuming, confirming []core.CellId
-	startPlaces, evicting, releasable                              []core.CellId
+	startPlaces, evicting, releasable, stopComes                   []core.CellId
 	activationQueue, capacityQueue                                 []queued
 	timedOut                                                       []core.OpId
 	ops                                                            map[core.OpId]core.CellId
 	drain, move                                                    []used
-	versions                                                       map[uint64][]core.CellId
+	versions, passedOver                                           map[uint64][]core.CellId
 	heaps                                                          map[core.HeapId]*remadeHeap
 	noHeap, shedLast                                               []used
 	places, held, sockets, outbound, renewing                      uint
@@ -76,9 +90,12 @@ type remadeHeap struct {
 }
 
 func remake(t *Table) remade {
-	made := remade{ops: map[core.OpId]core.CellId{}, versions: map[uint64][]core.CellId{}, heaps: map[core.HeapId]*remadeHeap{}}
+	made := remade{
+		ops: map[core.OpId]core.CellId{}, heaps: map[core.HeapId]*remadeHeap{},
+		versions: map[uint64][]core.CellId{}, passedOver: map[uint64][]core.CellId{},
+	}
 	for id, room := range t.rooms.Range() {
-		made.add(t.shownAs(id, *room), *room)
+		made.add(id, *room)
 	}
 	slices.SortFunc(made.activationQueue, bySeq)
 	slices.SortFunc(made.capacityQueue, bySeq)
@@ -123,76 +140,82 @@ func shedsBefore(a, b used) int {
 	return cmp.Or(cmp.Compare(aAt, bAt), cmp.Compare(a.use.LastMonoMs, b.use.LastMonoMs), cmp.Compare(a.id, b.id))
 }
 
-func (m *remade) add(facts core.CellFacts, room Room) {
-	id, usedRoom := facts.Id, used{id: facts.Id, use: room.Use}
-	_, resident := facts.Phase.(core.PhaseResident)
-	_, dormant := facts.Phase.(core.PhaseDormant)
+func (m *remade) add(id core.CellId, room Room) {
+	usedRoom := used{id: id, use: room.Use}
 	put := func(list *[]core.CellId, yes bool) {
 		if yes {
 			*list = append(*list, id)
 		}
 	}
-	_, adopting := facts.Phase.(core.PhaseAdopting)
-	put(&m.quiescing, resident && facts.Quiescing && !facts.Swapping)
-	put(&m.swapping, resident && facts.Swapping)
-	put(&m.releasing, facts.Releasing.IsSome())
-	put(&m.adopting, adopting)
-	put(&m.resuming, facts.ResumeDemand)
-	put(&m.confirming, facts.Confirming)
-	put(&m.startPlaces, startPlaceToday(facts.Phase, facts.Swapping, room))
-	put(&m.evicting, evictsToday(facts.Phase))
-	released := facts.Releasing.IsNone()
-	put(&m.releasable, dormant && released && !facts.RestoreOwed)
-	if dormant && released && !facts.RestoreOwed {
-		m.move = append(m.move, usedRoom)
-	}
-	if waiting, ok := room.Phase.(WaitingActivation); ok {
-		m.activationQueue = append(m.activationQueue, queued{seq: waiting.Seq, id: id})
-	}
-	if waiting, ok := room.Phase.(WaitingCapacity); ok {
-		m.capacityQueue = append(m.capacityQueue, queued{seq: waiting.Seq, id: id})
-	}
-	if starting, ok := room.Phase.(Starting); ok && starting.TimedOut {
-		m.timedOut = append(m.timedOut, starting.Op)
-	}
-	for _, op := range opsToday(facts) {
+	put(&m.releasing, room.ReleaseOp().IsSome())
+	put(&m.resuming, resumes(room.Phase))
+	put(&m.confirming, confirms(room.Phase))
+	put(&m.startPlaces, takesStartPlace(room.Phase))
+	_, evicting := eviction(room.Phase)
+	put(&m.evicting, evicting)
+	for _, op := range room.Ops() {
 		m.ops[op] = id
 	}
-	if resident && !facts.Quiescing {
+
+	switch p := room.Phase.(type) {
+	case WaitingActivation:
+		m.activationQueue = append(m.activationQueue, queued{seq: p.Seq, id: id})
+	case WaitingCapacity:
+		m.capacityQueue = append(m.capacityQueue, queued{seq: p.Seq, id: id})
+	case Starting:
+		if p.TimedOut {
+			m.timedOut = append(m.timedOut, p.Op)
+		}
+	case Resident:
 		m.drain = append(m.drain, usedRoom)
-		if released {
-			m.versions[facts.Generation] = append(m.versions[facts.Generation], id)
+		put(&m.stopComes, room.Release.IsNone() && p.Run.StopComes)
+		switch {
+		case room.Release.IsSome() || p.Run.StopComes:
+		case room.PassedOver:
+			m.passedOver[p.Run.Version] = append(m.passedOver[p.Run.Version], id)
+		default:
+			m.versions[p.Run.Version] = append(m.versions[p.Run.Version], id)
+		}
+	case Quiescing:
+		put(&m.quiescing, true)
+	case Swapping:
+		put(&m.swapping, true)
+	case Adopting:
+		put(&m.adopting, true)
+	case Dormant:
+		if room.Release.IsNone() && !p.OwesRestore {
+			put(&m.releasable, true)
+			m.move = append(m.move, usedRoom)
 		}
 	}
-	m.addHeap(facts, resident, usedRoom)
 
-	outbound, live, own := false, 0, 0
-	for _, socket := range facts.Websockets {
-		outbound = outbound || socket.Kind == core.WebSocketKindOutbound
-		live += int(one(socket.Kind != core.WebSocketKindHibernatable))
-		own += int(one(socket.Kind == core.WebSocketKindOutbound))
+	var live, outbound uint
+	for _, kind := range room.LiveSockets().All() {
+		live++
+		outbound += one(kind == OutboundSocket)
 	}
-	armed, isArmed := facts.Armed.Get()
-	if resident && !facts.Quiescing && !facts.Swapping && live > 0 && live == own && facts.Firing.IsNone() && (!isArmed || armed.Covered) {
+	armed, isArmed := room.Alarm.(Armed)
+	_, fires := room.Alarm.(Firing)
+	alarmLeft := !fires && (!isArmed || armed.Covered)
+	_, resident := room.Phase.(Resident)
+	if resident && live > 0 && live == outbound && alarmLeft {
 		m.shedLast = append(m.shedLast, usedRoom)
 	}
-	m.sockets += uint(len(facts.Websockets))
-	m.outbound += one(outbound)
-	m.renewing += one(facts.Swapping)
-	m.held += one(facts.HeldEpoch.IsSome())
-	m.places += one(placeToday(facts.Phase))
+	_, stays := stays(room.Phase)
+	m.addHeap(room, stays && live == 0 && alarmLeft, usedRoom)
+	m.sockets += live + uint(room.Asleep.Len())
+	m.outbound += one(outbound > 0)
+	m.renewing += one(renews(room.Phase))
+	m.held += one(heldEpoch(room.Phase).IsSome())
+	m.places += one(takesPlace(room.Phase))
 }
 
-func (m *remade) addHeap(facts core.CellFacts, resident bool, room used) {
-	live := slices.ContainsFunc(facts.Websockets, func(socket core.SocketFacts) bool {
-		return socket.Kind != core.WebSocketKindHibernatable
-	})
-	armed, isArmed := facts.Armed.Get()
-	mayLeave := resident && !live && facts.Firing.IsNone() && (!isArmed || armed.Covered)
-	at, placed := facts.Isolate.Get()
+func (m *remade) addHeap(room Room, mayLeave bool, usedRoom used) {
+	run, _ := room.OnEngine()
+	at, placed := run.Heap.Get()
 	if !placed {
 		if mayLeave {
-			m.noHeap = append(m.noHeap, room)
+			m.noHeap = append(m.noHeap, usedRoom)
 		}
 		return
 	}
@@ -201,7 +224,7 @@ func (m *remade) addHeap(facts core.CellFacts, resident bool, room used) {
 	}
 	m.heaps[at].rooms++
 	if mayLeave {
-		m.heaps[at].mayLeave = append(m.heaps[at].mayLeave, room)
+		m.heaps[at].mayLeave = append(m.heaps[at].mayLeave, usedRoom)
 	}
 }
 
@@ -210,40 +233,6 @@ func one(yes bool) uint {
 		return 1
 	}
 	return 0
-}
-
-func startPlaceToday(phase core.Phase, swapping bool, room Room) bool {
-	switch p := phase.(type) {
-	case core.PhaseWaitingActivation, core.PhaseWaitingOwnerLogRecovery:
-		return false
-	case core.PhaseStarting, core.PhasePublishing:
-		return !swapping
-	case core.PhaseRestoring:
-		return true
-	case core.PhaseCleaning:
-		cleaning, _ := room.Phase.(Cleaning)
-		cleanUp, _ := cleaning.Stop.(CleanUp)
-		return p.Cause == core.StopCause(core.StopCauseCleanup{}) && cleanUp.Cold
-	case core.PhaseReadingOwner, core.PhaseReadingNodeLease, core.PhaseRecoveringOwnerLog, core.PhaseReadingCapacity,
-		core.PhaseWaitingCapacity, core.PhaseAcquiring, core.PhaseReconcilingAcquire:
-		return true
-	case core.PhaseInactive, core.PhaseEnsuringDurability, core.PhaseDormant, core.PhaseAdopting, core.PhaseResident,
-		core.PhaseRemote, core.PhaseFenced:
-		return false
-	}
-	panic("cells: unknown core.Phase")
-}
-
-func placeToday(phase core.Phase) bool {
-	if acquiring, ok := phase.(core.PhaseAcquiring); ok {
-		return !acquiring.Dormant
-	}
-	if reconciling, ok := phase.(core.PhaseReconcilingAcquire); ok {
-		return !reconciling.Dormant
-	}
-	_, restoring := phase.(core.PhaseRestoring)
-	_, starting := phase.(core.PhaseStarting)
-	return restoring || starting || hasProgramToday(phase)
 }
 
 func (m *remade) compare(d *differ, t *Table) {
@@ -257,6 +246,7 @@ func (m *remade) compare(d *differ, t *Table) {
 	list(d, "startPlaces", l.startPlaces.Keys(), m.startPlaces)
 	list(d, "evicting", l.evicting.Keys(), m.evicting)
 	list(d, "releasable", l.releasable.Keys(), m.releasable)
+	list(d, "stopComes", l.stopComes.Keys(), m.stopComes)
 	list(d, "activationQueue", inQueue(&l.activationQueue), m.activationQueue)
 	list(d, "capacityQueue", inQueue(&l.capacityQueue), m.capacityQueue)
 	list(d, "timedOutStarts", l.timedOutStarts.Keys(), m.timedOut)
@@ -266,10 +256,8 @@ func (m *remade) compare(d *differ, t *Table) {
 	}
 	list(d, "drainOrder", byKey(&l.drainOrder), ids(m.drain))
 	list(d, "moveOrder", byKey(&l.moveOrder), ids(m.move))
-	list(d, "versions", l.versions.Keys(), slices.Sorted(maps.Keys(m.versions)))
-	for version, rooms := range l.versions.Range() {
-		list(d, fmt.Sprintf("rooms of version %d", version), rooms.Keys(), m.versions[version])
-	}
+	sameVersions(d, "", &l.versions, m.versions)
+	sameVersions(d, "passed over ", &l.passedOver, m.passedOver)
 	list(d, "heaps", l.heaps.Keys(), slices.Sorted(maps.Keys(m.heaps)))
 	for id, h := range l.heaps.Range() {
 		if again := m.heaps[id]; again != nil {
@@ -290,6 +278,13 @@ func (m *remade) compare(d *differ, t *Table) {
 				d.words = append(d.words, fmt.Sprintf("room %s has the queue number %d, and the last one given was %d", waiting.id, waiting.seq, t.arrivals))
 			}
 		}
+	}
+}
+
+func sameVersions(d *differ, which string, kept *byVersion, again map[uint64][]core.CellId) {
+	list(d, "versions "+which, kept.Keys(), slices.Sorted(maps.Keys(again)))
+	for version, rooms := range kept.Range() {
+		list(d, fmt.Sprintf("rooms %sof version %d", which, version), rooms.Keys(), again[version])
 	}
 }
 

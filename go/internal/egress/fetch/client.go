@@ -27,17 +27,16 @@ import (
 )
 
 type Config struct {
-	Dialer            *dial.Dialer   `required:"opens every connection, under the policy of where fetch() may go"`
-	Roots             *x509.CertPool `optional:"the system's certificate roots"`
-	Timeout           time.Duration
-	IdleTimeout       time.Duration
-	LetGo             time.Duration
-	Ping              time.Duration
-	PingAnswer        time.Duration
-	MaxIdlePerTenant  int
-	Sessions          int
-	Proxy             ProxyEnv
-	ForgetCredentials bool
+	Dialer           *dial.Dialer   `required:"opens every connection, under the policy of where fetch() may go"`
+	Roots            *x509.CertPool `optional:"the system's certificate roots"`
+	Timeout          time.Duration
+	IdleTimeout      time.Duration
+	LetGo            time.Duration
+	Ping             time.Duration
+	PingAnswer       time.Duration
+	MaxIdlePerTenant int
+	Sessions         int
+	Proxy            ProxyEnv
 }
 
 type Client struct {
@@ -56,12 +55,12 @@ type Client struct {
 }
 
 type tenant struct {
-	name     string
-	first    *pool
-	own      map[string]*pool
-	sessions tls.ClientSessionCache
-	active   int
-	used     time.Time
+	name              string
+	first, redirected *pool
+	own               map[string]*pool
+	sessions          tls.ClientSessionCache
+	active            int
+	used              time.Time
 }
 
 func New(config Config) (*Client, error) {
@@ -140,7 +139,7 @@ func (c *Client) enter(name string) (*tenant, error) {
 	t := c.tenants[name]
 	if t == nil {
 		t = &tenant{name: name, own: make(map[string]*pool), sessions: smallSessions{tls.NewLRUClientSessionCache(c.config.Sessions)}}
-		t.first = &pool{transport: c.transport(t)}
+		t.first, t.redirected = &pool{transport: c.transport(t)}, &pool{transport: c.transport(t)}
 		c.tenants[name] = t
 	}
 	t.active++
@@ -171,7 +170,7 @@ func (c *Client) transport(t *tenant) *http.Transport {
 	transport.ForceAttemptHTTP2 = true
 	transport.DisableCompression = true
 	transport.MaxIdleConns, transport.MaxIdleConnsPerHost = c.config.MaxIdlePerTenant, c.config.MaxIdlePerTenant
-	transport.MaxResponseHeaderBytes = 400 << 10
+	transport.MaxResponseHeaderBytes = line.MaxAnswerHead
 	transport.ProxyConnectHeader = http.Header{"User-Agent": {""}}
 	transport.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1 << 20}
 	if c.config.Ping > 0 {
@@ -192,6 +191,9 @@ func (c *Client) dial(ctx context.Context, t *tenant, addr string) (net.Conn, er
 	ctx, cancel := context.WithTimeoutCause(ctx, c.config.Timeout, ErrTimeout)
 	defer cancel()
 	to := dial.Target{Tenant: t.name, Host: host, Port: uint16(port)}
+	if hop, ok := ctx.Value(hopTarget{}).(dial.Target); ok {
+		to.Redirect, to.From, to.Scheme = hop.Redirect, hop.From, hop.Scheme
+	}
 	raw, err := c.config.Dialer.Dial(ctx, to)
 	var limit *dial.LimitError
 	for attempt := 0; errors.As(err, &limit) && attempt < 2; attempt++ {
@@ -226,6 +228,8 @@ func (c *Client) dial(ctx context.Context, t *tenant, addr string) (net.Conn, er
 	c.mu.Unlock()
 	return conn, nil
 }
+
+type hopTarget struct{}
 
 const closeGrace = 100 * time.Millisecond
 
@@ -331,22 +335,22 @@ func (c *Client) Do(ctx context.Context, r *Request) (_ *Response, err error) {
 	if err != nil {
 		return nil, err
 	}
-	shown := h.shown
+	asked := h.url
 	for {
 		to := target(r.Tenant, h.url)
-		if to.Redirect = len(h.previous) > 0; to.Redirect {
+		if to.Redirect = h.left; to.Redirect {
 			to.From = h.previous[len(h.previous)-1].Hostname()
 		}
 		if err := c.config.Dialer.Admit(to); err != nil {
 			traceRefused(ctx, h, err)
-			return nil, &Error{Kind: Failed, URL: shown, Err: err}
+			return nil, &Error{Kind: Failed, URL: asked, Err: err}
 		}
-		response, body, err := c.exchange(ctx, t, h)
+		response, body, err := c.exchange(ctx, t, h, to)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, &Error{Kind: Aborted, Err: err}
 			}
-			return nil, failed(shown, err)
+			return nil, failed(asked, err)
 		}
 		again, err := h.next(response.StatusCode, response.Header, r.Redirect, r.Budget)
 		traceRedirect(ctx, h, response, again, err)
@@ -369,14 +373,14 @@ func (c *Client) Do(ctx context.Context, r *Request) (_ *Response, err error) {
 	}
 }
 
-func (c *Client) exchange(ctx context.Context, t *tenant, h *hop) (*http.Response, *ResponseBody, error) {
+func (c *Client) exchange(ctx context.Context, t *tenant, h *hop, to dial.Target) (*http.Response, *ResponseBody, error) {
 	c.wg.Add(1)
 	ex := newExchange(c.ctx, c.config.Timeout, c.wg.Done)
-	ex.ctx = trace.Carry(ex.ctx, ctx)
+	ex.ctx = context.WithValue(trace.Carry(ex.ctx, ctx), hopTarget{}, to)
 	stopFollowing := context.AfterFunc(ctx, func() { ex.fail(context.Cause(ctx)) })
-	request, err := h.request(ex, c.config.ForgetCredentials)
+	request, err := h.request(ex)
 	var response *http.Response
-	origin := originOf(h.url)
+	origin := h.origin()
 	p := c.poolOf(t, origin)
 	if err == nil {
 		response, err = roundTrip(p.transport, request)
@@ -417,8 +421,8 @@ func (c *Client) exchange(ctx context.Context, t *tenant, h *hop) (*http.Respons
 	return response, body, nil
 }
 
-func (h *hop) request(ex *exchange, forget bool) (*http.Request, error) {
-	header := h.headerFor(forget)
+func (h *hop) request(ex *exchange) (*http.Request, error) {
+	header := h.header.Clone()
 	ctx := httptrace.WithClientTrace(ex.ctx, &httptrace.ClientTrace{
 		GetConn:      func(string) { ex.reaching() },
 		WroteHeaders: func() { ex.wrote.Store(true) },

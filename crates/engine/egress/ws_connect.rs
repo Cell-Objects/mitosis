@@ -34,6 +34,12 @@ pub async fn connect(bridge: Bridge, request: OutboundWsReq) {
         )));
         return;
     };
+    if pull.is_some() && caller.lane.is_some() {
+        let _ = reply.send(Err(anyhow::anyhow!(
+            "new WebSocket() is not supported yet in a Worker that a Durable Object loaded"
+        )));
+        return;
+    }
     let owner = caller.owner.clone();
     let mut polled = pull.map(|pull| {
         bridge.sockets.caller_end(id, pull, owner.req_id, 0);

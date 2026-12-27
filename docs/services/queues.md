@@ -12,8 +12,6 @@ The [Queues example](../../examples/queues) sends one job from a request and
 processes the job in a queue handler. A job for a path that ends in `/fail`
 retries twice, and the example then reads it from a dead-letter queue.
 
-<!-- cellobjects-example: queues -->
-
 ## API
 
 - `env.JOBS.send(body, { contentType, delaySeconds })` sends one message.
@@ -55,7 +53,9 @@ for the meaning of each key.
 cellobjects does not guarantee a delivery order, and it delivers a message at least
 once. `message.id` stays the same across a redelivery, so an application can use
 it as an idempotency key. A handler that never settles its batch holds the lease
-until the lease expires, and cellobjects counts that as one failed delivery. cellobjects
+until the lease expires, and cellobjects counts that as one failed delivery. A batch
+that no handler saw, because a deploy came first, goes back to the queue at once and
+uses up no attempt. cellobjects
 adds no exponential backoff to a retry. Compute the delay from
 `message.attempts`. A message that passes `max_retries` moves to the
 `dead_letter_queue`, or cellobjects deletes it when the consumer names none.

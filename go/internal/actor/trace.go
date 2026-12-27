@@ -179,6 +179,11 @@ func (t tracedEngine) FireAlarm(ctx context.Context, op core.OpId, cell string, 
 		})
 }
 
+func (t tracedEngine) StopComes(cell string) {
+	signal("engine.stop_comes", trace.Cell(cell))
+	t.Engine.StopComes(cell)
+}
+
 func (t tracedEngine) AbortAlarm(cell string, op core.OpId, reason CancelReason) {
 	signal("engine.abort_alarm", trace.Cell(cell), trace.Op(op), slog.String("reason", reason.String()))
 	t.Engine.AbortAlarm(cell, op, reason)

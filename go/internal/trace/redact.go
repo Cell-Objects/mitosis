@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/config"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 )
 
 var secretWords = []string{
@@ -37,6 +38,13 @@ func normal(name string) string {
 
 var registryNames, registryText = registrySecrets()
 
+func namedValue(words string) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)("?[a-z0-9_.\-]*(?:` + words + `)[a-z0-9_.\-]*"?\s*[:=]\s*)` +
+		`(?:(")(?:[^"\\]|\\.)*(")|\[redacted\]|[^&\s,;"}\]]+)`)
+}
+
+const valueHidden = `$1$2[redacted]$3`
+
 func registrySecrets() ([]string, *regexp.Regexp) {
 	var names, quoted []string
 	for _, s := range config.Settings {
@@ -46,8 +54,7 @@ func registrySecrets() ([]string, *regexp.Regexp) {
 		}
 	}
 	slices.SortFunc(quoted, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
-	return names, regexp.MustCompile(`(?i)("?)([a-z0-9_.\-]*(?:` + strings.Join(quoted, "|") +
-		`)[a-z0-9_.\-]*)("?)(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|[^&\s,;"}\]]+)`)
+	return names, namedValue(strings.Join(quoted, "|"))
 }
 
 func secretName(name string) bool {
@@ -76,28 +83,30 @@ type redactedValue struct{}
 
 func (redactedValue) TraceSecret() {}
 
-var secretText = regexp.MustCompile(`(?i)("?)([a-z0-9_.\-]*(?:secret|token|password|passwd|authorization|cookie|signature|credential|hmac|api[_\-]?key|access[_\-]?key|private[_\-]?key|signing[_\-]?key|session[_\-]?key|key[_\-]?id)[a-z0-9_.\-]*)("?)(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|[^&\s,;"}\]]+)`)
+var secretText = namedValue(`secret|token|password|passwd|authorization|cookie|signature|credential|hmac|api[_\-]?key|` +
+	`access[_\-]?key|private[_\-]?key|signing[_\-]?key|session[_\-]?key|key[_\-]?id`)
 
 var bearer = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[a-z0-9._~+/=\-]+`)
 
 func redactText(s string) string {
+	s = shown.Addresses(s)
 	if strings.Contains(s, "%") {
-		if decoded, err := url.QueryUnescape(s); err == nil && decoded != s && mayHoldSecret(decoded) {
-			if redacted := redactPlain(decoded); redacted != decoded {
+		if decoded, err := url.QueryUnescape(s); err == nil && decoded != s {
+			if redacted := redactNamed(shown.Addresses(decoded)); redacted != decoded {
 				return redacted
 			}
 		}
 	}
-	return redactPlain(s)
+	return redactNamed(s)
 }
 
-func redactPlain(s string) string {
+func redactNamed(s string) string {
 	if !mayHoldSecret(s) {
 		return s
 	}
 	s = bearer.ReplaceAllString(s, `$1 [redacted]`)
-	s = registryText.ReplaceAllString(s, `$1$2$3$4"[redacted]"`)
-	return secretText.ReplaceAllString(s, `$1$2$3$4"[redacted]"`)
+	s = registryText.ReplaceAllString(s, valueHidden)
+	return secretText.ReplaceAllString(s, valueHidden)
 }
 
 func mayHoldSecret(s string) bool {

@@ -47,30 +47,31 @@ func cronsOf(worker *wire.Worker) []string {
 }
 
 func (n *Node) armCrons(ctx context.Context) {
+	app := n.first
 	var armed, trying *generation
 	attempt, next := 0, time.Time{}
 	for {
 		if n.cronRearm.Swap(false) {
 			armed, trying = nil, nil
 		}
-		g := n.current.Load()
+		g := app.current.Load()
 		if g != trying {
 			trying, attempt, next = g, 0, time.Time{}
 		}
 		switch {
 		case g == armed:
-		case g == nil || len(cronsOf(g.worker)) == 0:
+		case g == nil || len(cronsOf(g.primary.worker)) == 0:
 			armed = g
 		case time.Now().Before(next):
 		default:
-			n.loading.Lock()
-			if n.current.Load() != g {
-				n.loading.Unlock()
+			app.loading.Lock()
+			if app.current.Load() != g {
+				app.loading.Unlock()
 				continue
 			}
-			cell := cron.ReservedCell(g.script)
+			cell := cron.ReservedCell(g.primary.id())
 			armDone := n.startArm(cell)
-			n.loading.Unlock()
+			app.loading.Unlock()
 			began := time.Now()
 			err := n.cronCall(ctx, cell, cronArmURL)
 			if err == nil {
@@ -80,16 +81,16 @@ func (n *Node) armCrons(ctx context.Context) {
 			traceCronCall(ctx, cell, cronArmURL, attempt, began, err)
 			switch {
 			case err == nil:
-				n.log.Info("cron schedule armed", "event", "cron_armed", "cell", cell, "generation", g.id, "crons", cronsOf(g.worker))
+				app.log.Info("cron schedule armed", "event", "cron_armed", "cell", cell, "generation", g.id, "crons", cronsOf(g.primary.worker))
 				armed = g
 			case ctx.Err() != nil:
 				return
 			case attempt+1 >= cronAttempts:
-				n.log.Error("cron schedule not armed", "event", "cron_arm_failed", "cell", cell, "generation", g.id,
+				app.log.Error("cron schedule not armed", "event", "cron_arm_failed", "cell", cell, "generation", g.id,
 					logline.Error(err), "retry_in", n.config.PollInterval.String())
 				attempt, next = 0, time.Now().Add(n.config.PollInterval)
 			default:
-				n.log.Warn("cron arm failed, retrying", "event", "cron_arm_retry", "cell", cell, "attempt", attempt, logline.Error(err))
+				app.log.Warn("cron arm failed, retrying", "event", "cron_arm_retry", "cell", cell, "attempt", attempt, logline.Error(err))
 				next = time.Now().Add(cronBackoff << attempt)
 				attempt++
 			}
@@ -127,7 +128,7 @@ func (n *Node) cronArmed(cell string) {
 
 func (n *Node) disarmRemovedCrons(ctx context.Context, next *deployment) (disarmed bool) {
 	keeps := func(cell string) bool {
-		return len(cronsOf(next.worker)) > 0 && cron.ReservedCell(next.worker.GetScriptName()) == cell
+		return len(cronsOf(next.primary.worker)) > 0 && cron.ReservedCell(next.primary.id()) == cell
 	}
 	n.cronMu.Lock()
 	arming, armDone := n.cronArming, n.cronArmDone
@@ -169,7 +170,7 @@ func (n *Node) disarmRemovedCrons(ctx context.Context, next *deployment) (disarm
 		cancel()
 		traceCronCall(ctx, cell, cronDisarmURL, attempt, began, err)
 		if err == nil {
-			n.log.Info("cron schedule disarmed", "event", "cron_disarmed", "cell", cell)
+			n.first.log.Info("cron schedule disarmed", "event", "cron_disarmed", "cell", cell)
 			n.cronMu.Lock()
 			if n.cronCell == cell {
 				n.cronCell = ""
@@ -178,7 +179,7 @@ func (n *Node) disarmRemovedCrons(ctx context.Context, next *deployment) (disarm
 			return true
 		}
 	}
-	n.log.Error("cron schedule not disarmed", "event", "cron_disarm_failed", "cell", cell, logline.Error(err))
+	n.first.log.Error("cron schedule not disarmed", "event", "cron_disarm_failed", "cell", cell, logline.Error(err))
 	return false
 }
 

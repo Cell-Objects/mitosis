@@ -55,10 +55,23 @@ type BlobRead struct {
 	Object *Object
 }
 
-func (s *Store) blobPath(key string) string { return BlobPath(s.options.Prefix, key) }
+func (s *Store) place(key string) (string, error) {
+	path := blobPath(s.options.Prefix, key)
+	if len(path) > maxStored {
+		return "", &Error{Kind: KindInvalidKey, Op: "name the object", Err: fmt.Errorf(
+			"the key takes %d bytes in the bucket, with what stands in front of it, and a store takes at most %d", len(path), maxStored)}
+	}
+	return path, nil
+}
+
+func (s *Store) listed(key string) string { return blobPath(s.options.Prefix, key) }
 
 func (s *Store) HeadBlob(ctx context.Context, key string) (Meta, error) {
-	meta, err := s.bucket.Head(ctx, s.blobPath(key))
+	path, err := s.place(key)
+	if err != nil {
+		return Meta{}, s.wrap("head", key, &Error{Kind: KindNotFound, Op: "head", Key: key, Err: err})
+	}
+	meta, err := s.bucket.Head(ctx, path)
 	if err != nil {
 		return Meta{}, s.wrap("head", key, err)
 	}
@@ -75,12 +88,14 @@ func (s *Store) GetBlobStreamed(ctx context.Context, key string, r Range, condit
 }
 
 func (s *Store) getBlob(ctx context.Context, key string, r Range, conditions BlobConditions, resuming bool) outcome.Read[BlobRead] {
-	path := s.blobPath(key)
+	path, err := s.place(key)
+	if err != nil {
+		return outcome.Absent[BlobRead]{}
+	}
 	opts := GetOptions{
 		Range: r, IfMatch: conditions.IfMatch, IfNoneMatch: conditions.IfNoneMatch, WantAttributes: true,
 	}
 	var object *Object
-	var err error
 	if resuming {
 		object, err = OpenResuming(ctx, s.bucket, path, opts, s.options.Resume)
 	} else {
@@ -111,6 +126,10 @@ func (s *Store) getBlob(ctx context.Context, key string, r Range, conditions Blo
 }
 
 func (s *Store) PutBlob(ctx context.Context, key string, body []byte, attributes Attributes, conditions BlobConditions) (Meta, outcome.Write) {
+	path, err := s.place(key)
+	if err != nil {
+		return Meta{}, outcome.NotApplied{Err: s.wrap("write", key, err)}
+	}
 	opts := PutOptions{Attributes: attributes.spelledFor(s.Backend()), Streaming: true}
 	if !conditions.empty() {
 		current, err := s.HeadBlob(ctx, key)
@@ -133,7 +152,7 @@ func (s *Store) PutBlob(ctx context.Context, key string, body []byte, attributes
 			opts.Mode, opts.Token = Update, current.Token
 		}
 	}
-	result, err := s.put(ctx, s.blobPath(key), body, opts)
+	result, err := s.put(ctx, path, body, opts)
 	if err != nil && KindOf(err) != KindNoToken {
 		cause := s.wrap("write", key, err)
 		decision := ClassifyCAS(result.Token, cause)
@@ -153,7 +172,11 @@ func (s *Store) PutBlob(ctx context.Context, key string, body []byte, attributes
 }
 
 func (s *Store) PutBlobStream(ctx context.Context, key string, r io.Reader, attributes Attributes) (PutResult, error) {
-	result, err := s.putStream(ctx, s.blobPath(key), r, attributes)
+	path, err := s.place(key)
+	if err != nil {
+		return PutResult{}, s.wrap("write", key, err)
+	}
+	result, err := s.putStream(ctx, path, r, attributes)
 	if err != nil {
 		return PutResult{}, s.wrap("write", key, err)
 	}
@@ -161,7 +184,11 @@ func (s *Store) PutBlobStream(ctx context.Context, key string, r io.Reader, attr
 }
 
 func (s *Store) BeginBlobMultipart(ctx context.Context, key string, attributes Attributes) (Multipart, error) {
-	upload, err := s.bucket.BeginMultipart(ctx, s.blobPath(key), attributes.spelledFor(s.Backend()))
+	path, err := s.place(key)
+	if err != nil {
+		return nil, s.wrap("begin multipart", key, err)
+	}
+	upload, err := s.bucket.BeginMultipart(ctx, path, attributes.spelledFor(s.Backend()))
 	if err != nil {
 		return nil, s.wrap("begin multipart", key, err)
 	}
@@ -169,11 +196,13 @@ func (s *Store) BeginBlobMultipart(ctx context.Context, key string, attributes A
 }
 
 func (s *Store) DeleteBlobs(ctx context.Context, keys []string) int {
-	paths := make([]string, len(keys))
-	for i, key := range keys {
-		paths[i] = s.blobPath(key)
+	var paths []string
+	for _, key := range keys {
+		if path, err := s.place(key); err == nil {
+			paths = append(paths, path)
+		}
 	}
-	return len(s.deletePaths(ctx, paths))
+	return len(keys) - len(paths) + len(s.deletePaths(ctx, paths))
 }
 
 type BlobPage struct {
@@ -188,7 +217,7 @@ func (s *Store) ListBlobs(ctx context.Context, prefix, after string, limit int, 
 	if at := strings.LastIndex(prefix, "/"); at >= 0 {
 		directory = prefix[:at]
 	}
-	opts := ListOptions{Prefix: s.blobPath(directory)}
+	opts := ListOptions{Prefix: s.listed(directory)}
 	if opts.Prefix != "" {
 		opts.Prefix += "/"
 	}
@@ -198,9 +227,9 @@ func (s *Store) ListBlobs(ctx context.Context, prefix, after string, limit int, 
 	skip := ""
 	if after != "" {
 		if s.Backend() == BackendAzure {
-			skip = s.blobPath(after)
+			skip = s.listed(after)
 		} else {
-			opts.StartAfter = s.blobPath(after)
+			opts.StartAfter = s.listed(after)
 		}
 	}
 	var page BlobPage

@@ -13,15 +13,16 @@ pub mod asyncrt;
 pub mod cell_runtime;
 pub mod engine_api;
 pub mod env_vars;
+pub(crate) mod facet_table; // SHIELD
 pub mod fleet_clock; // SHIELD
 pub mod generation;
+pub(crate) mod holder; // SHIELD
 pub mod host_channels;
 pub mod host_services;
 pub mod http_streams;
 pub mod js;
 pub mod kv_blob;
 pub mod memory;
-#[doc(hidden)]
 pub mod pool;
 pub(crate) mod queue_batching;
 pub mod queue_policy;
@@ -35,7 +36,26 @@ pub mod ws_registry;
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkerFetchEntrypoint {
     pub name: String,
-    pub props: Vec<u8>,
+    pub props: Props, // SHIELD
+    pub cf: String, // SHIELD
+}
+
+#[derive(Clone, Debug, Default, PartialEq)] // SHIELD
+pub enum Props { // SHIELD
+    #[default] // SHIELD
+    None, // SHIELD
+    Cloned(Vec<u8>), // SHIELD
+    Json(String),
+}
+
+impl From<Vec<u8>> for Props { // SHIELD
+    fn from(bytes: Vec<u8>) -> Self {
+        if bytes.is_empty() {
+            Props::None
+        } else {
+            Props::Cloned(bytes) // SHIELD
+        } // SHIELD
+    } // SHIELD
 }
 
 #[doc(hidden)]
@@ -75,7 +95,7 @@ pub enum WorkerJob {
     Rpc {
         entrypoint: String,
         operation: WorkerRpcOperation,
-        props: Vec<u8>,
+        props: Props, // SHIELD
         invocation_limits: Option<WorkerInvocationLimits>,
         host_request: Option<crate::engine_api::RequestId>, // SHIELD
         reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<u8>>>,
@@ -86,6 +106,16 @@ pub enum WorkerJob {
         host_request: Option<crate::engine_api::RequestId>, // SHIELD
         reply: tokio::sync::oneshot::Sender<anyhow::Result<js::QueueDispatchResult>>,
     },
+}
+
+impl WorkerJob { // SHIELD
+    pub(crate) fn fail(self, error: anyhow::Error) { // SHIELD
+        match self {
+            WorkerJob::Fetch { reply, .. } => drop(reply.send(Err(error))), // SHIELD
+            WorkerJob::Rpc { reply, .. } => drop(reply.send(Err(error))), // SHIELD
+            WorkerJob::Queue { reply, .. } => drop(reply.send(Err(error))), // SHIELD
+        }
+    }
 }
 
 pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
@@ -126,5 +156,6 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         sqlite_vec: has_flag("sqlite_vec"),
         websocket_standard_binary_type: has_flag("websocket_standard_binary_type"),
         queue_json_messages: switch("queue_json_messages", "queue_v8_messages", "2024-03-18"),
-    }
-}
+        rpc_params_dup_stubs: switch("rpc_params_dup_stubs", "rpc_params_transfer_stubs", "2026-01-20"), // SHIELD
+    } // SHIELD
+} // SHIELD

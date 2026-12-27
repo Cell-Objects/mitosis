@@ -38,6 +38,17 @@ func (t *Table) Quiesce(id core.CellId) bool {
 	panic("cells: unknown Phase")
 }
 
+func (t *Table) PassOver(id core.CellId) bool {
+	room, _ := t.Room(id)
+	if _, ok := room.Phase.(Resident); !ok {
+		return false
+	}
+	was := room.keys(id)
+	room.PassedOver = true
+	t.store(id, was, room)
+	return true
+}
+
 func (t *Table) WaitToSwap(id core.CellId) bool {
 	room, _ := t.Room(id)
 	resident, ok := room.Phase.(Resident)
@@ -45,6 +56,16 @@ func (t *Table) WaitToSwap(id core.CellId) bool {
 		return false
 	}
 	return t.step(id, room, Swapping{Running: resident.Running})
+}
+
+func (t *Table) StopComes(id core.CellId) bool {
+	room, _ := t.Room(id)
+	now, ok := running(room.Phase)
+	if !ok || now.Run.StopComes {
+		return false
+	}
+	now.Run.StopComes = true
+	return t.step(id, room, withRunning(room.Phase, now))
 }
 
 func (t *Table) CutForSwap(id core.CellId) bool {
@@ -123,6 +144,16 @@ func (t *Table) EvictionRefused(op core.OpId, nowMonoMs uint64) (Eviction, bool)
 	}
 	room.Use.RefusedMonoMs = option.Some(nowMonoMs)
 	return ensuring.Eviction, t.step(id, room, Resident{Running: ensuring.Running})
+}
+
+func (t *Table) HadToStay(id core.CellId, nowMonoMs uint64) bool {
+	room, known := t.Room(id)
+	if !known {
+		return false
+	}
+	room.Use.RefusedMonoMs = option.Some(nowMonoMs)
+	t.set(id, room)
+	return true
 }
 
 func (t *Table) EvictionProven(op, stop core.OpId) bool {

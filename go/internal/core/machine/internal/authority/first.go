@@ -49,16 +49,15 @@ func (l *Lease) firstRead(
 		return l.tryLater(basis.spec, stage.try.nudged, now, numbers)
 	}
 	basis.resume = record.ExpiresMs > at.WallMs && arith.MaybeEqual(basis.spec.ResumeGeneration, option.Some(record.Generation))
-	basis.before = option.Some(Clocks{
+	basis.before = Clocks{
 		WallMs: record.ExpiresMs, MonoMs: arith.SatAddU64(at.MonoMs, arith.SatSubU64(record.ExpiresMs, at.WallMs)),
-	})
+	}
 	stage.try.basis = basis
 	return l.write(stage.try, core.CasGuardMatch{Etag: record.Etag}, numbers)
 }
 
 func (f first) goesOn(landed Clocks) bool {
-	before, known := f.before.Get()
-	return f.resume && (!known || landed.before(before))
+	return f.resume && landed.before(f.before)
 }
 
 func mayReplace(found core.NodeLeaseRecord, spec core.NodeLeaseSpec, wallMs uint64) bool {

@@ -169,7 +169,7 @@ func (r *Recoverer) askMember(ctx context.Context, held *claim, member string, w
 		err error
 	}
 	reply, err := during(ctx, held, func(ctx context.Context) (tailAnswer, error) {
-		reply, err := r.Followers.Tail(ctx, to, wire.TailReq{Leader: held.dead})
+		reply, err := r.readTail(ctx, to, held.dead)
 		return tailAnswer{reply, err}, nil
 	})
 	if err = cmp.Or(err, ctx.Err()); err != nil {
@@ -181,7 +181,10 @@ func (r *Recoverer) askMember(ctx context.Context, held *claim, member string, w
 		return undecided, nil, nil, nil
 	}
 	if reply.err != nil {
-		log.Warn("recovery could not read a sealed member's tail", "answer", reason(reply.err), logline.Error(reply.err))
+		if r.due("tail " + member + " " + held.dead) {
+			log.Warn("recovery could not read a sealed member's tail: "+remedy(held.dead, reply.err),
+				"answer", reason(reply.err), logline.Error(reply.err))
+		}
 		if holds == epoch {
 			judged(ctx, held, member, epoch, undecided, 0, "sealed, tail unreadable: "+reply.err.Error())
 			return undecided, nil, nil, nil
@@ -370,6 +373,9 @@ func remedy(dead string, err error) string {
 		return "it took the request and is slow to answer. Look at that node's disk and load; it is asked again"
 	case errors.As(err, &status) && status.Foreign, errors.As(err, &other) && other.Foreign:
 		return foreign
+	case errors.Is(err, transport.ErrUnsigned):
+		return "what answers at its address does not sign as this member (another program or node, a proxy that drops headers, " +
+			"or the member with an older version: upgrade it). Start the member again, and its lease names its address; " + goneForGood
 	case errors.As(err, &other):
 		return version
 	case errors.Is(err, errNoSeal):

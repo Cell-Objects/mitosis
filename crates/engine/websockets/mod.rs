@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
+use cellobjects::host_channels::AskedSave;
 use cellobjects::js::WsIn;
 use cellobjects::runtime::EngineCellRun;
 use cellobjects::ws_registry;
@@ -21,6 +22,7 @@ use cellobjects_engine_wire::v1::from_engine::Msg as FromMsg;
 use cellobjects_engine_wire::v1::to_engine::Msg as ToMsg;
 use tokio::sync::oneshot;
 
+use crate::bodies::Upload;
 use crate::cells;
 use crate::cells::Cells;
 use crate::cells::Lane;
@@ -32,7 +34,54 @@ use crate::serve;
 const INLINE_FRAME: usize = 1 << 20;
 const OUT_BATCH: usize = 4 << 20;
 const MAX_LARGE: u64 = 64 << 20;
-const STREAM_CHUNK: usize = 64 << 10;
+
+fn batches(frames: Vec<(u64, WsOut)>) -> Vec<(Vec<v1::WsFrame>, Option<Upload>)> {
+    let mut batches: Vec<(Vec<v1::WsFrame>, Option<Upload>)> = Vec::new();
+    let mut size = 0;
+    for (ws_id, out) in frames {
+        let mut upload = None;
+        let (kind, length) = match out {
+            WsOut::Text(text) if text.len() > INLINE_FRAME => {
+                upload = Some(Upload::Whole(text.into()));
+                (v1::ws_frame::Kind::Large(v1::WsStream { stream: 0, text: true }), 0)
+            }
+            WsOut::Binary(bytes) if bytes.len() > INLINE_FRAME => {
+                upload = Some(Upload::Whole(bytes.into()));
+                (v1::ws_frame::Kind::Large(v1::WsStream { stream: 0, text: false }), 0)
+            }
+            WsOut::Text(text) => {
+                let length = text.len();
+                (v1::ws_frame::Kind::Text(text), length)
+            }
+            WsOut::Binary(bytes) => {
+                let length = bytes.len();
+                (v1::ws_frame::Kind::Binary(bytes.into()), length)
+            }
+            WsOut::Close(code, reason) => {
+                let length = reason.len();
+                let close = v1::WsClose {
+                    code: u32::from(code),
+                    reason,
+                };
+                (v1::ws_frame::Kind::Close(close), length)
+            }
+        };
+        let frame = v1::WsFrame {
+            ws_id,
+            kind: Some(kind),
+            send_seq: None,
+        };
+        match batches.last_mut() {
+            Some((batch, None)) if upload.is_none() && size + length <= OUT_BATCH => batch.push(frame),
+            _ => {
+                batches.push((vec![frame], upload));
+                size = 0;
+            }
+        }
+        size += length + 64;
+    }
+    batches
+}
 
 static FIRST_ID: OnceLock<u64> = OnceLock::new();
 
@@ -51,7 +100,6 @@ pub struct Sockets {
     cells: Arc<Cells>,
     lanes: Arc<Lanes>,
     requests: Arc<Requests>,
-    conn: OnceLock<Conn<EngineSide>>,
     workers: Arc<worker::Workers>,
 }
 
@@ -69,7 +117,6 @@ impl Sockets {
             cells,
             lanes,
             requests,
-            conn: OnceLock::new(),
             workers: Arc::default(),
         });
         let told = Arc::downgrade(&sockets);
@@ -83,8 +130,7 @@ impl Sockets {
     }
 
     pub fn connected(&self, conn: Conn<EngineSide>) {
-        self.workers.connected(&self.runtime, conn.clone());
-        let _ = self.conn.set(conn);
+        self.workers.connected(&self.runtime, conn);
     }
 
     pub fn dispatch(
@@ -205,7 +251,7 @@ impl Sockets {
                 let ticket = match (ticket, req_id) {
                     (None, 0) => Some(cellobjects::engine_api::GateTicket {
                         channel: Channel::WsHibernatable,
-                        position: None,
+                        save: None,
                         observed: None,
                         epoch: None,
                     }),
@@ -223,104 +269,19 @@ impl Sockets {
         frames: Vec<(u64, WsOut)>,
         ticket: Option<cellobjects::engine_api::GateTicket>,
     ) {
-        let owner = Owner {
-            cell: lane.cell.clone(),
-            epoch: lane.epoch,
-            req_id,
-        };
-        let mut batch = Vec::new();
-        let mut size = 0;
-        let flush = |batch: &mut Vec<v1::WsFrame>| {
-            if batch.is_empty() {
-                return;
-            }
-            let ticket = ticket.map(|ticket| v1::Ticket {
+        for (frames, upload) in batches(frames) {
+            let ticket = ticket.as_ref().map(|ticket| v1::Ticket {
                 id: lane.next_ticket(),
                 channel: channel(ticket.channel) as i32,
-                positions: Some(v1::GatePositions {
-                    write: ticket.position,
-                    observed: ticket.observed,
-                }),
+                positions: Some(cells::told((ticket.save.as_ref(), ticket.observed))),
                 sampled_epoch: ticket.epoch,
             });
             let out = v1::WsOut {
-                frames: std::mem::take(batch),
+                frames,
                 ticket,
                 facet: None,
             };
-            lane.event(FromMsg::WsOut(out), req_id);
-        };
-        for (id, out) in frames {
-            let (kind, length) = match out {
-                WsOut::Text(text) if text.len() > INLINE_FRAME => {
-                    (self.large(&owner, Bytes::from(text), true), 0)
-                }
-                WsOut::Binary(bytes) if bytes.len() > INLINE_FRAME => {
-                    (self.large(&owner, Bytes::from(bytes), false), 0)
-                }
-                WsOut::Text(text) => {
-                    let length = text.len();
-                    (v1::ws_frame::Kind::Text(text), length)
-                }
-                WsOut::Binary(bytes) => {
-                    let length = bytes.len();
-                    (v1::ws_frame::Kind::Binary(bytes.into()), length)
-                }
-                WsOut::Close(code, reason) => {
-                    let length = reason.len();
-                    let close = v1::WsClose {
-                        code: u32::from(code),
-                        reason,
-                    };
-                    (v1::ws_frame::Kind::Close(close), length)
-                }
-            };
-            if size + length > OUT_BATCH {
-                flush(&mut batch);
-                size = 0;
-            }
-            size += length + 64;
-            batch.push(v1::WsFrame {
-                ws_id: id,
-                kind: Some(kind),
-                send_seq: None,
-            });
-        }
-        flush(&mut batch);
-    }
-
-    fn large(&self, owner: &Owner, data: Bytes, text: bool) -> v1::ws_frame::Kind {
-        let opened = self.conn.get().map(|conn| {
-            conn.open_stream(owner.clone(), Some(data.len() as u64))
-                .map_err(|failure| failure.to_string())
-        });
-        match opened {
-            Some(Ok(mut out)) => {
-                let handle = out.handle();
-                self.runtime.spawn(async move {
-                    for chunk in data.chunks(STREAM_CHUNK) {
-                        if out.write(data.slice_ref(chunk)).await.is_err() {
-                            return;
-                        }
-                    }
-                    let _ = out.end();
-                });
-                v1::ws_frame::Kind::Large(v1::WsStream {
-                    stream: handle,
-                    text,
-                })
-            }
-            failed => {
-                let reason = match failed {
-                    Some(Err(failure)) => failure,
-                    _ => "the engine is not connected".to_string(),
-                };
-                tracing::warn!(target: "cellobjects_engine::ws", event = "ws_large_frame_refused", %reason);
-                let mut reason =
-                    format!("cellobjects-engine could not send this message: {reason}");
-                reason.truncate(reason.floor_char_boundary(123));
-                v1::ws_frame::Kind::Close(v1::WsClose { code: 1011, reason })
-            }
+            lane.event_with(FromMsg::WsOut(out), req_id, upload);
         }
     }
 
@@ -698,6 +659,7 @@ pub fn may_answer_with(
 
 pub fn upgrade(target: &cellobjects::js::WsTarget) -> v1::WsUpgrade {
     let (_, hibernatable) = ws_registry::ws_core_registration(target);
+    ws_registry::ws_answered(target.id);
     v1::WsUpgrade {
         kind: Some(v1::ws_upgrade::Kind::Cell(v1::WsTarget {
             id: target.id,
@@ -779,25 +741,15 @@ fn dropped<T>(answered: Result<anyhow::Result<T>, oneshot::error::RecvError>) ->
 
 fn acknowledged(
     run: &cells::Run,
-    answer: Option<anyhow::Result<Option<u64>>>,
+    answer: Option<anyhow::Result<Option<AskedSave>>>,
 ) -> (Option<v1::Error>, Option<v1::GatePositions>) {
     let Some(answer) = answer else {
         return (Some(cancelled()), None);
     };
     match answer {
-        Ok(write) => (
-            None,
-            Some(v1::GatePositions {
-                write,
-                observed: None,
-            }),
-        ),
+        Ok(write) => (None, Some(cells::told((write.as_ref(), None)))),
         Err(failure) => {
-            let positions =
-                cellobjects::engine_api::failure_ticket(&failure).map(|ticket| v1::GatePositions {
-                    write: ticket.position,
-                    observed: ticket.observed,
-                });
+            let positions = cellobjects::engine_api::failure_positions(&failure).map(cells::told);
             (
                 Some(cells::aborted(run, cells::failed(&failure))),
                 positions,

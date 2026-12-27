@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io::IoSlice;
 use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -43,10 +44,23 @@ pub fn set_tracer(tracer: fn(sent: bool, payload: &[u8])) {
     let _ = TRACER.set(tracer);
 }
 
+type StopListener = Box<dyn Fn(&Owner) + Send + Sync>;
+
+static STOP_LISTENER: OnceLock<StopListener> = OnceLock::new();
+
+pub fn set_stop_listener(listener: StopListener) {
+    let _ = STOP_LISTENER.set(listener);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
     Own,
     Handlers,
+}
+
+pub struct Upload<M> {
+    pub length: Option<u64>,
+    pub name: fn(&mut M, u64) -> bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -230,7 +244,7 @@ pub trait Envelope: Message + Default + 'static {
     #[doc(hidden)]
     fn flow(self) -> Option<Flow>;
     #[doc(hidden)]
-    fn abort_target(&self) -> Option<(v1::abort::Target, i32)>;
+    fn abort_target(&self) -> Option<(Option<v1::abort::Target>, i32)>;
 }
 
 #[doc(hidden)]
@@ -265,7 +279,7 @@ macro_rules! envelope {
                     _ => None,
                 }
             }
-            fn abort_target(&self) -> Option<(v1::abort::Target, i32)> {
+            fn abort_target(&self) -> Option<(Option<v1::abort::Target>, i32)> {
                 #[allow(clippy::redundant_closure_call)]
                 ($abort)(&self.msg)
             }
@@ -276,14 +290,14 @@ macro_rules! envelope {
 envelope!(ToEngine, to_engine, true, |msg: &Option<
     v1::to_engine::Msg,
 >| match msg {
-    Some(v1::to_engine::Msg::Abort(abort)) => abort.target.map(|target| (target, abort.reason)),
+    Some(v1::to_engine::Msg::Abort(abort)) => Some((abort.target, abort.reason)),
     _ => None,
 });
 envelope!(FromEngine, from_engine, false, |msg: &Option<
     v1::from_engine::Msg,
 >| match msg {
     Some(v1::from_engine::Msg::CancelEgress(cancel)) => Some((
-        v1::abort::Target::TargetOp(cancel.target_op),
+        Some(v1::abort::Target::TargetOp(cancel.target_op)),
         v1::AbortReason::CallerAborted as i32,
     )),
     _ => None,
@@ -553,6 +567,7 @@ enum Which {
     Ops,
     Window,
     Unsent,
+    Streams,
 }
 
 struct Reservation<'a> {
@@ -607,6 +622,16 @@ impl<'a> Reservation<'a> {
                 Ok(())
             }
             Err(_) => Err(self.core.error()),
+        }
+    }
+
+    fn shrink(&mut self, over: i64) {
+        self.bytes -= over;
+        let mut state = self.core.lock();
+        for which in &self.taken {
+            state
+                .gate(*which, self.cell, &self.core.limits)
+                .give_back(over);
         }
     }
 
@@ -720,12 +745,21 @@ struct Sender {
     terminal: bool,
     reset: bool,
     sent: u64,
+    reader_waits_at: Arc<AtomicU64>,
     error: Arc<OnceLock<StreamError>>,
     cancelled: Option<StreamCode>,
     reader: Owner,
     wake: Arc<Notify>,
     gone: Arc<Notify>,
     bound: bool,
+}
+
+impl Sender {
+    fn unbind(&mut self, streams: &mut Gate) {
+        if std::mem::take(&mut self.bound) {
+            streams.release(0);
+        }
+    }
 }
 
 struct Receiver {
@@ -775,7 +809,7 @@ struct State {
     returning: bool,
     senders: HashMap<u64, Sender>,
     receivers: HashMap<u64, Receiver>,
-    bound_senders: usize,
+    streams: Gate,
     bound_receivers: usize,
     last_send: u64,
     last_recv: u64,
@@ -834,6 +868,7 @@ impl State {
             Which::Ops => &mut self.ops,
             Which::Window => &mut self.window,
             Which::Unsent => &mut self.unsent,
+            Which::Streams => &mut self.streams,
         }
     }
 
@@ -927,7 +962,8 @@ impl State {
                 if self.pool_short && self.pool >= limits.stream_pool / 4 {
                     self.pool_short = false;
                 }
-                let grow = r.window.min(limits.stream_window - r.window);
+                let used_up = r.credit < limits.stream_floor / 2 && !r.granting;
+                let grow = if used_up { r.window.min(limits.stream_window - r.window) } else { 0 };
                 if grow > 0 && !self.pool_short && self.pool >= grow {
                     self.pool -= grow;
                     r.window += grow;
@@ -975,7 +1011,10 @@ impl State {
         self.buffered -= std::mem::take(&mut r.buffered);
         r.wake.notify_one();
         if !r.terminal {
-            let cancel = Kind::Cancel(v1::StreamCancel { code: code as i32 });
+            let cancel = Kind::Cancel(v1::StreamCancel {
+                code: code as i32,
+                message: String::new(),
+            });
             let frame = Frame::stream(Owner::default(), handle, cancel);
             self.control.push_back(Control::Frame(frame));
         }
@@ -1006,9 +1045,7 @@ impl State {
                 None => continue,
                 Some(Unsent::End(frame)) => {
                     s.terminal = true;
-                    if std::mem::take(&mut s.bound) {
-                        self.bound_senders -= 1;
-                    }
+                    s.unbind(&mut self.streams);
                     frame
                 }
                 Some(Unsent::Chunk(frame)) => {
@@ -1036,9 +1073,7 @@ impl State {
             Control::Reset(handle, frame) => {
                 if let Some(s) = self.senders.get_mut(&handle) {
                     s.terminal = true;
-                    if std::mem::take(&mut s.bound) {
-                        self.bound_senders -= 1;
-                    }
+                    s.unbind(&mut self.streams);
                 }
                 Some(frame)
             }
@@ -1113,8 +1148,12 @@ impl State {
     }
 }
 
+#[cfg(not(test))]
+fn before_a_hold() {}
+
 impl Core {
     fn lock(&self) -> MutexGuard<'_, State> {
+        before_a_hold();
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1172,12 +1211,20 @@ pub struct Responder<S: Side> {
 }
 
 impl<S: Side> Responder<S> {
-    pub async fn reply(mut self, message: S::Out) -> Result<(), Error> {
+    pub async fn reply(self, message: S::Out) -> Result<(), Error> {
+        self.reply_with(message, None).await.map(drop)
+    }
+
+    pub async fn reply_with(
+        mut self,
+        message: S::Out,
+        upload: Option<Upload<S::Out>>,
+    ) -> Result<Option<SendStream>, Error> {
         if message.owner() != Owner::default() {
             return Err(Error::Misuse("a reply takes its owner from the request"));
         }
         self.answered = true;
-        let sent = self.conn.reply(self.op, message).await;
+        let sent = self.conn.reply(self.op, message, upload).await;
         if matches!(sent, Err(Error::TooLarge | Error::Misuse(_))) {
             self.answered = false;
         }
@@ -1260,7 +1307,7 @@ impl<S: Side> Conn<S> {
             returning: false,
             senders: HashMap::new(),
             receivers: HashMap::new(),
-            bound_senders: 0,
+            streams: Gate::new(limits.streams, i64::MAX),
             bound_receivers: 0,
             last_send: 0,
             last_recv: 0,
@@ -1386,6 +1433,7 @@ impl<S: Side> Conn<S> {
         state.ops.waiters.clear();
         state.handlers.waiters.clear();
         state.unsent.waiters.clear();
+        state.streams.waiters.clear();
         for (_, s) in state.senders.drain() {
             let _ = s.error.set(StreamError::Conn(error.clone()));
             s.wake.notify_one();
@@ -1454,6 +1502,24 @@ impl<S: Side> Conn<S> {
         ),
         Error,
     > {
+        let (op, reply, _) = self.start_with(line, message, None).await?;
+        Ok((op, reply))
+    }
+
+    pub async fn start_with(
+        &self,
+        line: Line,
+        mut message: S::Out,
+        upload: Option<Upload<S::Out>>,
+    ) -> Result<
+        (
+            u64,
+            impl Future<Output = Result<S::In, Error>> + Send + 'static,
+            Option<SendStream>,
+        ),
+        Error,
+    > {
+        Self::name_longest(&mut message, &upload)?;
         let bytes = Self::charge(&message, Class::Request)?;
         let owner = message.owner();
         let mut room = Reservation::new(&self.core, &owner.cell, bytes);
@@ -1462,9 +1528,12 @@ impl<S: Side> Conn<S> {
             room.take(Which::LaneHandlers).await?;
             room.take(Which::Handlers).await?;
         }
-        for which in [Which::LaneOps, Which::Ops, Which::LaneWindow, Which::Window] {
-            room.take(which).await?;
-        }
+        room.take(Which::LaneOps).await?;
+        room.take(Which::Ops).await?;
+        let mut window = Reservation::new(&self.core, &owner.cell, bytes);
+        window.take(Which::LaneWindow).await?;
+        window.take(Which::Window).await?;
+        let stream = self.name_stream(&mut message, upload, &mut window).await?;
         let (mut frame, field) = Self::encode(&message, Class::Request)?;
         drop(message);
         let (sender, receiver) = oneshot::channel();
@@ -1481,6 +1550,7 @@ impl<S: Side> Conn<S> {
                 return Err(error.clone());
             }
             room.keep(&mut state);
+            window.keep(&mut state);
             state.last_op += 1;
             let op = state.last_op;
             frame.stamp_op(op);
@@ -1496,12 +1566,55 @@ impl<S: Side> Conn<S> {
             op
         };
         let core = self.core.clone();
-        Ok((op, async move {
-            receiver.await.unwrap_or_else(|_| Err(core.error()))
-        }))
+        let reply = async move { receiver.await.unwrap_or_else(|_| Err(core.error())) };
+        Ok((op, reply, stream))
+    }
+
+    fn name_longest(message: &mut S::Out, upload: &Option<Upload<S::Out>>) -> Result<(), Error> {
+        match upload {
+            Some(upload) if !(upload.name)(message, u64::MAX) => {
+                Err(Error::Misuse("a message without a place for its stream"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn name_stream(
+        &self,
+        message: &mut S::Out,
+        upload: Option<Upload<S::Out>>,
+        window: &mut Reservation<'_>,
+    ) -> Result<Option<SendStream>, Error> {
+        let Some(Upload { length, name }) = upload else {
+            return Ok(None);
+        };
+        let mut slot = Reservation::new(&self.core, "", 0);
+        slot.take(Which::Streams).await?;
+        let stream = {
+            let mut state = self.core.lock();
+            if let Some(error) = state.error.clone() {
+                drop(state);
+                return Err(error);
+            }
+            slot.keep(&mut state);
+            self.announce(&mut state, message.owner(), length)
+        };
+        let longest = message.encoded_len();
+        name(message, stream.handle());
+        window.shrink((longest - message.encoded_len()) as i64);
+        Ok(Some(stream))
     }
 
     pub async fn send(&self, message: S::Out) -> Result<(), Error> {
+        self.send_with(message, None).await.map(drop)
+    }
+
+    pub async fn send_with(
+        &self,
+        mut message: S::Out,
+        upload: Option<Upload<S::Out>>,
+    ) -> Result<Option<SendStream>, Error> {
+        Self::name_longest(&mut message, &upload)?;
         let bytes = Self::charge(&message, Class::Event)?;
         let cell = message.owner().cell;
         let mut room = Reservation::new(&self.core, &cell, bytes);
@@ -1509,8 +1622,10 @@ impl<S: Side> Conn<S> {
             room.take(Which::LaneWindow).await?;
             room.take(Which::Window).await?;
         }
+        let stream = self.name_stream(&mut message, upload, &mut room).await?;
         let (frame, _) = Self::encode(&message, Class::Event)?;
-        self.enqueue(room, frame, |_| {})
+        self.enqueue(room, frame, |_| {})?;
+        Ok(stream)
     }
 
     fn enqueue(
@@ -1530,23 +1645,31 @@ impl<S: Side> Conn<S> {
         Ok(())
     }
 
-    async fn reply(&self, op: u64, mut message: S::Out) -> Result<(), Error> {
+    async fn reply(
+        &self,
+        op: u64,
+        mut message: S::Out,
+        upload: Option<Upload<S::Out>>,
+    ) -> Result<Option<SendStream>, Error> {
         let Some((owner, field)) = self.inbound(op) else {
             return Err(self.core.error());
         };
         let cell = owner.cell.clone();
         message.set_owner(owner);
+        Self::name_longest(&mut message, &upload)?;
         let bytes = Self::charge(&message, Class::Reply)?;
         let mut room = Reservation::new(&self.core, &cell, bytes);
         room.take(Which::LaneWindow).await?;
         room.take(Which::Window).await?;
+        let stream = self.name_stream(&mut message, upload, &mut room).await?;
         let (frame, got) = Self::encode(&message, Class::Reply)?;
         if got != field {
             return Err(Error::Misuse(
                 "the reply does not answer this kind of request",
             ));
         }
-        self.enqueue_reply(op, &cell, room, frame)
+        self.enqueue_reply(op, &cell, room, frame)?;
+        Ok(stream)
     }
 
     fn inbound(&self, op: u64) -> Option<(Owner, u32)> {
@@ -1646,12 +1769,17 @@ impl<S: Side> Conn<S> {
             epoch: head.epoch,
             req_id: head.req_id,
         };
-        let exempt = match field {
-            FIELD_ABORT | FIELD_CANCEL_EGRESS => S::In::decode(payload.as_ref())
-                .map_err(broken)?
-                .abort_target(),
-            _ => None,
-        };
+        let mut exempt = None;
+        if matches!(field, FIELD_ABORT | FIELD_CANCEL_EGRESS) {
+            let message = S::In::decode(payload.as_ref()).map_err(broken)?;
+            exempt = message.abort_target();
+            let whole = message.encoded_len() == payload.len();
+            if whole && exempt == Some((None, v1::AbortReason::ShuttingDown as i32)) {
+                if let Some(listener) = STOP_LISTENER.get() {
+                    listener(&owner);
+                }
+            }
+        }
         if class == Class::Flow {
             return match S::In::decode(payload.clone()).map_err(broken)?.flow() {
                 Some(Flow::Stream(frame)) => self.receive_stream(owner, frame, payload.len()),
@@ -1685,7 +1813,7 @@ impl<S: Side> Conn<S> {
                 _ => return violation("reply answers no request"),
             }
         }
-        if let Some((target, reason)) = exempt {
+        if let Some((Some(target), reason)) = exempt {
             abort(state, &owner, target, reason);
         }
         let lane = state.lanes_in.entry(owner.cell.clone()).or_default();
@@ -1891,10 +2019,15 @@ impl<S: Side> Conn<S> {
         if let Some(error) = &state.error {
             return Err(StreamError::Conn(error.clone()));
         }
-        if state.bound_senders >= self.core.limits.streams {
+        if state.streams.n >= self.core.limits.streams {
             let text = "too many open streams";
             return Err(StreamError::ended(StreamCode::Limit, text, false, true));
         }
+        state.streams.take(0);
+        Ok(self.announce(&mut state, owner, length))
+    }
+
+    fn announce(&self, state: &mut State, owner: Owner, length: Option<u64>) -> SendStream {
         state.last_send += 1;
         let handle = S::BIT | state.last_send;
         let sender = Sender {
@@ -1905,6 +2038,7 @@ impl<S: Side> Conn<S> {
             terminal: false,
             reset: false,
             sent: 0,
+            reader_waits_at: Arc::default(),
             error: Arc::default(),
             cancelled: None,
             reader: owner.clone(),
@@ -1913,21 +2047,22 @@ impl<S: Side> Conn<S> {
             bound: true,
         };
         let (wake, gone) = (sender.wake.clone(), sender.gone.clone());
-        let error = sender.error.clone();
+        let (error, reader_waits_at) = (sender.error.clone(), sender.reader_waits_at.clone());
         state.senders.insert(handle, sender);
-        state.bound_senders += 1;
         let frame = Frame::stream(owner, handle, Kind::Open(v1::StreamOpen { length }));
-        self.core.push(&mut state, Control::Open(handle, frame));
-        Ok(SendStream {
+        self.core.push(state, Control::Open(handle, frame));
+        SendStream {
             core: self.core.clone(),
             handle,
             length,
             seq: 0,
+            sent: 0,
             ended: false,
             error,
+            reader_waits_at,
             wake,
             gone,
-        })
+        }
     }
 
     pub fn claim(&self, handle: u64, owner: &Owner) -> Option<RecvStream> {
@@ -1980,19 +2115,6 @@ impl<S: Side> Conn<S> {
         state.cancel(handle, code, &self.core.limits);
         self.core.nudge(state);
         true
-    }
-
-    pub fn give_back(&self, handle: u64, text: &str) {
-        let mut state = self.core.lock();
-        let Some(sender) = state.senders.get(&handle).filter(|sender| sender.bound) else {
-            return;
-        };
-        let (gone, first) = (sender.gone.clone(), sender.sent == 0);
-        let error = StreamError::ended(StreamCode::Cancelled, text, false, first);
-        state.reset(handle, StreamCode::Cancelled, text, error);
-        self.core.wake.notify_one();
-        drop(state);
-        gone.notify_one();
     }
 
     fn receive_stream(
@@ -2109,11 +2231,16 @@ impl<S: Side> Conn<S> {
                 if bytes == 0 && credit.reader_waits_at.is_none() || s.credit + bytes > MAX_CREDIT {
                     return violation("bad stream credit");
                 }
+                if let Some(at) = credit.reader_waits_at {
+                    if at > s.sent {
+                        return violation("a reader waits after more than was sent");
+                    }
+                    s.reader_waits_at.store(at, Ordering::Relaxed);
+                    s.wake.notify_one();
+                }
                 if bytes > 0 {
                     s.credit += bytes;
-                    if std::mem::take(&mut s.bound) {
-                        state.bound_senders -= 1;
-                    }
+                    s.unbind(&mut state.streams);
                     s.wake.notify_one();
                 }
             }
@@ -2127,7 +2254,8 @@ impl<S: Side> Conn<S> {
             Kind::Cancel(cancel) => {
                 s.cancelled.get_or_insert(cancel.code());
                 s.gone.notify_one();
-                let error = StreamError::ended(cancel.code(), "", true, s.sent == 0);
+                let error = StreamError::ended(cancel.code(), &cancel.message, true, s.sent == 0);
+                let _ = s.error.set(error.clone());
                 state.reset(handle, StreamCode::Cancelled, "", error);
                 self.core.wake.notify_one();
             }
@@ -2136,9 +2264,8 @@ impl<S: Side> Conn<S> {
                     return violation("stream done before it ended");
                 }
                 s.gone.notify_one();
-                if state.senders.remove(&handle).is_some_and(|s| s.bound) {
-                    state.bound_senders -= 1;
-                }
+                s.unbind(&mut state.streams);
+                state.senders.remove(&handle);
             }
         }
         Ok(())
@@ -2205,8 +2332,10 @@ pub struct SendStream {
     handle: u64,
     length: Option<u64>,
     seq: u64,
+    sent: u64,
     ended: bool,
     error: Arc<OnceLock<StreamError>>,
+    reader_waits_at: Arc<AtomicU64>,
     wake: Arc<Notify>,
     gone: Arc<Notify>,
 }
@@ -2244,7 +2373,7 @@ impl SendStream {
         while !data.is_empty() {
             let need = (data.len() as i64 + CHUNK_OVERHEAD).min(floor / 2);
             let credit = loop {
-                let credit = self.state()?;
+                let credit = self.window(&self.core.lock())?;
                 if credit >= need {
                     break credit;
                 }
@@ -2262,11 +2391,9 @@ impl SendStream {
             let mut guard = core.lock();
             let state = &mut *guard;
             let Some(s) = state.senders.get_mut(&self.handle) else {
+                let gone = self.window(state).err();
                 drop(guard);
-                return Err(self
-                    .state()
-                    .err()
-                    .unwrap_or(StreamError::Conn(Error::Closed)));
+                return Err(gone.unwrap_or(StreamError::Conn(Error::Closed)));
             };
             let mut error = s.error.get().cloned();
             let total = s.sent + size as u64;
@@ -2290,13 +2417,13 @@ impl SendStream {
             core.wake.notify_one();
             drop(guard);
             self.seq += 1;
+            self.sent = total;
             ticket = None;
         }
         Ok(())
     }
 
-    fn state(&self) -> Result<i64, StreamError> {
-        let state = self.core.lock();
+    fn window(&self, state: &State) -> Result<i64, StreamError> {
         if let Some(error) = self.error.get() {
             return Err(error.clone());
         }
@@ -2306,13 +2433,48 @@ impl SendStream {
         }
     }
 
+    pub async fn written(&mut self) -> Result<(), StreamError> {
+        loop {
+            {
+                let state = self.core.lock();
+                if self.reader_waits_at.load(Ordering::Relaxed) >= self.sent {
+                    return Ok(());
+                }
+                self.window(&state)?;
+            }
+            self.wake.notified().await;
+        }
+    }
+
+    pub fn error(&self) -> Option<StreamError> {
+        self.error.get().cloned()
+    }
+
     pub fn end(self) -> Result<(), StreamError> {
         self.end_held(None)
     }
 
+    pub async fn finish(mut self) -> Result<(), StreamError> {
+        self.end_with(None)?;
+        loop {
+            let open = self.core.lock().senders.contains_key(&self.handle);
+            if let Some(error) = self.error.get() {
+                return Err(error.clone());
+            }
+            if !open {
+                return Ok(());
+            }
+            self.gone.notified().await;
+        }
+    }
+
     pub fn end_held(mut self, ticket: Option<v1::Ticket>) -> Result<(), StreamError> {
-        self.state()?;
+        self.end_with(ticket)
+    }
+
+    fn end_with(&mut self, ticket: Option<v1::Ticket>) -> Result<(), StreamError> {
         let mut state = self.core.lock();
+        self.window(&state)?;
         let Some(s) = state.senders.get_mut(&self.handle) else {
             return Ok(());
         };
@@ -2391,11 +2553,11 @@ impl RecvStream {
 
     pub async fn next(&mut self) -> Result<Option<Chunk>, StreamError> {
         loop {
-            if let Some(over) = self.over.get() {
-                return over.clone().map_or(Ok(None), Err);
-            }
             {
                 let mut guard = self.core.lock();
+                if let Some(over) = self.over.get() {
+                    return over.clone().map_or(Ok(None), Err);
+                }
                 let state = &mut *guard;
                 state.accept(self.handle, &self.core.limits);
                 self.core.nudge(state);

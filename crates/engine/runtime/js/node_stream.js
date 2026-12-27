@@ -1,3 +1,8 @@
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
 (() => {
   "use strict";
   const { Buffer } = globalThis;
@@ -5423,6 +5428,7 @@ var require_stream = __commonJS({
       for await (const chunk of stream) {
         out += typeof chunk === "string"
           ? chunk : decoder.decode(chunk, { stream: true });
+        __cellobjects.__fitsAText(out.length); // SHIELD
       }
       return out + decoder.decode();
     },

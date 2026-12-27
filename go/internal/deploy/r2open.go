@@ -3,12 +3,11 @@ package deploy
 import (
 	"errors"
 	"fmt"
-	"slices"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/protocol"
 )
 
 func ValidBinding(name string) bool { return validBinding(name) }
-
-func ValidResourceName(name string) bool { return validResourceName(name) }
 
 func (b *bindingReader) r2RemoteOpeners() error {
 	entries, err := b.list("r2_remote_openers")
@@ -34,17 +33,9 @@ func (b *bindingReader) r2RemoteOpeners() error {
 		if unsupported := unknownKeys(opener, "binding"); len(unsupported) > 0 {
 			return fmt.Errorf("r2 remote opener %s sets `%s`; an r2_remote_openers entry has only `binding`", name, unsupported[0])
 		}
-		b.add(map[string]any{"type": "r2_remote_opener", "name": name})
+		b.add(protocol.BindingR2RemoteOpener, name, nil)
 		b.openers++
 		b.project.hasR2 = true
 	}
 	return nil
-}
-
-func needsR2RemoteOpen(metadata map[string]any) bool {
-	bindings, _ := metadata["bindings"].([]any)
-	return slices.ContainsFunc(bindings, func(binding any) bool {
-		kind, _ := textMember(binding, "type")
-		return kind == "r2_remote_opener"
-	})
 }

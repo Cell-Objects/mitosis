@@ -130,18 +130,18 @@ func (r *Replicator) queueCompaction(c *cell, trigger string) {
 	if p == nil || p.halted() || r.clock.MonoMs() < p.retryAfterMs.Load() || !p.queued.CompareAndSwap(false, true) {
 		return
 	}
-	r.compactions.push(compactionWork{c, trigger, r.clock.MonoMs()})
+	r.compactionsOf(c.key.cell).push(compactionWork{c, trigger, r.clock.MonoMs()})
 }
 
-func (r *Replicator) compactionLoop() {
+func (r *Replicator) compactionLoop(queue *workQueue) {
 	slots := newSemaphore(r.config.Compaction.Workers)
 	for {
-		work, ok := r.compactions.pop()
+		work, ok := queue.pop()
 		if !ok {
 			select {
 			case <-r.tasks.stop:
 				return
-			case <-r.compactions.added:
+			case <-queue.added:
 			}
 			continue
 		}
@@ -170,7 +170,10 @@ const (
 	compactionCurrent   compactionOutcome = "no_work"
 	compactionFailed    compactionOutcome = "error"
 	compactionCancelled compactionOutcome = "cancelled"
+	compactionWaits     compactionOutcome = "waits_for_its_line"
 )
+
+const lineWait = 2 * time.Second
 
 func (r *Replicator) compactCell(work compactionWork) (outcome compactionOutcome, again time.Duration) {
 	c, p := work.cell, work.cell.compaction
@@ -189,7 +192,11 @@ func (r *Replicator) compactCell(work compactionWork) (outcome compactionOutcome
 	position := func() [2]uint64 { return [2]uint64{c.durableTXID.Load(), c.percellTXID.Load()} }
 	before := position()
 	startedMs := r.clock.MonoMs()
-	done, err := r.tidy(ctx, c)
+	var done tidied
+	there, err := r.lineNow(ctx, c)
+	if there {
+		done, err = r.tidy(ctx, c)
+	}
 	elapsed := milliseconds(r.clock.MonoMs() - startedMs)
 
 	switch {
@@ -197,6 +204,8 @@ func (r *Replicator) compactCell(work compactionWork) (outcome compactionOutcome
 		outcome = compactionCancelled
 	case err != nil:
 		outcome = compactionFailed
+	case !there:
+		outcome = compactionWaits
 	case done.worked():
 		outcome = compactionAdvanced
 	default:
@@ -206,16 +215,22 @@ func (r *Replicator) compactCell(work compactionWork) (outcome compactionOutcome
 		"result", string(outcome), "up_to", done.upTo, "packages", done.packages, "folded", done.folded,
 		"merged", done.merged, "merged_bytes", done.mergedBytes, "deleted", done.deleted,
 		"queue_ms", startedMs - work.queuedMs, "elapsed_ms", elapsed.Milliseconds()}
-	if outcome == compactionFailed {
+	switch {
+	case outcome == compactionWaits:
+	case outcome == compactionFailed:
 		r.log.Warn("tidied a room", append(logged, logline.Error(err))...)
-	} else {
+	default:
 		r.log.Info("tidied a room", logged...)
 	}
 
-	if outcome == compactionFailed {
+	switch {
+	case outcome == compactionWaits:
+		again = lineWait
+		p.retryAfterMs.Store(r.clock.MonoMs() + uint64(again.Milliseconds()))
+	case outcome == compactionFailed:
 		again = min(30*time.Second<<min(p.failures.Add(1)-1, 4), 300*time.Second)
 		p.retryAfterMs.Store(r.clock.MonoMs() + uint64(again.Milliseconds()))
-	} else {
+	default:
 		p.failures.Store(0)
 		p.retryAfterMs.Store(0)
 	}
@@ -230,7 +245,7 @@ func (r *Replicator) compactCell(work compactionWork) (outcome compactionOutcome
 		}
 	case compactionCancelled:
 		return outcome, 0
-	case compactionFailed:
+	case compactionFailed, compactionWaits:
 	}
 	if p.isCancelled() {
 		return outcome, 0

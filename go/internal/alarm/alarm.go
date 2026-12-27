@@ -3,13 +3,16 @@ package alarm
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/arith"
@@ -121,23 +124,31 @@ type Peers interface {
 	Note(ctx context.Context, node, cell string, atMs int64) error
 }
 
+var ErrRefused = errors.New("the other server refused the note")
+
 type Tasks interface {
 	Go(fn func(ctx context.Context))
 	Block(ctx context.Context, start func(wake func())) bool
 }
 
 type goroutines struct {
-	life   context.Context
-	writes *sync.WaitGroup
-	bound  time.Duration
+	life  *lifetime
+	bound time.Duration
 }
 
 func (g goroutines) Go(fn func(ctx context.Context)) {
-	g.writes.Go(func() {
-		ctx, cancel := context.WithTimeout(g.life, g.bound)
+	task := func() {
+		ctx, cancel := context.WithTimeout(g.life.ctx, g.bound)
 		defer cancel()
 		fn(ctx)
-	})
+	}
+	g.life.begins.Lock()
+	defer g.life.begins.Unlock()
+	if g.life.ctx.Err() != nil {
+		go task()
+		return
+	}
+	g.life.tasks.Go(task)
 }
 
 func (goroutines) Block(ctx context.Context, start func(wake func())) bool {
@@ -174,13 +185,13 @@ type note struct {
 }
 
 type object struct {
-	notes                     []*note
-	lastEpoch                 uint64
-	askedAt, lookAt, tidiedAt float64
-	askedMin                  int64
-	tidying                   bool
-	wanted                    int64
-	pause                     float64
+	notes            []*note
+	lastEpoch        uint64
+	lookAt, tidiedAt float64
+	askedMin         int64
+	tidying          bool
+	wanted           int64
+	pause            float64
 }
 
 type Notes struct {
@@ -201,22 +212,24 @@ type Notes struct {
 
 	mu         sync.Mutex
 	life       lifetime
-	writes     sync.WaitGroup
 	seq        uint64
 	cells      map[string]*object
-	copying    map[string]bool
 	draining   bool
+	handing    map[string]bool
+	samples    chan []string `optional:"Start makes it"`
 	bucketDown bool
 }
 
 type lifetime struct {
-	ctx context.Context
-	end context.CancelFunc
+	ctx    context.Context
+	end    context.CancelFunc
+	begins sync.Mutex
+	tasks  sync.WaitGroup
 }
 
 func (s *Notes) Start() {
 	s.life.ctx, s.life.end = context.WithCancel(context.Background())
-	s.cells, s.copying = map[string]*object{}, map[string]bool{}
+	s.cells, s.handing, s.samples = map[string]*object{}, map[string]bool{}, make(chan []string, 1)
 	if s.Log == nil {
 		s.Log = slog.Default()
 	}
@@ -225,13 +238,15 @@ func (s *Notes) Start() {
 	s.LookMs = cmp.Or(s.LookMs, 5_000)
 	s.LookMaxMs = max(cmp.Or(s.LookMaxMs, 3_600_000), s.LookMs)
 	if s.Tasks == nil {
-		s.Tasks = goroutines{life: s.life.ctx, writes: &s.writes, bound: time.Duration(s.WriteMs) * time.Millisecond}
+		s.Tasks = goroutines{life: &s.life, bound: time.Duration(s.WriteMs) * time.Millisecond}
 	}
 }
 
 func (s *Notes) Close() {
+	s.life.begins.Lock()
 	s.life.end()
-	s.writes.Wait()
+	s.life.begins.Unlock()
+	s.life.tasks.Wait()
 }
 
 func (s *Notes) Drain() {
@@ -240,10 +255,16 @@ func (s *Notes) Drain() {
 	s.mu.Unlock()
 }
 
+func (s *Notes) stopping() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.draining
+}
+
 func (s *Notes) object(cell string) *object {
 	o := s.cells[cell]
 	if o == nil {
-		o = &object{askedAt: math.Inf(-1), tidiedAt: math.Inf(-1), askedMin: math.MinInt64, wanted: math.MaxInt64}
+		o = &object{tidiedAt: math.Inf(-1), askedMin: math.MinInt64, wanted: math.MaxInt64}
 		s.cells[cell] = o
 	}
 	return o
@@ -510,12 +531,11 @@ func (s *Notes) TidyDue(ctx context.Context, cell string) {
 }
 
 func (s *Notes) Look(ctx context.Context) {
-	latest, now := s.Clock.LatestMs(), s.Clock.Stopwatch()
-	s.mu.Lock()
-	if s.draining {
-		s.mu.Unlock()
+	if s.stopping() {
 		return
 	}
+	latest, now := s.Clock.LatestMs(), s.Clock.Stopwatch()
+	s.mu.Lock()
 	var due []string
 	for cell, o := range s.cells {
 		if len(o.notes) > 0 && slices.MinFunc(o.notes, byTime).at <= latest {
@@ -524,25 +544,20 @@ func (s *Notes) Look(ctx context.Context) {
 	}
 	s.mu.Unlock()
 	slices.Sort(due)
+	others := map[string][]string{}
 	for _, cell := range due {
-		_, _, _, _, open := s.Host.Alarm(cell)
+		if _, _, _, _, open := s.Host.Alarm(cell); open {
+			s.lookAtOpen(ctx, cell, now)
+			continue
+		}
 		s.mu.Lock()
 		o := s.object(cell)
-		wait, again := &o.lookAt, cmp.Or(o.pause, s.LookMs)
-		if open {
-			o.pause = 0
-			wait, again = &o.tidiedAt, min(s.LookMs, 5_000)
-		}
-		if now < *wait {
+		if now < o.lookAt {
 			s.mu.Unlock()
 			continue
 		}
-		*wait = now + again
+		o.lookAt = now + min(s.LookMs, 10_000)
 		s.mu.Unlock()
-		if open {
-			s.Tidy(ctx, cell)
-			continue
-		}
 		owner, _, found, err := s.Owners.Owner(ctx, cell)
 		s.bucketAnswered(err)
 		if err != nil {
@@ -560,10 +575,30 @@ func (s *Notes) Look(ctx context.Context) {
 			trace.Alarm.Event(ctx, "alarm.note.look", trace.Cell(cell), slog.String("owner", owner), slog.Bool("open_here", mine))
 		}
 		if mine {
+			s.mu.Lock()
+			o.lookAt = now + cmp.Or(o.pause, s.LookMs)
+			s.mu.Unlock()
 			s.Open(cell)
 			continue
 		}
-		s.handOver(ctx, cell, owner)
+		others[owner] = append(others[owner], cell)
+	}
+	for _, owner := range slices.Sorted(maps.Keys(others)) {
+		s.handOver(owner, others[owner])
+	}
+}
+
+func (s *Notes) lookAtOpen(ctx context.Context, cell string, now float64) {
+	s.mu.Lock()
+	o := s.object(cell)
+	o.pause = 0
+	wait := now < o.tidiedAt
+	if !wait {
+		o.tidiedAt = now + min(s.LookMs, 5_000)
+	}
+	s.mu.Unlock()
+	if !wait {
+		s.Tidy(ctx, cell)
 	}
 }
 
@@ -612,18 +647,40 @@ func (s *Notes) bucketAnswered(err error) {
 
 func byTime(a, b *note) int { return cmp.Compare(a.at, b.at) }
 
-func (s *Notes) handOver(ctx context.Context, cell, owner string) {
-	now := s.Clock.Stopwatch()
+func (s *Notes) handOver(owner string, cells []string) {
 	s.mu.Lock()
-	o := s.object(cell)
-	if len(o.notes) == 0 || now < o.askedAt+10_000 {
-		s.mu.Unlock()
+	busy := s.handing[owner]
+	s.handing[owner] = true
+	s.mu.Unlock()
+	if busy {
 		return
 	}
-	o.askedAt = now
-	all := slices.Clone(o.notes)
-	at := slices.MinFunc(all, byTime).at
+	s.Tasks.Go(func(ctx context.Context) {
+		for _, cell := range cells {
+			if s.stopping() || ctx.Err() != nil {
+				break
+			}
+			began := s.Clock.Stopwatch()
+			err := s.handNote(ctx, cell, owner)
+			waited := s.Clock.Stopwatch() - began
+			if err != nil && !errors.Is(err, ErrRefused) && waited > 1_000 {
+				break
+			}
+		}
+		s.mu.Lock()
+		delete(s.handing, owner)
+		s.mu.Unlock()
+	})
+}
+
+func (s *Notes) handNote(ctx context.Context, cell, owner string) error {
+	s.mu.Lock()
+	all := slices.Clone(s.object(cell).notes)
 	s.mu.Unlock()
+	if len(all) == 0 {
+		return nil
+	}
+	at := slices.MinFunc(all, byTime).at
 	err := s.Peers.Note(ctx, owner, cell, at)
 	if trace.Alarm.On() {
 		trace.Alarm.Event(ctx, "alarm.note.hand_over", trace.Cell(cell), slog.String("owner", owner), slog.Int64("at_ms", at), trace.Err(err))
@@ -631,89 +688,115 @@ func (s *Notes) handOver(ctx context.Context, cell, owner string) {
 	if err == nil {
 		s.drop(ctx, cell, all)
 	}
+	return err
 }
 
-func (s *Notes) Adopt(ctx context.Context) {
-	s.mu.Lock()
-	draining := s.draining
-	s.mu.Unlock()
-	if draining {
-		return
-	}
+func (s *Notes) Adopt(ctx context.Context) (done bool) {
+	done, _ = s.adoptFrom(ctx, func(string) bool { return true })
+	return done
+}
+
+func (s *Notes) adoptFrom(ctx context.Context, some func(node string) bool) (done, waits bool) {
 	folders, err := s.Bucket.Folders(ctx, Prefix)
 	s.bucketAnswered(err)
 	if err != nil {
 		s.Log.Warn("the folders of alarm notes could not be listed; gone servers' notes are adopted at the next pass",
 			"event", "alarm_notes_list_failed", logline.Error(err))
-		return
+		return false, false
 	}
+	done = true
+	var gone []string
 	for _, folder := range folders {
 		run := strings.TrimSuffix(strings.TrimPrefix(folder, Prefix), "/")
 		node, mark, ok := SplitRun(run)
-		if !ok || run == s.Folder {
+		if !ok || run == s.Folder || !some(node) {
 			continue
 		}
-		switch gone, err := s.Fleet.Gone(ctx, node, mark); {
+		switch over, err := s.Fleet.Gone(ctx, node, mark); {
 		case err != nil:
-		case gone:
-			s.adopt(ctx, run)
+			done = false
+		case over:
+			gone = append(gone, run)
+		default:
+			waits = true
 		}
 	}
+	copied := s.adopt(ctx, gone)
+	return copied && done, waits
 }
 
-func (s *Notes) adopt(ctx context.Context, run string) {
+const adoptAtOnce = 8
+
+const copyForMs = 5_000
+
+func (s *Notes) adopt(ctx context.Context, runs []string) (done bool) {
+	var failed atomic.Bool
 	found := map[string][]string{}
 	times := map[string]int64{}
-	err := s.Bucket.List(ctx, Prefix+run+"/", func(key string) bool {
-		if from, at, cell, _, ok := ParseNote(key); ok && from == run {
+	for _, run := range runs {
+		var keys []string
+		if s.Bucket.List(ctx, Prefix+run+"/", func(key string) bool { keys = append(keys, key); return true }) != nil {
+			failed.Store(true)
+			continue
+		}
+		for _, key := range keys {
+			from, at, cell, _, ok := ParseNote(key)
+			if !ok || from != run {
+				continue
+			}
 			if _, seen := found[cell]; !seen || at < times[cell] {
 				times[cell] = at
 			}
 			found[cell] = append(found[cell], key)
 		}
-		return true
-	})
-	if err != nil {
-		return
 	}
-	cells := slices.Sorted(func(yield func(string) bool) {
-		for cell := range found {
-			if !yield(cell) {
-				return
-			}
-		}
+	cells := slices.SortedFunc(maps.Keys(found), func(a, b string) int {
+		return cmp.Or(cmp.Compare(times[a], times[b]), cmp.Compare(a, b))
 	})
-	for _, cell := range cells {
-		keys := found[cell]
-		s.mu.Lock()
-		keys = slices.DeleteFunc(keys, func(key string) bool { return s.copying[key] })
-		for _, key := range keys {
-			s.copying[key] = true
+	began := s.Clock.Stopwatch()
+	for some := range slices.Chunk(cells, adoptAtOnce) {
+		if s.stopping() {
+			return true
 		}
-		var w *note
-		if len(keys) > 0 {
-			w = s.write(cell, s.object(cell), times[cell])
+		if s.Clock.Stopwatch()-began > copyForMs {
+			return false
 		}
-		s.mu.Unlock()
-		if w == nil {
-			continue
-		}
-		err := s.wait(ctx, w)
-		s.mu.Lock()
-		copied := err == nil
-		for _, key := range keys {
-			delete(s.copying, key)
-		}
-		s.mu.Unlock()
-		if trace.Alarm.On() {
-			trace.Alarm.Event(ctx, "alarm.note.adopt", trace.Cell(cell), slog.String("from", run), slog.Int("notes", len(keys)), trace.Err(err))
-		}
-		if copied {
-			for _, key := range keys {
-				_ = s.Bucket.Delete(ctx, key)
+		var left atomic.Int32
+		left.Store(int32(len(some)))
+		ended := !s.Tasks.Block(ctx, func(wake func()) {
+			for _, cell := range some {
+				s.Tasks.Go(func(ctx context.Context) {
+					if !s.adoptObject(ctx, cell, found[cell], times[cell]) {
+						failed.Store(true)
+					}
+					if left.Add(-1) == 0 {
+						wake()
+					}
+				})
 			}
+		})
+		if ended {
+			return true
 		}
 	}
+	return !failed.Load()
+}
+
+func (s *Notes) adoptObject(ctx context.Context, cell string, keys []string, atMs int64) (copied bool) {
+	s.mu.Lock()
+	w := s.write(cell, s.object(cell), atMs)
+	s.mu.Unlock()
+	err := s.wait(ctx, w)
+	if trace.Alarm.On() {
+		trace.Alarm.Event(ctx, "alarm.note.adopt", trace.Cell(cell), slog.Any("from", keys), slog.Int("notes", len(keys)), trace.Err(err))
+	}
+	copied = err == nil
+	if copied {
+		for _, key := range keys {
+			_ = s.Bucket.Delete(ctx, key)
+		}
+	}
+	return copied
 }
 
 func (s *Notes) Reread(ctx context.Context) {
@@ -740,7 +823,7 @@ func (s *Notes) Run(ctx context.Context) {
 	every := func(ms float64, step func(context.Context)) {
 		loops.Go(func() {
 			for {
-				timer := time.NewTimer(time.Duration(min(ms, 86_400_000) * float64(time.Millisecond)))
+				timer := time.NewTimer(period(ms))
 				select {
 				case <-ctx.Done():
 					timer.Stop()
@@ -757,7 +840,11 @@ func (s *Notes) Run(ctx context.Context) {
 			s.Tidy(ctx, cell)
 		}
 	})
-	every(s.AdoptMs, s.Adopt)
+	loops.Go(func() { s.followFleet(ctx) })
 	every(s.RereadMs, s.Reread)
 	loops.Wait()
+}
+
+func period(ms float64) time.Duration {
+	return time.Duration(min(ms, 86_400_000) * float64(time.Millisecond))
 }

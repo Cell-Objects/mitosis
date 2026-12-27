@@ -1,16 +1,13 @@
 package r2
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"net"
 	"strconv"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/deploy"
-	"github.com/Cell-Objects/mitosis-go/go/internal/egress/dial"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
 )
 
@@ -164,26 +161,4 @@ func (s *Store) OpenedCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.opened.byName)
-}
-
-func Dialing(dialer *dial.Dialer) bucket.DialFunc {
-	return func(ctx context.Context, _, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		number, err := strconv.ParseUint(port, 10, 16)
-		if err != nil {
-			return nil, err
-		}
-		conn, err := dialer.Dial(ctx, dial.Target{Host: host, Port: uint16(number), Channel: dial.R2Open, Scheme: "https"})
-		var denied *dial.Denied
-		switch {
-		case errors.As(err, &denied):
-			return nil, &bucket.Error{Kind: bucket.KindNotSent, Op: "connect", Err: err}
-		case err != nil:
-			return nil, err
-		}
-		return conn, nil
-	}
 }

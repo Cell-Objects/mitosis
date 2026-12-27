@@ -44,14 +44,18 @@ type Replicator struct {
 	closeGate sync.Mutex
 	cellsMu   sync.Mutex
 	cells     map[cellKey]*cell
+	turning   map[cellKey]int
 	stoppedMu sync.Mutex
 	stopped   map[cellKey]*stoppedCell
 
 	registration registration
+	looks        looks
 	dirty        signal
 	dirtyShip    signal
 	compactions  workQueue
 	restoreSlots restore.Slots
+	uploads      slots
+	facets       facetSlots
 
 	lastProofMs atomic.Uint64
 	vfsSerial   atomic.Uint64
@@ -75,12 +79,16 @@ func New(config Config, deps Deps) *Replicator {
 		tasks:        newTaskGroup(),
 		closeTasks:   newTaskGroup(),
 		cells:        map[cellKey]*cell{},
+		turning:      map[cellKey]int{},
 		stopped:      map[cellKey]*stoppedCell{},
 		settled:      make(chan struct{}),
 		dirty:        newSignal(),
 		dirtyShip:    newSignal(),
 		compactions:  workQueue{added: newSignal()},
+		looks:        looks{next: map[cellKey]*look{}},
 		restoreSlots: restore.NewSlots(config.RestoreSlots),
+		uploads:      slots{newSemaphore(config.SyncSlots)},
+		facets:       newFacetSlots(),
 	}
 	if r.clock == nil {
 		r.clock = SystemClock()
@@ -102,7 +110,8 @@ func New(config Config, deps Deps) *Replicator {
 		r.tasks.spawn(r.bundleLoop)
 	}
 	if config.Compaction != nil {
-		r.tasks.spawn(r.compactionLoop)
+		r.tasks.spawn(func() { r.compactionLoop(&r.compactions) })
+		r.tasks.spawn(func() { r.compactionLoop(&r.facets.compactions) })
 	}
 	return r
 }
@@ -174,7 +183,7 @@ func (r *Replicator) Checkpoint(ctx context.Context, cell string, epoch uint64, 
 		return CheckpointResult{}, err
 	}
 	defer c.lock.release()
-	if c.closed {
+	if c.hasEnded() {
 		return CheckpointResult{}, errClosed
 	}
 	return r.engine.Checkpoint(ctx, cell, epoch, mode)
@@ -184,5 +193,6 @@ func (r *Replicator) clientFor(key cellKey) *client.Object {
 	return client.NewObject(r.store, client.ObjectConfig{
 		Prefix:       layout.EpochPrefix(r.config.Prefix, key.cell, key.epoch),
 		TimestampKey: r.config.TimestampKey,
+		Log:          r.log,
 	})
 }

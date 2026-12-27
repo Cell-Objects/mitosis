@@ -6,10 +6,7 @@ captured position, and it opens a database by paging: a fault-in SQLite VFS
 reads each page on first use from the frames the engine is handed.
 
 Uploading segments, compacting levels, restoring and snapshotting are the Go
-node's (`go/internal/replica`). The Rust replica, compactor, object-store and
-file clients and bundle reader that did them for the old Rust node were
-deleted in Phase 5 (`docs/phase5-cleanup.md`); they are at the git ref
-`rust-node-final`.
+node's (`go/internal/replica`).
 
 cellobjects uses this library inside a larger durability protocol. The output gate,
 epoch fencing, replicated node log, and takeover recovery enforce the write
@@ -36,10 +33,6 @@ Attribution for the vendored and ported work:
 - **LTX file format and reference implementation**
   (https://github.com/superfly/ltx), tag v0.5.2 — Copyright (c) Superfly, Inc.,
   licensed under the Apache License, Version 2.0.
-- **pierrec/lz4 block compressor**
-  (https://github.com/pierrec/lz4), tag v4.1.23 — Copyright (c) 2015 Pierre
-  Curto, licensed under the BSD 3-Clause License. The Rust port preserves the
-  exact compressed bytes that the LTX v0.5.2 writer produces.
 
 The port is not complete, deliberately. `leaser.rs` — Litestream's
 object-storage lease (`leaser.go`, `heartbeat.go`, `s3/leaser.go`) — was
@@ -49,20 +42,16 @@ stamping that epoch into the LTX prefix; a lease file under the replica prefix
 would be a second, competing layer. Upstream's own leaser is unwired for the
 same reason. Recover it from git if a future design needs it.
 
-The full Apache License, Version 2.0 text is in [LICENSE-APACHE](LICENSE-APACHE). The full
-BSD 3-Clause License text is in
-[LICENSE.pierrec-lz4](LICENSE.pierrec-lz4).
+The full Apache License, Version 2.0 text is in [LICENSE-APACHE](LICENSE-APACHE).
+[LICENSE.pierrec-lz4](LICENSE.pierrec-lz4) belongs to a port of pierrec/lz4's block
+compressor that was here until December 2026 and is still in the git history.
 
 ## File compatibility
 
-CellObjects and Litestream v0.5.16 can read the new block files and the older frame
-files. Litestream v0.5.11 can read only the older frame files. This is a reader
-compatibility boundary because LTX keeps file version 3 for both layouts.
+LTX v0.5.2 changed how a page is stored: one LZ4 block after a size, where
+v0.5.1 had one LZ4 frame. The file version is 3 for both. Litestream v0.5.16
+reads both, v0.5.11 only the older one.
 
-The ordinary cellobjects L0 writer still emits the older frame representation. The
-v0.5.2 encoder and compactor emit exact block files. CellObjects contains a
-node-wide scheduler that publishes additive L1 files, and the scheduler is on
-by default. Every takeover target must have the dual decoder before the first
-L1 publication, so a mixed fleet must set `CELLOBJECTS_LTX_COMPACTION=0` until all
-nodes can read block files. The same reader-first requirement applies to a
-later L0 writer switch.
+This library reads both and writes the older one, in its L0 files. The block
+files, in the higher levels, are written by the Go node
+(`go/internal/replica/ltxfmt`), with Go's own LZ4 library.

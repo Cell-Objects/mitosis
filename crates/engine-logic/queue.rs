@@ -10,14 +10,8 @@ pub const RESERVED_CLASS: &str = "__Queue";
 pub const MAX_MESSAGE_BYTES: usize = 128_000;
 pub const MAX_SEND_BATCH_BYTES: usize = 256_000;
 pub const MAX_BATCH_MESSAGES: usize = 100;
-pub const MAX_BATCH_TIMEOUT_SECONDS: u16 = 60;
-pub const MAX_RETRIES: u16 = 100;
 pub const MAX_CONCURRENCY: u16 = 250;
 pub const MAX_DELAY_SECONDS: u32 = 86_400;
-
-pub const DEFAULT_MAX_BATCH_SIZE: u16 = 10;
-pub const DEFAULT_MAX_BATCH_TIMEOUT_SECONDS: u16 = 5;
-pub const DEFAULT_MAX_RETRIES: u16 = 3;
 
 pub const RETENTION_MS: Ms = 4 * 24 * 60 * 60 * 1000;
 
@@ -228,63 +222,4 @@ pub fn batch_plan(
         });
     }
     Ok(plan)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QueueConfig {
-    pub max_batch_size: u16,
-    pub max_batch_timeout_seconds: u16,
-    pub max_retries: u16,
-    pub max_concurrency: Option<u16>,
-    pub delivery_delay_seconds: u32,
-    pub retry_delay_seconds: Option<u32>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConfigError {
-    pub field: &'static str,
-    pub message: &'static str,
-}
-
-impl std::fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.field, self.message)
-    }
-}
-
-impl std::error::Error for ConfigError {}
-
-pub fn validate_config(config: &QueueConfig) -> Result<(), ConfigError> {
-    let fail = |field, message| ConfigError { field, message };
-    if !(1..=MAX_BATCH_MESSAGES as u16).contains(&config.max_batch_size) {
-        return Err(fail("max_batch_size", "must be between 1 and 100"));
-    }
-    if config.max_batch_timeout_seconds > MAX_BATCH_TIMEOUT_SECONDS {
-        return Err(fail(
-            "max_batch_timeout",
-            "must be between 0 and 60 seconds",
-        ));
-    }
-    if config.max_retries > MAX_RETRIES {
-        return Err(fail("max_retries", "must be between 0 and 100"));
-    }
-    if config
-        .max_concurrency
-        .is_some_and(|value| !(1..=MAX_CONCURRENCY).contains(&value))
-    {
-        return Err(fail("max_concurrency", "must be between 1 and 250"));
-    }
-    if config.delivery_delay_seconds > MAX_DELAY_SECONDS {
-        return Err(fail(
-            "delivery_delay",
-            "must be between 0 and 86400 seconds",
-        ));
-    }
-    if config
-        .retry_delay_seconds
-        .is_some_and(|value| value > MAX_DELAY_SECONDS)
-    {
-        return Err(fail("retry_delay", "must be between 0 and 86400 seconds"));
-    }
-    Ok(())
 }

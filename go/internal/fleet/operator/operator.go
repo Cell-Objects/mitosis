@@ -1,13 +1,13 @@
 package operator
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"strings"
@@ -17,6 +17,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/peerauth"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/records"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/httpstatus"
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
 )
 
@@ -26,6 +27,7 @@ type Subject struct {
 	Noun    string
 	Source  string
 	Timeout time.Duration
+	Writes  bool
 }
 
 type Directory interface {
@@ -41,19 +43,21 @@ type Fleet struct {
 	Authenticate  func(*http.Request) error
 }
 
+var ErrNoNodes = errors.New("no node leases in the bucket")
+
 type Reachable struct {
-	client       *http.Client
-	auth         *peerauth.Auth
-	authenticate func(*http.Request) error
-	subject      Subject
-	path         string
-	nodes        []entrance
+	ask     peerauth.Asker
+	carrier *http.Transport
+	subject Subject
+	path    string
+	nodes   []entrance
+	Advice  func(context.Context) string
+	Store   io.Closer
 }
 
 type entrance struct {
-	node  string
-	url   string
-	names place.Names
+	peerauth.Target
+	url string
 }
 
 func Open(ctx context.Context, fleet Fleet, subject Subject, scope string, name *string) (reachable *Reachable, err error) {
@@ -66,7 +70,7 @@ func Open(ctx context.Context, fleet Fleet, subject Subject, scope string, name 
 			var nodes []string
 			if reachable != nil {
 				for _, node := range reachable.nodes {
-					nodes = append(nodes, node.node)
+					nodes = append(nodes, node.Node)
 				}
 			}
 			span.End(slog.Any("entrances", nodes), trace.Err(err))
@@ -88,23 +92,32 @@ func Open(ctx context.Context, fleet Fleet, subject Subject, scope string, name 
 	for i := range live {
 		live[i].url += path
 	}
+	token := http.Request{Header: http.Header{}}
+	if err := fleet.Authenticate(&token); err != nil {
+		return nil, err
+	}
+	carrier := &http.Transport{
+		Proxy:       nil,
+		DialContext: (&net.Dialer{Timeout: connectTimeout}).DialContext,
+	}
 	return &Reachable{
-		client: &http.Client{
-			Transport: &http.Transport{
-				Proxy:       nil,
-				DialContext: (&net.Dialer{Timeout: connectTimeout}).DialContext,
-			},
-			Timeout: subject.Timeout,
-		},
-		auth:         auth,
-		authenticate: fleet.Authenticate,
-		subject:      subject,
-		path:         path,
-		nodes:        live,
+		ask: peerauth.Asker{Auth: auth, Carrier: carrier, Authorize: func(header http.Header) bool {
+			maps.Copy(header, token.Header)
+			return len(token.Header) > 0
+		}},
+		carrier: carrier,
+		subject: subject,
+		path:    path,
+		nodes:   live,
 	}, nil
 }
 
-func (r *Reachable) Close() { r.client.CloseIdleConnections() }
+func (r *Reachable) Close() {
+	r.carrier.CloseIdleConnections()
+	if r.Store != nil {
+		_ = r.Store.Close()
+	}
+}
 
 func RuntimePath(scope string, name *string) string {
 	path := "/runtime/" + scope
@@ -178,13 +191,13 @@ func (r *Reachable) Call(ctx context.Context, body any) (result json.RawMessage,
 		if trace.Fleet.On() {
 			traceEntrance(ctx, node, "answered", status.code, nil)
 		}
-		return r.reply(status, text, refused)
+		return r.reply(ctx, status, text, refused)
 	}
 	return nil, errors.New("no node in the fleet answered" + Report(refused))
 }
 
 func traceEntrance(ctx context.Context, node entrance, outcome string, status int, err error) {
-	trace.Fleet.Event(ctx, "fleet.operator.call.entrance", trace.Peer(node.node), trace.Outcome(outcome),
+	trace.Fleet.Event(ctx, "fleet.operator.call.entrance", trace.Peer(node.Node), trace.Outcome(outcome),
 		slog.String("url", node.url), slog.Int("status", status), trace.Err(err))
 }
 
@@ -194,39 +207,36 @@ type httpStatus struct {
 }
 
 func (r *Reachable) post(ctx context.Context, node entrance, payload []byte) (httpStatus, string, error) {
-	headers, err := r.auth.SignedHeaders(http.MethodPost, r.path, payload, node.node)
-	if err == nil {
-		err = r.auth.SignNames(headers, node.names)
+	ctx, cancel := context.WithTimeout(ctx, r.subject.Timeout)
+	defer cancel()
+	answer, body, err := r.ask.AskStream(ctx, node.Target, r.path, payload)
+	if other := (*peerauth.NotServed)(nil); errors.As(err, &other) {
+		return node.notServed(other)
 	}
-	if err != nil {
-		return httpStatus{}, "", fmt.Errorf("sign the request to %s: %w", node.node, err)
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, node.url, bytes.NewReader(payload))
 	if err != nil {
 		return httpStatus{}, "", err
 	}
-	request.Header = headers
-	if err := r.authenticate(request); err != nil {
-		return httpStatus{}, "", err
-	}
-	response, err := r.client.Do(request)
-	if err != nil {
-		return httpStatus{}, "", err
-	}
-	defer func() { _ = response.Body.Close() }()
-	text, err := io.ReadAll(response.Body)
+	defer func() { _ = body.Close() }()
+	text, err := io.ReadAll(body)
 	if err != nil {
 		return httpStatus{}, "", fmt.Errorf("read the reply: %w", err)
 	}
-	if response.StatusCode == http.StatusConflict {
-		switch by := r.auth.ReadAnswer(headers, http.MethodPost, r.path, response.StatusCode, response.Header, text).(type) {
-		case peerauth.NotMe:
-			return httpStatus{}, "", &NotTheRun{Asked: node.names, By: by}
-		case peerauth.Served, peerauth.Replayed, peerauth.Unsigned:
+	return httpStatus{code: answer.Status, text: httpstatus.Display(answer.Status)}, strings.ToValidUTF8(string(text), "\uFFFD"), nil
+}
+
+func (e entrance) notServed(other *peerauth.NotServed) (httpStatus, string, error) {
+	switch by := other.Says.(type) {
+	case peerauth.NotMe:
+		return httpStatus{}, "", &NotTheRun{Asked: e.Names, By: by}
+	case peerauth.Unsigned:
+		if other.Status < 200 || other.Status > 299 {
+			return httpStatus{code: other.Status, text: httpstatus.Display(other.Status)}, by.Said, nil
 		}
+		return httpStatus{}, "", fmt.Errorf("the answer is not signed by the node %s. The command may have run. "+
+			"The node may be of an older version: update the nodes first, then this program. Or another program answers at its address", e.Node)
+	case peerauth.Served, peerauth.Replayed:
 	}
-	return httpStatus{code: response.StatusCode, text: response.Status},
-		strings.ToValidUTF8(string(text), "�"), nil
+	return httpStatus{}, "", other
 }
 
 type NotTheRun struct {
@@ -239,7 +249,7 @@ func (e *NotTheRun) Error() string {
 		e.By.Node, e.By.Names, e.Asked)
 }
 
-func (r *Reachable) reply(status httpStatus, text string, refused []string) (json.RawMessage, error) {
+func (r *Reachable) reply(ctx context.Context, status httpStatus, text string, refused []string) (json.RawMessage, error) {
 	var members map[string]json.RawMessage
 	var shape *json.UnmarshalTypeError
 	if err := json.Unmarshal([]byte(text), &members); err != nil && !errors.As(err, &shape) {
@@ -247,6 +257,11 @@ func (r *Reachable) reply(status httpStatus, text string, refused []string) (jso
 	}
 	var message *string
 	if err := json.Unmarshal(members["error"], &message); err == nil && message != nil {
+		if *message == "RestoreFailed" && r.Advice != nil {
+			if advice := r.Advice(ctx); advice != "" {
+				*message += ": " + advice
+			}
+		}
 		return nil, errors.New(*message + Report(refused))
 	}
 	if status.code < 200 || status.code > 299 {
@@ -270,7 +285,7 @@ func liveNodes(ctx context.Context, fleet Fleet, source string) ([]entrance, err
 		return nil, err
 	}
 	if len(nodes) == 0 {
-		return nil, fmt.Errorf("no node leases in the bucket; cellobjects %s needs a running fleet", source)
+		return nil, fmt.Errorf("%w; cellobjects %s needs a running fleet", ErrNoNodes, source)
 	}
 	var live []entrance
 	var refused []string
@@ -295,12 +310,12 @@ func liveNodes(ctx context.Context, fleet Fleet, source string) ([]entrance, err
 		}
 		names := place.Names{Place: lease.Place}
 		names.Run, _ = place.ParseRun(lease.Generation)
-		live = append(live, entrance{node: node, url: "http://" + lease.Addr, names: names})
+		live = append(live, entrance{Target: peerauth.Target{Node: node, Addr: lease.Addr, Names: names}, url: "http://" + lease.Addr})
 	}
 	if trace.Fleet.On() {
 		names := make([]string, len(live))
 		for i, node := range live {
-			names[i] = node.node
+			names[i] = node.Node
 		}
 		trace.Fleet.Event(ctx, "fleet.operator.live_nodes", slog.Int("leases", len(nodes)), slog.Any("live", names),
 			slog.Bool("allow_public", fleet.AllowPublic), slog.Any("refused", refused))

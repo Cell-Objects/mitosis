@@ -3,12 +3,14 @@ package fetch
 import (
 	"errors"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/idna"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/egress/dial"
 )
@@ -21,7 +23,7 @@ type hop struct {
 	body     *Body
 	gone     bool
 	previous []*url.URL
-	shown    string
+	left     bool
 	why      string
 }
 
@@ -37,8 +39,31 @@ func usable(u *url.URL) error {
 	if _, err := port(u); err != nil {
 		return err
 	}
+	if err := respell(u); err != nil {
+		return err
+	}
 	u.RawQuery = strings.ReplaceAll(u.RawQuery, " ", "%20")
 	u.Fragment, u.RawFragment = "", ""
+	return nil
+}
+
+func respell(u *url.URL) error {
+	host := u.Hostname()
+	if strings.Contains(host, ":") {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			u.Host = strings.Replace(u.Host, host, addr.String(), 1)
+		}
+		return nil
+	}
+	port := u.Host[len(host):]
+	if strings.ContainsFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }) {
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil {
+			return err
+		}
+		host = ascii
+	}
+	u.Host = strings.ToLower(host) + port
 	return nil
 }
 
@@ -62,12 +87,6 @@ func target(tenant string, u *url.URL) dial.Target {
 	return dial.Target{Tenant: tenant, Host: u.Hostname(), Port: p, Channel: dial.Fetch, Scheme: u.Scheme}
 }
 
-func shownURL(u *url.URL) string {
-	shown := *u
-	shown.User = nil
-	return shown.String()
-}
-
 func newHop(r *Request) (*hop, error) {
 	method := r.Method
 	if method == "" {
@@ -76,15 +95,14 @@ func newHop(r *Request) (*hop, error) {
 	if !httpguts.ValidHeaderFieldName(method) {
 		return nil, &Error{Kind: BadRequest, Err: errors.New("invalid method")}
 	}
-	u, err := url.Parse(r.URL)
+	u, err := dial.ParseURL(r.URL)
 	if err != nil {
 		return nil, &Error{Kind: BadRequest, Err: err}
 	}
-	shown := shownURL(u)
 	if err := usable(u); err != nil {
 		e := &Error{Kind: BadRequest, Err: err}
 		if errors.Is(err, errNotHTTP) && u.Scheme != "" {
-			e.URL = shown
+			e.URL = u
 		}
 		return nil, e
 	}
@@ -106,9 +124,15 @@ func newHop(r *Request) (*hop, error) {
 	if len(header.Values("Accept")) == 0 {
 		header.Set("Accept", "*/*")
 	}
-	h := &hop{url: u, method: method, header: header, host: header.Get("Host"), body: r.Body, shown: shown}
+	h := &hop{url: u, method: method, header: header, host: header.Get("Host"), body: r.Body}
+	if strings.EqualFold(h.host, r.VisitorHost) {
+		h.host = ""
+	}
 	header.Del("Host")
 	header.Del("Transfer-Encoding")
+	for _, name := range dial.VisitorAddress {
+		header.Del(name)
+	}
 	return h, nil
 }
 
@@ -143,11 +167,12 @@ func (h *hop) next(status int, response http.Header, mode Redirect, budget *Budg
 		h.why = "no Location, or not UTF-8"
 		return false, nil
 	}
-	to, err := h.url.Parse(locations[0])
+	to, err := dial.ParseURL(locations[0])
 	if err != nil {
 		h.why = "the Location does not parse"
 		return false, nil
 	}
+	to = h.url.ResolveReference(to)
 	to.User = nil
 	if err := usable(to); err != nil && (!errors.Is(err, errNotHTTP) || to.Opaque == "" && to.Host == "") {
 		h.why = "the Location has no host"
@@ -161,10 +186,10 @@ func (h *hop) next(status int, response http.Header, mode Redirect, budget *Budg
 		return false, nil
 	case mode == Fail:
 		h.why = "redirect mode error"
-		return false, &Error{Kind: BadRedirect, URL: h.url.String(), Err: errRedirectMode}
+		return false, &Error{Kind: BadRedirect, URL: h.url, Err: errRedirectMode}
 	case budget == nil && len(previous) > 10, budget != nil && len(previous) >= 10:
 		h.why = "too many redirects"
-		return false, &Error{Kind: BadRedirect, URL: h.url.String(), Err: errTooManyRedirects}
+		return false, &Error{Kind: BadRedirect, URL: h.url, Err: errTooManyRedirects}
 	}
 	if budget != nil {
 		if budget.Remaining == 0 {
@@ -175,12 +200,15 @@ func (h *hop) next(status int, response http.Header, mode Redirect, budget *Budg
 	}
 	if to.Scheme != "http" && to.Scheme != "https" {
 		h.why = "a Location of another scheme"
-		return false, &Error{Kind: BadRequest, URL: to.String(), Err: errNotHTTP}
+		return false, &Error{Kind: BadRequest, URL: to, Err: errNotHTTP}
 	}
 	if dropBody {
 		for _, name := range []string{"Content-Type", "Content-Length", "Content-Encoding"} {
 			h.header.Del(name)
 		}
+	}
+	if originOf(to) != originOf(h.url) {
+		h.forget()
 	}
 	h.url, h.method, h.body, h.gone, h.previous = to, method, body, gone, previous
 	h.why = "followed"
@@ -189,26 +217,10 @@ func (h *hop) next(status int, response http.Header, mode Redirect, budget *Budg
 
 var credentials = []string{"Authorization", "Cookie", "Cookie2", "Proxy-Authorization", "Www-Authenticate"}
 
-func (h *hop) headerFor(forget bool) http.Header {
-	if len(h.previous) == 0 {
-		return h.header.Clone()
+func (h *hop) forget() {
+	for _, name := range credentials {
+		h.header.Del(name)
 	}
-	last := h.previous[len(h.previous)-1]
-	from, to := target("", last), target("", h.url)
-	crossed := !strings.EqualFold(from.Host, to.Host) || from.Port != to.Port
-	if crossed && forget {
-		for _, name := range credentials {
-			h.header.Del(name)
-		}
-	}
-	header := h.header.Clone()
-	if crossed {
-		for _, name := range credentials {
-			header.Del(name)
-		}
-	}
-	if !(last.Scheme == "https" && h.url.Scheme == "http") {
-		header.Set("Referer", last.String())
-	}
-	return header
+	h.host = ""
+	h.left = true
 }

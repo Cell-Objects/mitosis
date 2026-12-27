@@ -204,7 +204,7 @@ func newNodeLog(config nodeLogConfig) (*nodeLog, error) {
 		Leases:    connect(to, actorport.Leases{Bucket: config.Durable}),
 		Members:   actorport.Members{Leases: connect(to, actorport.Leases{Bucket: config.Durable}), TTLMs: config.LeaseTTLMs},
 		Followers: connect(to, takeover.PeerFollowers{Transport: client}), Cells: coverage,
-		Bundles: connect(to, actorport.Bundles{Index: manager.Bundles()}), Clock: logClock{config.Env}, Log: config.Log,
+		Bundles: connect(to, actorport.Bundles{Index: manager.Bundles()}), Facets: config.Replicated.ledger, Clock: logClock{config.Env}, Log: config.Log,
 		Former: config.Former,
 	}, config.Watch)))
 	handler := transport.NewHandler(follower, config.Auth, logClock{config.Env}, config.Log)

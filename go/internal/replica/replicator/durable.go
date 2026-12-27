@@ -48,23 +48,41 @@ func (r *Replicator) awaitTicket(ctx context.Context, key cellKey) (core.ProofSo
 	if c == nil {
 		return 0, fmt.Errorf("%s: %w", key, errNotResident)
 	}
-	ticket := c.reqSeq.Add(1)
-	proofMark(ctx, key, ticket, "issued", "")
+	wait := r.takeTicket(ctx, c)
 	r.dirty.notify()
 	r.dirtyShip.notify()
+	return r.awaitProof(ctx, c, wait, nil)
+}
 
-	wait := durability.ProofWait{StartedMs: r.clock.MonoMs(), Ticket: ticket, BudgetMs: r.config.DurabilityTimeoutMs}
+func (r *Replicator) takeTicket(ctx context.Context, c *cell) durability.ProofWait {
+	c.askForLines()
+	ticket := c.reqSeq.Add(1)
+	proofMark(ctx, c.key, ticket, "issued", "")
+	return durability.ProofWait{StartedMs: r.clock.MonoMs(), Ticket: ticket, BudgetMs: r.config.DurabilityTimeoutMs}
+}
+
+func (r *Replicator) awaitProof(ctx context.Context, c *cell, wait durability.ProofWait, chain []*cell) (core.ProofSource, error) {
+	key, ticket := c.key, wait.Ticket
 	var timer *time.Timer
 	for {
 		ready := c.ready.wait()
 		if r.isHalted() {
 			return 0, fmt.Errorf("%s: %w", key, context.Cause(r.ctx))
 		}
-		if covered := c.shippedSeq.Load(); covered >= ticket {
+		shipped, synced := c.shippedSeq.Load(), c.syncedSeq.Load()
+		if err := c.over(); err != nil {
+			return 0, fmt.Errorf("%s: %w", key, err)
+		}
+		for _, needed := range chain {
+			if err := needed.over(); err != nil {
+				return 0, fmt.Errorf("%s: %w", needed.key, err)
+			}
+		}
+		if covered := shipped; covered >= ticket {
 			traceSatisfied(ctx, key, ticket, covered, core.ProofSourceFleet)
 			return core.ProofSourceFleet, nil
 		}
-		if covered := c.syncedSeq.Load(); covered >= ticket {
+		if covered := synced; covered >= ticket {
 			traceSatisfied(ctx, key, ticket, covered, core.ProofSourceBucket)
 			return core.ProofSourceBucket, nil
 		}
@@ -92,6 +110,16 @@ func (r *Replicator) awaitTicket(ctx context.Context, key cellKey) (core.ProofSo
 			return 0, context.Cause(ctx)
 		}
 	}
+}
+
+func (c *cell) over() error {
+	switch {
+	case c.deleted.Load():
+		return errDeleted
+	case c.runOver.Load():
+		return errUnreadable
+	}
+	return nil
 }
 
 func milliseconds(ms uint64) time.Duration {

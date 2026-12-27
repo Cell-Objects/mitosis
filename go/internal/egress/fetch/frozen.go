@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -20,21 +21,34 @@ type pool struct {
 func (c *Client) poolOf(t *tenant, origin string) *pool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p := t.first
-	if own := t.own[origin]; own != nil {
-		p = own
-	}
+	p := t.pool(origin)
 	p.used = time.Now()
 	return p
+}
+
+func (t *tenant) pool(origin string) *pool {
+	switch own := t.own[origin]; {
+	case own != nil:
+		return own
+	case strings.HasPrefix(origin, redirected):
+		return t.redirected
+	}
+	return t.first
+}
+
+const redirected = "redirected to "
+
+func (h *hop) origin() string {
+	if h.left {
+		return redirected + originOf(h.url)
+	}
+	return originOf(h.url)
 }
 
 func (c *Client) giveUp(ctx context.Context, t *tenant, origin string, p *pool, silent *originConn) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	current := t.own[origin]
-	if current == nil {
-		current = t.first
-	}
+	current := t.pool(origin)
 	if _, open := c.conns[silent]; !open || current != p {
 		return
 	}
@@ -49,7 +63,7 @@ func (c *Client) giveUp(ctx context.Context, t *tenant, origin string, p *pool, 
 }
 
 func (t *tenant) pools() []*pool {
-	all := []*pool{t.first}
+	all := []*pool{t.first, t.redirected}
 	for _, p := range t.own {
 		all = append(all, p)
 	}
@@ -115,5 +129,5 @@ func (ex *exchange) unheard() *originConn {
 
 func originOf(u *url.URL) string {
 	to := target("", u)
-	return net.JoinHostPort(to.Host, strconv.Itoa(int(to.Port)))
+	return to.Scheme + "://" + net.JoinHostPort(to.Host, strconv.Itoa(int(to.Port)))
 }

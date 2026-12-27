@@ -27,7 +27,7 @@ func (r *Replicator) pruneLocal(ctx context.Context, c *cell) {
 		return
 	}
 	defer c.lock.release()
-	if c.closed || c.captured == 0 {
+	if c.hasEnded() || c.captured == 0 {
 		return
 	}
 	floor := min(c.uploadedTXID.Load(), c.durableTXID.Load(), uint64(c.captured)-1)

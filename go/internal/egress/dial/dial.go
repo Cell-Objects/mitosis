@@ -17,24 +17,35 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/parts"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/line"
+	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	policyline "github.com/Cell-Objects/mitosis-go/go/internal/policy/line"
 )
 
+var VisitorAddress = []string{"Cf-Connecting-Ip", "X-Real-Ip"}
+
 type Config struct {
-	Policy   Policy                     `required:"says where a Worker's fetch() may go"`
-	Limits   func(tenant string) Limits `optional:"a customer has no limit of its own"`
-	Resolver *net.Resolver              `optional:"the system's resolver"`
-	Now      func() time.Time           `optional:"the system's clock"`
-	Log      *slog.Logger
+	Policy   Policy                           `required:"says where a Worker's fetch() may go"`
+	Internal *Internal                        `required:"says where the node's internal listener is, so that a Worker is kept away from it"`
+	Site     net.Addr                         `optional:"the websites of this machine answer at 80 and 443 only"`
+	Limits   func(tenant string) Limits       `optional:"a customer has no limit of its own"`
+	Resolver *net.Resolver                    `optional:"the system's resolver"`
+	Now      func() time.Time                 `optional:"the system's clock"`
+	Log      func(tenant string) *slog.Logger `optional:"nobody is told of a refusal but the Worker"`
 	Probes   policyline.Probes
 }
 
 type Dialer struct {
 	policy   Policy
+	internal *Internal
+	sites    []uint16
 	limits   *limiter
 	resolver *net.Resolver
-	refusals *refusals
 	probes   policyline.Probes
+
+	log      func(tenant string) *slog.Logger
+	now      func() time.Time
+	mu       sync.Mutex
+	refusals map[string]*refusals
 }
 
 func New(c Config) *Dialer {
@@ -48,28 +59,50 @@ func New(c Config) *Dialer {
 	if c.Probes == (policyline.Probes{}) {
 		c.Probes = policyline.Defaults().Origin.Probes
 	}
+	if _, err := c.Internal.local(); err != nil && c.Log != nil && !c.Policy.AllowsProxy() {
+		c.Log("").Warn("the system does not say which addresses are this machine's (on Linux a service unit needs AF_NETLINK for it): "+
+			"a Worker reaches every port of its public ones", logline.Error(err))
+	}
 	return &Dialer{
 		policy:   c.Policy,
+		internal: c.Internal,
+		sites:    sites(c.Site),
 		limits:   &limiter{limits: c.Limits, now: c.Now, tenants: make(map[string]*usage)},
 		resolver: c.Resolver,
-		refusals: &refusals{log: c.Log, now: c.Now},
 		probes:   c.Probes,
+		log:      c.Log,
+		now:      c.Now,
+		refusals: make(map[string]*refusals),
 	}
+}
+
+func (d *Dialer) refusalsOf(tenant string) *refusals {
+	if d.log == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	r := d.refusals[tenant]
+	if r == nil {
+		r = &refusals{log: d.log(tenant), now: d.now}
+		d.refusals[tenant] = r
+	}
+	return r
 }
 
 func (d *Dialer) Policy() Policy { return d.policy }
 
 func (d *Dialer) Admit(t Target) error {
-	if err := traceHost(t, "admit", d.policy.AllowHost(t)); err != nil {
-		d.refusals.note(err, false)
+	if err := traceHost(t, "admit", d.allowHost(t)); err != nil {
+		d.refusalsOf(t.Tenant).note(err, false)
 		return err
 	}
 	return d.limits.start(t.Tenant)
 }
 
 func (d *Dialer) Dial(ctx context.Context, t Target) (*Conn, error) {
-	if err := traceHost(t, "dial", d.policy.AllowHost(t)); err != nil {
-		d.refusals.note(err, true)
+	if err := traceHost(t, "dial", d.allowHost(t)); err != nil {
+		d.refusalsOf(t.Tenant).note(err, true)
 		return nil, err
 	}
 	if err := d.limits.open(t.Tenant); err != nil {
@@ -80,7 +113,7 @@ func (d *Dialer) Dial(ctx context.Context, t Target) (*Conn, error) {
 	dialer := line.Dialer(0, d.probes, func(_ context.Context, _, address string, _ syscall.RawConn) error {
 		addr, err := netip.ParseAddrPort(address)
 		if err == nil {
-			err = traceAddr(t, addr, d.policy.AllowAddr(t, addr))
+			err = traceAddr(t, addr, d.allowAddr(t, addr))
 		}
 		if err != nil {
 			mu.Lock()
@@ -102,7 +135,7 @@ func (d *Dialer) Dial(ctx context.Context, t Target) (*Conn, error) {
 		if denied != nil && !errors.As(err, &no) {
 			err = errors.Join(denied, err)
 		}
-		d.refusals.note(err, true)
+		d.refusalsOf(t.Tenant).note(err, true)
 		return nil, err
 	}
 	tcp, ok := conn.(*net.TCPConn)
@@ -110,6 +143,9 @@ func (d *Dialer) Dial(ctx context.Context, t Target) (*Conn, error) {
 		_ = conn.Close()
 		d.limits.close(t.Tenant)
 		return nil, fmt.Errorf("the connection to %s is a %T, not TCP", conn.RemoteAddr(), conn)
+	}
+	if raw, err := tcp.SyscallConn(); err == nil {
+		line.LimitUnsent(raw)
 	}
 	return &Conn{TCPConn: tcp, done: func() { d.limits.close(t.Tenant) }}, nil
 }

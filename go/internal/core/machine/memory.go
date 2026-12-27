@@ -108,15 +108,21 @@ func (s *step) shedOutbound(id core.CellId) bool {
 	return s.evict(id, s.givesAwayOnEvict())
 }
 
+const idlePassed = 100
+
 func (s *step) evictIdle(nowMonoMs uint64) {
 	idleMs, some := s.config.IdleEvictMs.Get()
 	if !some || s.shedding() {
 		return
 	}
-	for s.cells.Evicting() < s.config.MaxEvictions {
+	for passed := 0; passed < idlePassed && s.cells.Evicting() < s.config.MaxEvictions; {
 		id, some := s.cells.ToEvictIdle(s.requests.Busy, nowMonoMs, idleMs)
-		if !some || !s.evict(id, false) {
+		if !some || !s.mayEvict(id) {
 			return
+		}
+		if !s.evict(id, false) {
+			s.must(s.cells.HadToStay(id, nowMonoMs), "to note that the room had to stay")
+			passed++
 		}
 	}
 }

@@ -96,7 +96,7 @@ pub(super) fn op_zlib(
             scope.throw_exception(exception);
         }
         Err(error) => {
-            let message = v8::String::new(scope, &format!("zlib: {error}")).unwrap();
+            let message = v8_strings::words(scope, &format!("zlib: {error}")); // SHIELD
             let exception = v8::Exception::error(scope, message);
             scope.throw_exception(exception);
         }
@@ -143,6 +143,16 @@ impl ZlibStream {
         })
     }
 
+    fn native_bytes(&self) -> i64 { // SHIELD
+        const ENCODER: i64 = 256 * 1024; // SHIELD
+        const DECODER: i64 = 48 * 1024; // SHIELD
+        if self.decompress() {
+            DECODER
+        } else {
+            ENCODER
+        }
+    }
+
     fn decompress(&self) -> bool {
         matches!(
             self,
@@ -185,15 +195,31 @@ impl ZlibStream {
     }
 }
 
-static ZLIB_STREAMS: OnceLock<Mutex<HashMap<u64, ZlibStream>>> = OnceLock::new();
+#[derive(Default)]
+struct ZlibStreams(HashMap<u64, ZlibStream>); // SHIELD
+
 static ZLIB_STREAM_NEXT: AtomicU64 = AtomicU64::new(1);
 
-fn zlib_streams() -> &'static Mutex<HashMap<u64, ZlibStream>> {
-    ZLIB_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+fn zlib_streams<'a>(scope: &'a mut v8::PinScope) -> &'a mut HashMap<u64, ZlibStream> { // SHIELD
+    if scope.get_slot::<ZlibStreams>().is_none() { // SHIELD
+        scope.set_slot(ZlibStreams::default()); // SHIELD
+    }
+    &mut scope.get_slot_mut::<ZlibStreams>().expect("just set").0 // SHIELD
 }
 
+fn zlib_stream_id(scope: &mut v8::PinScope, id: v8::Local<v8::Value>) -> u64 { // SHIELD
+    id.integer_value(scope).unwrap_or(0) as u64 // SHIELD
+} // SHIELD
+
+
+fn zlib_stream_take(scope: &mut v8::PinScope, id: u64) -> Option<ZlibStream> { // SHIELD
+    let stream = zlib_streams(scope).remove(&id)?; // SHIELD
+    scope.adjust_amount_of_external_allocated_memory(-stream.native_bytes()); // SHIELD
+    Some(stream) // SHIELD
+} // SHIELD
+
 fn zlib_stream_throw(scope: &mut v8::PinScope, error: &anyhow::Error) { // SHIELD
-    let message = v8::String::new(scope, &error.to_string()).unwrap();
+    let message = v8_strings::words(scope, &error.to_string()); // SHIELD
     let exception = v8::Exception::type_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -205,9 +231,12 @@ pub(super) fn op_zlib_stream_new(
 ) {
     let format = args.get(0).to_rust_string_lossy(scope);
     let decompress = args.get(1).boolean_value(scope);
-    let stream = ZlibStream::new(&format, decompress).expect("JS validated the compression format");
+    let Some(stream) = ZlibStream::new(&format, decompress) else { // SHIELD
+        return super::loader_throw(scope, "the compression format is not supported"); // SHIELD
+    }; // SHIELD
     let id = ZLIB_STREAM_NEXT.fetch_add(1, Ordering::Relaxed);
-    zlib_streams().lock().unwrap().insert(id, stream);
+    scope.adjust_amount_of_external_allocated_memory(stream.native_bytes()); // SHIELD
+    zlib_streams(scope).insert(id, stream); // SHIELD
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -216,24 +245,15 @@ pub(super) fn op_zlib_stream_push(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let id = zlib_stream_id(scope, args.get(0)); // SHIELD
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
-    let result = {
-        let mut streams = zlib_streams().lock().unwrap();
-        let stream = streams
-            .get_mut(&id)
-            .ok_or_else(|| anyhow!("zlib stream already closed"));
-        match stream {
-            Ok(stream) => {
-                let out = stream.push(&bytes);
-                if out.is_err() {
-                    streams.remove(&id);
-                }
-                out
-            }
-            Err(error) => Err(error),
-        }
-    };
+    let result = match zlib_streams(scope).get_mut(&id) { // SHIELD
+        Some(stream) => stream.push(&bytes), // SHIELD
+        None => Err(anyhow!("zlib stream already closed")), // SHIELD
+    }; // SHIELD
+    if result.is_err() {
+        zlib_stream_take(scope, id); // SHIELD
+    } // SHIELD
     match result {
         Ok((out, taken)) => { // SHIELD
             let out = bytes_value(scope, out); // SHIELD
@@ -249,11 +269,8 @@ pub(super) fn op_zlib_stream_end(
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let result = zlib_streams()
-        .lock()
-        .unwrap()
-        .remove(&id)
+    let id = zlib_stream_id(scope, args.get(0)); // SHIELD
+    let result = zlib_stream_take(scope, id) // SHIELD
         .ok_or_else(|| anyhow!("zlib stream already closed"));
     match result.and_then(ZlibStream::finish) { // SHIELD
         Ok(bytes) => webcrypto_return_bytes(scope, rv, &bytes),
@@ -266,6 +283,6 @@ pub(super) fn op_zlib_stream_drop(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    zlib_streams().lock().unwrap().remove(&id);
-}
+    let id = zlib_stream_id(scope, args.get(0)); // SHIELD
+    zlib_stream_take(scope, id); // SHIELD
+} // SHIELD

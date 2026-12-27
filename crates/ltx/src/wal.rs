@@ -157,11 +157,6 @@ impl<'a> WalReader<'a> {
     }
 
     #[inline]
-    pub fn page_size(&self) -> u32 {
-        self.page_size
-    }
-
-    #[inline]
     pub fn salt(&self) -> (u32, u32) {
         (self.salt1, self.salt2)
     }

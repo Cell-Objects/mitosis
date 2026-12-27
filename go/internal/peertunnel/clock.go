@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -37,31 +36,16 @@ func (s *Server) AnswerClock(auth *peerauth.Auth, machine string, myTime func() 
 }
 
 func (c *Client) AskClock(ctx context.Context, auth *peerauth.Auth, peer Peer) (fleetclock.Reply, error) {
-	question, err := auth.SignedHeaders(http.MethodPost, peerauth.ClockPath, nil, peer.Node)
+	ask := peerauth.Asker{Auth: auth, Carrier: c.conns, Authorize: c.options.Authorize}
+	said, err := ask.Ask(ctx, peerauth.Target{Node: peer.Node, Addr: peer.Addr}, peerauth.ClockPath, nil, maxClockAnswer)
 	if err != nil {
 		return fleetclock.Reply{}, err
 	}
-	c.options.Authorize(question)
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+peer.Addr+peerauth.ClockPath, nil)
-	if err != nil {
-		return fleetclock.Reply{}, err
-	}
-	request.Header = question
-	response, err := c.conns.RoundTrip(request)
-	if err != nil {
-		return fleetclock.Reply{}, err
-	}
-	defer func() { _ = response.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxClockAnswer))
-	if err != nil {
-		return fleetclock.Reply{}, err
-	}
-	from, ok := auth.ReadAnswer(question, http.MethodPost, peerauth.ClockPath, response.StatusCode, response.Header, body).(peerauth.Served)
-	if !ok || from.Node != peer.Node || response.StatusCode != http.StatusOK {
-		return fleetclock.Reply{}, fmt.Errorf("no signed answer of %s to this question: status %d, %.100q", peer.Node, response.StatusCode, body)
+	if said.Status != http.StatusOK {
+		return fleetclock.Reply{}, fmt.Errorf("%s does not say its time: status %d, %.100q", peer.Node, said.Status, peerauth.Words(said))
 	}
 	var answer fleetclock.Reply
-	if err := json.Unmarshal(body, &answer); err != nil {
+	if err := json.Unmarshal(said.Body, &answer); err != nil {
 		return fleetclock.Reply{}, err
 	}
 	if answer.Machine == "" {

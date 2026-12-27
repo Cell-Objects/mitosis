@@ -51,18 +51,6 @@ type Core interface {
 	Validate() error
 }
 
-type counting interface {
-	DrainTableVisitsForTest() uint64
-	StepSafetyObserverSnapshot() core.StepSafetyObserverSnapshot
-}
-
-func countersOf(s Core) (counting, bool) {
-	state, ok := s.(counting)
-	return state, ok
-}
-
-var counters = []string{"drain_visits", "safety"}
-
 var digestFields = []struct {
 	name  string
 	write func(b *strings.Builder, s Core)
@@ -84,11 +72,6 @@ var digestFields = []struct {
 	{"owned", func(b *strings.Builder, s Core) { Write(b, s.OwnedCells()) }},
 	{"residents", func(b *strings.Builder, s Core) { Write(b, s.Residents()) }},
 	{"quiescing", func(b *strings.Builder, s Core) { Write(b, s.Quiescing()) }},
-	{"drain_visits", func(b *strings.Builder, s Core) {
-		if state, ok := countersOf(s); ok {
-			Write(b, state.DrainTableVisitsForTest())
-		}
-	}},
 	{"pins", func(b *strings.Builder, s Core) { Write(b, s.DrainPins()) }},
 	{"presence", func(b *strings.Builder, s Core) { Write(b, s.PresenceSnapshot()) }},
 	{"isolates", func(b *strings.Builder, s Core) { Write(b, s.ResidentIsolates()) }},
@@ -104,7 +87,6 @@ var digestFields = []struct {
 	{"handed_off", func(b *strings.Builder, s Core) { Write(b, s.HandedOff()) }},
 	{"generation", func(b *strings.Builder, s Core) { Write(b, s.CurrentGeneration()) }},
 	{"swapping", func(b *strings.Builder, s Core) { Write(b, s.Swapping()) }},
-	{"safety", safety},
 	{"cells", cells},
 	{"validate", func(b *strings.Builder, s Core) {
 		if err := s.Validate(); err != nil {
@@ -118,9 +100,8 @@ var digestFields = []struct {
 func Digest(s Core, without ...string) string {
 	var b strings.Builder
 	b.Grow(2048)
-	_, counts := countersOf(s)
 	for _, field := range digestFields {
-		if slices.Contains(without, field.name) || !counts && slices.Contains(counters, field.name) {
+		if slices.Contains(without, field.name) {
 			continue
 		}
 		if b.Len() > 0 {
@@ -133,50 +114,6 @@ func Digest(s Core, without ...string) string {
 	return b.String()
 }
 
-func DigestDiff(expected, actual string) []string {
-	left, right := splitDigest(expected), splitDigest(actual)
-	var differing []string
-	for _, field := range digestFields {
-		if left[field.name] != right[field.name] {
-			differing = append(differing, field.name)
-		}
-	}
-	return differing
-}
-
-func splitDigest(digest string) map[string]string {
-	out := map[string]string{}
-	name, start := "", 0
-	next := 0
-	quoted := false
-	for at := 0; at < len(digest); at++ {
-		switch {
-		case quoted && digest[at] == '\\':
-			at++
-			continue
-		case digest[at] == '"':
-			quoted = !quoted
-			continue
-		case quoted || at > 0 && digest[at] != ' ':
-			continue
-		}
-		rest := strings.TrimPrefix(digest[at:], " ")
-		for i := next; i < len(digestFields); i++ {
-			if !strings.HasPrefix(rest, digestFields[i].name+"=") {
-				continue
-			}
-			if name != "" {
-				out[name] = digest[start:at]
-			}
-			name, next = digestFields[i].name, i+1
-			start = len(digest) - len(rest) + len(name) + 1
-			break
-		}
-	}
-	out[name] = digest[start:]
-	return out
-}
-
 func census(b *strings.Builder, s Core) {
 	b.WriteByte('[')
 	for i, count := range s.PhaseCensus() {
@@ -184,33 +121,6 @@ func census(b *strings.Builder, s Core) {
 		fmt.Fprintf(b, "(%q, %d)", count.Name, count.Cells)
 	}
 	b.WriteByte(']')
-}
-
-func safety(b *strings.Builder, s Core) {
-	state, ok := countersOf(s)
-	if !ok {
-		return
-	}
-	snapshot := state.StepSafetyObserverSnapshot()
-	fmt.Fprintf(b, "StepSafetyObserverSnapshot { occupied_counter: %d", snapshot.OccupiedCounter)
-	for _, ids := range []struct {
-		name string
-		set  *ordered.OrderedSet[string]
-	}{
-		{"capacity_holder_ids", &snapshot.CapacityHolderIds},
-		{"activation_permit_ids", &snapshot.ActivationPermitIds},
-		{"activation_holder_ids", &snapshot.ActivationHolderIds},
-	} {
-		b.WriteString(", " + ids.name + ": {")
-		i := 0
-		for id := range ids.set.Range() {
-			separate(b, i)
-			b.WriteString(strconv.Quote(id))
-			i++
-		}
-		b.WriteByte('}')
-	}
-	b.WriteString(" }")
 }
 
 func cells(b *strings.Builder, s Core) {

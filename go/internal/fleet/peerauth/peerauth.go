@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -30,7 +30,6 @@ const (
 	clockWindowMs     = 30_000
 	replayRetentionMs = clockWindowMs * 2
 	_                 = uint(replayRetentionMs - clockWindowMs)
-	maxReplayEntries  = 1_000_000
 
 	headerSource     = "X-Cells-Peer-Source"
 	headerTarget     = "X-Cells-Peer-Target"
@@ -90,10 +89,7 @@ type Auth struct {
 	now    func() (ms uint64, ok bool)
 	random io.Reader
 
-	mu     sync.Mutex
-	seen   map[[nonceSize]byte]uint64
-	oldest uint64
-	checks uint64
+	used usedNonces
 
 	names namesHolder
 }
@@ -111,10 +107,7 @@ func New(key Key, source string) (*Auth, error) {
 		source: source,
 		now:    processClock,
 		random: rand.Reader,
-		mu:     sync.Mutex{},
-		seen:   make(map[[nonceSize]byte]uint64),
-		oldest: math.MaxUint64,
-		checks: 0,
+		used:   usedNonces{},
 		names:  namesHolder{},
 	}, nil
 }
@@ -195,63 +188,101 @@ func (a *Auth) SignedHeaders(method, pathAndQuery string, body []byte, target st
 const ClockPath = "/peer/call/clock"
 
 func (a *Auth) VerifyClockQuestion(headers http.Header, expectedTarget string) error {
-	return a.verify(http.MethodPost, ClockPath, headers, nil, expectedTarget, true)
+	_, err := a.open(http.MethodPost, ClockPath, headers, expectedTarget, http.NoBody, 0, true)
+	return err
 }
 
-func (a *Auth) Verify(method, pathAndQuery string, headers http.Header, body []byte, expectedTarget string) error {
-	return a.verify(method, pathAndQuery, headers, body, expectedTarget, false)
+func (a *Auth) Open(method, pathAndQuery string, headers http.Header, expectedTarget string, body io.Reader, limit int64) ([]byte, error) {
+	return a.open(method, pathAndQuery, headers, expectedTarget, body, limit, false)
 }
 
-func (a *Auth) verify(method, pathAndQuery string, headers http.Header, body []byte, expectedTarget string, anyTime bool) (err error) {
+type BodyError struct{ Err error }
+
+var ErrBodyTooLarge = errors.New("request body too large")
+
+func (e *BodyError) Error() string {
+	if errors.Is(e.Err, ErrBodyTooLarge) {
+		return e.Err.Error()
+	}
+	return "invalid body: " + e.Err.Error()
+}
+
+func (e *BodyError) Unwrap() error { return e.Err }
+
+func (e *BodyError) Status() int {
+	if errors.Is(e.Err, ErrBodyTooLarge) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
+}
+
+func (a *Auth) open(method, pathAndQuery string, headers http.Header, me string, body io.Reader, limit int64, anyTime bool) (whole []byte, err error) {
 	var why string
 	var traceNow uint64
 	if trace.Fleet.On() {
-		defer func() { traceVerify(method, pathAndQuery, headers, len(body), expectedTarget, traceNow, why, err) }()
+		defer func() { traceVerify(method, pathAndQuery, headers, len(whole), me, traceNow, why, err) }()
 	}
+	if why, traceNow, err = a.checkHead(method, pathAndQuery, headers, me, anyTime); err != nil {
+		return nil, err
+	}
+	if body != http.NoBody && announced(headers) > limit {
+		why = "body_too_large"
+		return nil, &BodyError{ErrBodyTooLarge}
+	}
+	whole, err = io.ReadAll(io.LimitReader(body, limit+1))
+	switch claimed, _ := header(headers, headerBodySha256); {
+	case int64(len(whole)) > limit:
+		why = "body_too_large"
+		return nil, &BodyError{ErrBodyTooLarge}
+	case err != nil:
+		why = "body_broken_off"
+		return nil, &BodyError{err}
+	case claimed != sha256Hex(whole):
+		why = "body_mismatch"
+		return nil, Unauthorized
+	}
+	return whole, nil
+}
+
+func announced(headers http.Header) int64 {
+	text, _ := header(headers, "Content-Length")
+	length, _ := strconv.ParseInt(text, 10, 64)
+	return length
+}
+
+func (a *Auth) checkHead(method, pathAndQuery string, headers http.Header, me string, anyTime bool) (why string, now uint64, err error) {
 	version, ok := header(headers, ResponseVersionHeader)
 	if !ok {
-		why = "no_version"
-		return Unauthorized
+		return "no_version", 0, Unauthorized
 	}
 	if version != protocolVersionText {
-		why = "other_version"
-		return IncompatibleVersion
+		return "other_version", 0, IncompatibleVersion
 	}
 	source, sourceOK := header(headers, headerSource)
 	target, targetOK := header(headers, headerTarget)
 	if !sourceOK || !targetOK || !peer.ValidIdentity(source) || !peer.ValidIdentity(target) {
-		why = "bad_identity"
-		return Unauthorized
+		return "bad_identity", 0, Unauthorized
 	}
 	timestampText, _ := header(headers, headerTimestamp)
 	timestamp, ok := arith.ParseRustU64(timestampText)
 	if !ok {
-		why = "bad_timestamp"
-		return Unauthorized
+		return "bad_timestamp", 0, Unauthorized
 	}
-	now, ok := a.now()
-	traceNow = now
+	now, ok = a.now()
 	if !anyTime && (!ok || !peer.WithinClockWindow(now, timestamp, clockWindowMs)) {
-		why = "outside_clock_window"
-		return Unauthorized
+		return "outside_clock_window", now, Unauthorized
 	}
 	nonceText, _ := header(headers, headerNonce)
 	var nonce [nonceSize]byte
 	if !decodeHex(nonce[:], nonceText) {
-		why = "bad_nonce"
-		return Unauthorized
-	}
-	bodyHash := sha256Hex(body)
-	if claimed, _ := header(headers, headerBodySha256); claimed != bodyHash {
-		why = "body_mismatch"
-		return Unauthorized
+		return "bad_nonce", now, Unauthorized
 	}
 	signatureText, _ := header(headers, headerSignature)
 	var signature [sha256.Size]byte
 	if !decodeHex(signature[:], signatureText) {
-		why = "bad_signature_encoding"
-		return Unauthorized
+		return "bad_signature_encoding", now, Unauthorized
 	}
+	bodyHash, _ := header(headers, headerBodySha256)
 	expected := a.mac(canonicalRequest{
 		method:       method,
 		pathAndQuery: pathAndQuery,
@@ -262,14 +293,12 @@ func (a *Auth) verify(method, pathAndQuery string, headers http.Header, body []b
 		nonce:        nonceText,
 	})
 	if !hmac.Equal(signature[:], expected) {
-		why = "signature_mismatch"
-		return Unauthorized
+		return "signature_mismatch", now, Unauthorized
 	}
-	if target != expectedTarget {
-		why = "wrong_target"
-		return WrongTarget
+	if target != me {
+		return "wrong_target", now, WrongTarget
 	}
-	return a.spend(nonce, now)
+	return "", now, a.used.spend(nonce, now)
 }
 
 func traceVerify(method, pathAndQuery string, headers http.Header, bodyBytes int, expectedTarget string, nowMs uint64, why string, err error) {
@@ -306,30 +335,46 @@ func (a *Auth) traceSign(method, pathAndQuery string, bodyBytes int, target stri
 		slog.Uint64("timestamp", timestamp), slog.Int("body_bytes", bodyBytes), trace.Err(err))
 }
 
-func (a *Auth) spend(nonce [nonceSize]byte, now uint64) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.checks = arith.SatAddU64(a.checks, 1)
-	if (a.checks%1024 == 0 || len(a.seen) >= maxReplayEntries) &&
-		peer.ReplayEntryExpired(now, a.oldest, replayRetentionMs) {
-		a.oldest = math.MaxUint64
-		for held, seenMs := range a.seen {
-			if peer.ReplayEntryExpired(now, seenMs, replayRetentionMs) {
-				delete(a.seen, held)
-			} else {
-				a.oldest = min(a.oldest, seenMs)
-			}
+const maxNonces = 1_000_000
+
+type usedNonces struct {
+	mu   sync.Mutex
+	sets []nonceSet
+}
+
+type nonceSet struct {
+	held        map[[nonceSize]byte]struct{}
+	began, last uint64
+}
+
+func (u *usedNonces) spend(nonce [nonceSize]byte, now uint64) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.sets = slices.DeleteFunc(u.sets, func(set nonceSet) bool {
+		return peer.ReplayEntryExpired(now, set.last, replayRetentionMs)
+	})
+	for _, set := range u.sets {
+		if _, held := set.held[nonce]; held {
+			return Replay
 		}
 	}
-	if _, held := a.seen[nonce]; held {
-		return Replay
-	}
-	if len(a.seen) >= maxReplayEntries {
+	set := u.newest(now)
+	if len(set.held) >= maxNonces {
 		return ReplayCapacity
 	}
-	a.seen[nonce] = now
-	a.oldest = min(a.oldest, now)
+	set.held[nonce], set.last = struct{}{}, max(set.last, now)
 	return nil
+}
+
+func (u *usedNonces) newest(now uint64) *nonceSet {
+	if n := len(u.sets); n > 0 {
+		set := &u.sets[n-1]
+		if !peer.ReplayEntryExpired(now, set.began, replayRetentionMs) && !peer.ReplayEntryExpired(set.began, now, replayRetentionMs) {
+			return set
+		}
+	}
+	u.sets = append(u.sets, nonceSet{held: map[[nonceSize]byte]struct{}{}, began: now})
+	return &u.sets[len(u.sets)-1]
 }
 
 type canonicalRequest struct {

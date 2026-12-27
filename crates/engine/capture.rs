@@ -291,7 +291,7 @@ impl Captures {
         let Some(state) = cells.get_mut(cell).filter(|state| state.epoch == epoch) else {
             return Err(not_open(cell, epoch));
         };
-        let open = state.cell_open;
+        let open = state.cell_open || cellobjects::js::facet_is_open(cell, epoch);
         match &mut state.capture {
             Some(capture) if capture.phase != Phase::Closing => {
                 if open {
@@ -378,12 +378,6 @@ impl Captures {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn has_capture(&self, cell: &str, epoch: u64) -> bool {
-        lock(&self.cells)
-            .get(cell)
-            .is_some_and(|state| state.epoch == epoch && state.capture.is_some())
-    }
 
     fn open(
         &self,
@@ -644,7 +638,6 @@ pub fn configure(init: &v1::Init, runtime: tokio::runtime::Handle) {
     let _ = CAPTURES.set(Arc::new(captures));
 }
 
-#[allow(dead_code)]
 pub fn cell_opening(
     cell: &str,
     epoch: u64,
@@ -660,7 +653,6 @@ pub fn cell_opening(
     }
 }
 
-#[allow(dead_code)]
 pub fn cell_released(cell: &str, epoch: u64) {
     if let Some(captures) = CAPTURES.get() {
         captures.cell_released(cell, epoch);
@@ -870,15 +862,5 @@ pub fn dispatch(
         other => return Some((other, responder)),
     }
     None
-}
-
-impl Captures {
-    fn holes(&self, cell: &str) -> bool {
-        let registration = lock(&self.cells)
-            .get(cell)
-            .and_then(|state| state.capture.as_ref())
-            .and_then(|capture| capture.paged.clone());
-        registration.is_some_and(|registration| !self.paged.complete(&registration))
-    }
 }
 

@@ -69,6 +69,10 @@ type BundleIndex interface {
 	Remove(keys []string)
 }
 
+type NewFacets interface {
+	RoomsWithNewFacets() []string
+}
+
 type Clock interface {
 	WallMs() uint64
 	Now() time.Duration

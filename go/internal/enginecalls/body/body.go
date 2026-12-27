@@ -34,6 +34,12 @@ type Claimed struct {
 	Stream *conn.RecvStream
 }
 
+func (c Claimed) Refuse() {
+	if c.Stream != nil {
+		c.Stream.Cancel(wire.StreamCode_STREAM_CODE_REFUSED)
+	}
+}
+
 func Claim(r *cellhost.Request, b *wire.Body) outcome.Read[Claimed] {
 	switch kind := b.GetKind().(type) {
 	case *wire.Body_Inline:
@@ -156,45 +162,42 @@ type Out struct {
 }
 
 type Sending struct {
-	Body   *wire.Body
-	out    *conn.SendStream
-	source io.ReadCloser
+	Body    *wire.Body
+	Uploads []*conn.Upload
+	source  io.ReadCloser
 }
 
-func Open(r *cellhost.Request, body Out) (*Sending, error) {
-	source := body.Stream
+func Prepare(body Out) *Sending {
 	switch {
-	case source == nil && body.Bytes == nil:
-		return &Sending{}, nil
-	case source == nil && len(body.Bytes) <= InlineLimit:
-		return &Sending{Body: &wire.Body{Kind: &wire.Body_Inline{Inline: body.Bytes}}}, nil
-	case source == nil:
-		source, body.Length = io.NopCloser(bytes.NewReader(body.Bytes)), int64(len(body.Bytes))
-	case body.Length < 0:
-		body.Length = -1
+	case body.Stream != nil:
+	case body.Bytes == nil:
+		return &Sending{}
+	case len(body.Bytes) <= InlineLimit:
+		return &Sending{Body: &wire.Body{Kind: &wire.Body_Inline{Inline: body.Bytes}}}
+	default:
+		body.Stream, body.Length = io.NopCloser(bytes.NewReader(body.Bytes)), int64(len(body.Bytes))
 	}
-	out, err := r.Node.OpenStream(r.Owner(), body.Length)
-	if err != nil {
-		_ = source.Close()
-		return nil, fmt.Errorf("the response body: %w", err)
-	}
-	return &Sending{Body: &wire.Body{Kind: &wire.Body_Stream{Stream: out.Handle()}}, out: out, source: source}, nil
+	kind := &wire.Body_Stream{}
+	s := Stream(body.Stream, body.Length, func(handle uint64) { kind.Stream = handle })
+	s.Body = &wire.Body{Kind: kind}
+	return s
 }
 
-func (s *Sending) Streams() bool { return s.out != nil }
+func Stream(source io.ReadCloser, length int64, name func(handle uint64)) *Sending {
+	return &Sending{Uploads: []*conn.Upload{{Length: max(length, -1), Name: name}}, source: source}
+}
 
-func (s *Sending) Abandon(code wire.StreamCode, text string) {
-	if s.out != nil {
-		s.out.Reset(code, text)
+func (s *Sending) Abandon() {
+	if s.source != nil {
 		_ = s.source.Close()
 	}
 }
 
 func (s *Sending) Pump(ctx context.Context, gone func(error), code func(err error) wire.StreamCode) {
-	if s.out == nil {
+	if s.source == nil {
 		return
 	}
-	out, source := s.out, s.source
+	out, source := s.Uploads[0].Stream(), s.source
 	ctx, stop := context.WithCancel(ctx)
 	finished := make(chan struct{})
 	watched := make(chan struct{})

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/cli/common"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/oserror"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
 	"github.com/Cell-Objects/mitosis-go/go/internal/r2"
@@ -60,6 +61,16 @@ func Run(ctx context.Context, env *common.Env, args []string) error {
 				"reads or writes a fleet bucket", common.DebugString(place))
 		}
 		options = r2.Options{Direct: store, Now: env.Now}
+		c.place = common.Place(store, scope.App{})
+	} else {
+		if err := common.CheckApp(ctx, store, storage.App); err != nil {
+			return err
+		}
+		c.stored = r2.TenantBucket(storage.App.String(), c.bucket)
+		c.place = common.Place(store, storage.App) + "r2/" + c.bucket + "/"
+		if c.verb == "put" || c.verb == "delete" {
+			env.NoteOwn(ctx, store, storage.App)
+		}
 	}
 	objects := r2.New(options)
 	switch c.verb {
@@ -70,10 +81,10 @@ func Run(ctx context.Context, env *common.Env, args []string) error {
 	case "put":
 		return c.put(ctx, env, objects)
 	case "delete":
-		if err := objects.Delete(ctx, c.bucket, c.keys); err != nil {
+		if err := objects.Delete(ctx, c.stored, c.keys); err != nil {
 			return err
 		}
-		env.Note("deleted %d object(s)", len(c.keys))
+		env.Note("deleted %d object(s) from %s", len(c.keys), c.place)
 		return nil
 	default:
 		return c.list(ctx, env, objects)
@@ -92,7 +103,7 @@ func (c *command) noObject() error {
 }
 
 func (c *command) get(ctx context.Context, env *common.Env, objects *r2.Store) error {
-	read, found, err := outcome.Get(objects.Get(ctx, c.bucket, c.keys[0], r2.GetRequest{}))
+	read, found, err := outcome.Get(objects.Get(ctx, c.stored, c.keys[0], r2.GetRequest{}))
 	if err != nil {
 		return err
 	}
@@ -104,7 +115,7 @@ func (c *command) get(ctx context.Context, env *common.Env, objects *r2.Store) e
 }
 
 func (c *command) head(ctx context.Context, env *common.Env, objects *r2.Store) error {
-	object, found, err := outcome.Get(objects.Head(ctx, c.bucket, c.keys[0]))
+	object, found, err := outcome.Get(objects.Head(ctx, c.stored, c.keys[0]))
 	if err != nil {
 		return err
 	}
@@ -123,7 +134,7 @@ var errInterrupted = errors.New("interrupted: nothing was written")
 func (c *command) put(ctx context.Context, env *common.Env, objects *r2.Store) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	put, err := objects.OpenPut(ctx, c.bucket, c.keys[0], r2.PutRequest{HTTP: c.http, Custom: c.custom})
+	put, err := objects.OpenPut(ctx, c.stored, c.keys[0], r2.PutRequest{HTTP: c.http, Custom: c.custom})
 	if err != nil {
 		return err
 	}
@@ -151,7 +162,7 @@ func (c *command) put(ctx context.Context, env *common.Env, objects *r2.Store) e
 				if err != nil {
 					return interrupted(ctx, err)
 				}
-				env.Note("wrote %s (%d bytes)", common.DebugString(c.keys[0]), answer.Object.Size)
+				env.Note("wrote %s (%d bytes) to %s", common.DebugString(c.keys[0]), answer.Object.Size, c.place)
 				return nil
 			}
 			if read.err != nil {
@@ -205,7 +216,7 @@ func (c *command) list(ctx context.Context, env *common.Env, objects *r2.Store) 
 				cursor = *after.Token
 			}
 			startAfter, _ := after.Boundary()
-			page, err := objects.List(ctx, c.bucket, r2.ListRequest{
+			page, err := objects.List(ctx, c.stored, r2.ListRequest{
 				Prefix: c.prefix, Cursor: cursor, StartAfter: startAfter, Limit: int64(limit),
 			})
 			if err != nil {
@@ -229,8 +240,8 @@ func (c *command) list(ctx context.Context, env *common.Env, objects *r2.Store) 
 
 type row struct{ object r2.Object }
 
-func (r row) Text() string   { return r.object.Key }
-func (r row) Cursor() string { return r.object.Key }
+func (r row) Lines() []string { return []string{r.object.Key} }
+func (r row) Cursor() string  { return r.object.Key }
 func (r row) JSON() any {
 	return map[string]any{
 		"key": r.object.Key, "size": r.object.Size, "etag": etag(r.object), "uploaded": r.object.UploadedMs,
@@ -248,7 +259,7 @@ type record struct{ object r2.Object }
 
 func (r record) JSON() any { return r.object }
 
-func (r record) Text() string {
+func (r record) Lines() []string {
 	tag := r.object.ETag
 	if tag == "" {
 		tag = "-"
@@ -265,7 +276,7 @@ func (r record) Text() string {
 	for _, name := range slices.Sorted(maps.Keys(r.object.Custom)) {
 		lines = append(lines, "custom."+name+": "+r.object.Custom[name])
 	}
-	return strings.Join(lines, "\n")
+	return lines
 }
 
 func fleetIn(ctx context.Context, store *bucket.Store) (string, error) {

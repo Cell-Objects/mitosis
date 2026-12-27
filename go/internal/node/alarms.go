@@ -1,16 +1,15 @@
 package node
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -23,6 +22,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/actorport"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/deadnode"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/leases/capacity"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/peerauth"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/records"
@@ -149,6 +149,19 @@ func (a *alarms) close() {
 	a.notes.Close()
 }
 
+func (a *alarms) fleetSampled(nowMs uint64, sample capacity.View) {
+	a.notes.Alive(takers(nowMs, sample))
+}
+
+func takers(nowMs uint64, sample capacity.View) (names []string) {
+	for _, peer := range sample.Peers {
+		if peer.ExpiresMs > nowMs && !peer.Draining && !slices.Contains(sample.NoCells, peer.Node) {
+			names = append(names, string(peer.Node))
+		}
+	}
+	return names
+}
+
 func (a *alarms) wake(to *connections) actor.Wake {
 	return connect(to, actorport.Wake{Notes: a.notes})
 }
@@ -214,16 +227,10 @@ func (p notePeers) Note(ctx context.Context, node, cell string, atMs int64) erro
 	case !found || lease.Addr == "":
 		return errNoAddress
 	}
-	peers := p.c.peers
-	return noteSender{auth: peers.auth, authorize: peers.authorize, client: peers.control}.
-		send(ctx, node, lease, protocol.AlarmNoteRequest{Cell: cell, AtMs: atMs})
+	return noteSender{p.c.peers.ask}.send(ctx, node, lease, protocol.AlarmNoteRequest{Cell: cell, AtMs: atMs})
 }
 
-type noteSender struct {
-	auth      *peerauth.Auth
-	authorize func(http.Header) bool
-	client    *http.Client
-}
+type noteSender struct{ peerauth.Asker }
 
 const maxAlarmNoteAnswer = 64 << 10
 
@@ -231,31 +238,15 @@ func (s noteSender) send(ctx context.Context, node string, lease records.NodeLea
 	target := place.Names{Place: lease.Place}
 	target.Run, _ = place.ParseRun(lease.Generation)
 	err := s.once(ctx, node, lease.Addr, target, request)
-	var refused *refusedNote
-	if !errors.As(err, &refused) {
+	var other *peerauth.NotServed
+	if !errors.As(err, &other) {
 		return err
 	}
-	switch says := refused.says.(type) {
-	case peerauth.NotMe:
-		if target.Place.IsZero() || says.Names.Place != target.Place || says.Names.Run == target.Run {
-			return err
-		}
-		return s.once(ctx, node, lease.Addr, place.Names{Place: target.Place, Run: says.Names.Run}, request)
-	case peerauth.Served, peerauth.Replayed, peerauth.Unsigned:
+	by, notMe := other.Says.(peerauth.NotMe)
+	if !notMe || target.Place.IsZero() || by.Names.Place != target.Place || by.Names.Run == target.Run {
+		return err
 	}
-	return err
-}
-
-type refusedNote struct {
-	node   string
-	cell   string
-	status int
-	text   string
-	says   peerauth.Answer
-}
-
-func (r *refusedNote) Error() string {
-	return fmt.Sprintf("%s did not write the note of %s: %d %s", r.node, r.cell, r.status, r.text)
+	return s.once(ctx, node, lease.Addr, place.Names{Place: target.Place, Run: by.Names.Run}, request)
 }
 
 func (s noteSender) once(ctx context.Context, node, addr string, target place.Names, note protocol.AlarmNoteRequest) error {
@@ -263,42 +254,25 @@ func (s noteSender) once(ctx context.Context, node, addr string, target place.Na
 	if err != nil {
 		return err
 	}
-	header, err := s.auth.SignedHeaders(http.MethodPost, protocol.AlarmNotePath, body, node)
-	if err != nil {
-		return err
+	served, err := s.Ask(ctx, peerauth.Target{Node: node, Addr: addr, Names: target}, protocol.AlarmNotePath, body, maxAlarmNoteAnswer)
+	if other := (*peerauth.NotServed)(nil); errors.As(err, &other) {
+		return fmt.Errorf("%w of %s: %w", alarm.ErrRefused, note.Cell, err)
 	}
-	if err := s.auth.SignNames(header, target); err != nil {
-		return err
+	if err == nil && served.Status != http.StatusOK {
+		return fmt.Errorf("%w of %s: %s answered %d %s", alarm.ErrRefused, note.Cell, node, served.Status, peerauth.Words(served))
 	}
-	s.authorize(header)
-	header.Set("Content-Type", "application/json")
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+protocol.AlarmNotePath, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	request.Header = header
-	answer, err := s.client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = answer.Body.Close() }()
-	text, err := io.ReadAll(io.LimitReader(answer.Body, maxAlarmNoteAnswer))
-	if err != nil {
-		return err
-	}
-	if err := peerauth.ValidateResponse(answer.Header); err != nil {
-		return err
-	}
-	if answer.StatusCode != http.StatusOK {
-		return &refusedNote{node: node, cell: note.Cell, status: answer.StatusCode, text: string(text),
-			says: s.auth.ReadAnswer(header, http.MethodPost, protocol.AlarmNotePath, answer.StatusCode, answer.Header, text)}
-	}
-	return nil
+	return err
 }
 
 func (n *Node) TakeAlarmNote(ctx context.Context, cell string, atMs int64) error {
+	if n.cells.alarms.noCells {
+		n.cells.fleet.owners.GiveUp(ctx, cell)
+		return errHoldsNoObjects
+	}
 	return n.cells.alarms.notes.Take(ctx, cell, atMs)
 }
+
+var errHoldsNoObjects = errors.New("this server holds no objects")
 
 func (a *alarms) started(cell string, err error) {
 	switch {

@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/egress/gate"
 	"github.com/Cell-Objects/mitosis-go/go/internal/egress/stream"
 	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 	policyline "github.com/Cell-Objects/mitosis-go/go/internal/policy/line"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 )
 
 type Redirect int
@@ -29,14 +31,15 @@ type Budget struct {
 }
 
 type Request struct {
-	Tenant   string
-	Pass     *gate.Pass
-	Method   string
-	URL      string
-	Header   http.Header
-	Body     *Body
-	Redirect Redirect
-	Budget   *Budget
+	Tenant      string
+	VisitorHost string
+	Pass        *gate.Pass
+	Method      string
+	URL         string
+	Header      http.Header
+	Body        *Body
+	Redirect    Redirect
+	Budget      *Budget
 }
 
 type Response struct {
@@ -60,7 +63,7 @@ const (
 
 type Error struct {
 	Kind Kind
-	URL  string
+	URL  *url.URL
 	Err  error
 }
 
@@ -82,8 +85,8 @@ func (e *Error) Error() string {
 	case BodyFailed:
 		return "response stream: error decoding response body"
 	}
-	if e.URL != "" {
-		text += " for url (" + e.URL + ")"
+	if e.URL != nil {
+		text += " for url (" + shown.Site(e.URL) + ")"
 	}
 	return text
 }

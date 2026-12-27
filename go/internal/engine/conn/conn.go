@@ -90,7 +90,8 @@ type core struct {
 	poolShort  bool
 	buffered   int64
 
-	boundSends, boundRecvs int
+	untaken    gate
+	boundRecvs int
 }
 
 type frame struct {
@@ -197,6 +198,7 @@ func (c *core) start() {
 	c.ops = gate{maxN: c.lim.ConnOps, maxBytes: c.lim.ConnOpBytes}
 	c.apps = c.lim.appsOf(c.ops, c.lim.ConnSpare)
 	c.unsent = gate{maxN: math.MaxInt, maxBytes: c.lim.UnsentData}
+	c.untaken = gate{maxN: math.MaxInt, maxBytes: int64(c.lim.Streams), whole: true}
 	c.pool = c.lim.StreamPool
 	c.io.Add(2)
 	go c.read()
@@ -262,7 +264,7 @@ func (c *core) pushControl(f frame) {
 const stopGrace = 250 * time.Millisecond
 
 func (c *core) quietForStop(now time.Time) bool {
-	if len(c.pending) != 0 || len(c.inOps) != 0 || c.active != 0 || c.control.len() != 0 || !c.window.idle() {
+	if !c.ops.idle() || !c.apps.idle() || len(c.inOps) != 0 || c.active != 0 || c.control.len() != 0 || !c.window.idle() {
 		return false
 	}
 	for _, l := range c.lanesOut {
@@ -282,7 +284,7 @@ func (c *core) quietForStop(now time.Time) bool {
 		case s.cancelled:
 		case !s.claimed && idle(s.progress):
 			s.claimed = true
-			s.cancel(wire.StreamCode_STREAM_CODE_CLOSED)
+			s.cancel(wire.StreamCode_STREAM_CODE_CLOSED, "")
 		default:
 			quiet = false
 		}
@@ -413,27 +415,25 @@ func (c *core) releasePlace(l *laneOut, application bool, charge int64) {
 
 type Upload struct {
 	Length int64
-	Name   func(handle uint64) `required:"puts the stream's handle into the request"`
-	stream *SendStream         `optional:"the request has no place yet, or was not sent"`
+	Name   func(handle uint64) `required:"puts the stream's handle into the message"`
+	stream *SendStream         `optional:"the message waits for its room, or was not sent"`
 }
 
 func (u *Upload) Stream() *SendStream { return u.stream }
 
-func (c *core) request(ctx context.Context, m message, opened *lifecycle.Scope, line *Line, upload *Upload, cut func() error, done func(message, error)) (op uint64, err error) {
-	if c.streamsOf != nil {
-		if handles := c.streamsOf(m); len(handles) > 0 {
-			if opened == nil {
-				opened = new(lifecycle.Scope)
-			}
-			opened.Own("the streams that the request names", func(error) { c.resetStreams(handles, "the request is over") })
-		}
+func nameLongest(uploads []*Upload) {
+	for _, u := range uploads {
+		u.Name(math.MaxUint64)
 	}
-	if upload != nil {
+}
+
+func (c *core) request(ctx context.Context, m message, opened *lifecycle.Scope, line *Line, uploads []*Upload, cut func() error, done func(message, error)) (op uint64, err error) {
+	if len(uploads) > 0 {
 		if opened == nil {
 			opened = new(lifecycle.Scope)
 		}
-		opened.Own("the upload", func(error) { c.resetUpload(upload, "the request is over") })
-		upload.Name(math.MaxUint64)
+		opened.Own("the streams that the request names", func(error) { c.resetUploads(uploads, "the request is over") })
+		nameLongest(uploads)
 	}
 	defer func() {
 		if err != nil && opened != nil {
@@ -457,24 +457,13 @@ func (c *core) request(ctx context.Context, m message, opened *lifecycle.Scope, 
 	if err := c.acquirePlace(ctx, l, cell, application, place, line); err != nil {
 		return 0, err
 	}
-	charge := place
-	if upload != nil {
-		if size, err = c.openUpload(m, upload); err != nil {
-			c.releasePlace(l, application, place)
-			return 0, err
-		}
-		charge = int64(size) + MessageOverhead
-	}
-	if err := c.acquireWindow(ctx, l, charge); err != nil {
-		c.releasePlace(l, application, place)
-		return 0, err
-	}
-	b, err := c.encodeUnlocked(m, head{}, true, size)
+	b, charge, err := c.encodeInWindow(ctx, m, request, head{}, size, uploads)
 	if err == nil && cut != nil {
-		err = cut()
+		if err = cut(); err != nil {
+			c.releaseWindow(l, charge)
+		}
 	}
 	if err != nil {
-		c.releaseWindow(l, charge)
 		c.releasePlace(l, application, place)
 		return 0, err
 	}
@@ -488,26 +477,6 @@ func (c *core) request(ctx context.Context, m message, opened *lifecycle.Scope, 
 	b.stampOp(p.op)
 	c.pushControl(frame{buf: b, message: true})
 	return p.op, nil
-}
-
-func (c *core) openUpload(m message, upload *Upload) (size int, err error) {
-	s, err := c.openLocked(Owner{Cell: m.GetCell(), Epoch: m.GetEpoch(), ReqID: m.GetReqId()}, upload.Length)
-	if err != nil {
-		return 0, err
-	}
-	upload.stream = s
-	upload.Name(s.Handle())
-	_, size, err = c.outgoing(m, request, head{})
-	return size, err
-}
-
-func (c *core) resetUpload(upload *Upload, text string) {
-	c.mu.Lock()
-	s := upload.stream
-	c.mu.Unlock()
-	if s != nil {
-		c.resetStreams([]uint64{s.Handle()}, text)
-	}
 }
 
 func (c *core) send(ctx context.Context, m message) error {
@@ -524,31 +493,67 @@ func (c *core) send(ctx context.Context, m message) error {
 		}
 		return err
 	}
-	b, err := c.encodeInWindow(ctx, m, m.GetCell(), head{}, false, size)
+	b, _, err := c.encodeInWindow(ctx, m, event, head{}, size, nil)
 	if err == nil {
 		c.pushControl(frame{buf: b, message: true})
 	}
 	return err
 }
 
-func (c *core) encodeInWindow(ctx context.Context, m message, cell string, h head, withOp bool, size int) (*buffer, error) {
-	charge := int64(size) + MessageOverhead
-	l := c.laneFor(cell)
-	defer c.dropLane(cell)
-	if err := c.acquireWindow(ctx, l, charge); err != nil {
-		return nil, err
+func (c *core) encodeInWindow(ctx context.Context, m message, kind class, h head, size int, uploads []*Upload) (b *buffer, charge int64, err error) {
+	owner := h
+	if owner == (head{}) {
+		owner = headOf(m)
 	}
-	b, err := c.encodeUnlocked(m, h, withOp, size)
+	charge = int64(size) + MessageOverhead
+	l := c.laneFor(owner.cell)
+	defer c.dropLane(owner.cell)
+	if err := c.acquireWindow(ctx, l, charge); err != nil {
+		return nil, 0, err
+	}
+	if err = c.openUploads(ctx, owner, uploads); err == nil && len(uploads) > 0 {
+		_, size, err = c.outgoing(m, kind, h)
+		c.releaseWindow(l, charge-int64(size)-MessageOverhead)
+		charge = int64(size) + MessageOverhead
+	}
+	if err == nil {
+		b, err = c.encodeUnlocked(m, h, kind != event, size)
+	}
 	if err != nil {
 		c.releaseWindow(l, charge)
+		return nil, 0, err
 	}
-	return b, err
+	return b, charge, nil
 }
 
-func (c *core) reply(ctx context.Context, req, m message) error {
+func (c *core) openUploads(ctx context.Context, owner head, uploads []*Upload) error {
+	if len(uploads) == 0 {
+		return nil
+	}
+	if len(uploads) > c.lim.Streams {
+		return errors.New("a message names more streams than there may be")
+	}
+	if err := c.acquire(ctx, &c.untaken, int64(len(uploads)), "", nil); err != nil {
+		return err
+	}
+	c.untaken.n--
+	for _, u := range uploads {
+		u.stream = c.announce(Owner{Cell: owner.cell, Epoch: owner.epoch, ReqID: owner.reqID}, u.Length)
+		u.Name(u.stream.Handle())
+	}
+	return nil
+}
+
+func (c *core) reply(ctx context.Context, req, m message, uploads []*Upload) (err error) {
 	if headOf(m) != (head{}) {
 		return errors.New("a reply takes its cell, epoch and request id from the request")
 	}
+	nameLongest(uploads)
+	defer func() {
+		if err != nil {
+			c.resetUploads(uploads, "nobody took the answer")
+		}
+	}()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	in := c.inOps[req.GetOp()]
@@ -564,7 +569,7 @@ func (c *core) reply(ctx context.Context, req, m message) error {
 		return fmt.Errorf("reply kind %d does not answer request kind %d", field, in.field)
 	}
 	in.replying = true
-	b, err := c.encodeInWindow(ctx, m, in.cell, in.head, true, size)
+	b, _, err := c.encodeInWindow(ctx, m, reply, in.head, size, uploads)
 	if err != nil {
 		in.replying = false
 		return err
@@ -727,7 +732,10 @@ func (c *core) abort(e envelope) (bool, error) {
 		return false, violation("malformed Abort")
 	}
 	if m.Target == nil {
-		return false, violation("Abort without a target")
+		if m.GetReason() != wire.AbortReason_ABORT_REASON_SHUTTING_DOWN {
+			return false, violation("Abort without a target")
+		}
+		return true, nil
 	}
 	if id := m.GetTargetReqId(); id != 0 {
 		for _, in := range c.inOps {
@@ -864,7 +872,7 @@ func (c *core) handle(d delivery) {
 		c.finish(d.op, m, nil)
 	case d.in != nil && refused != nil:
 		go func() {
-			_ = c.reply(context.Background(), m, c.refusal(m, refused.Kind, refused.Text))
+			_ = c.reply(context.Background(), m, c.refusal(m, refused.Kind, refused.Text), nil)
 			c.refuseStreams(m, wire.StreamCode_STREAM_CODE_REFUSED)
 		}()
 	case d.in != nil && c.serve != nil:

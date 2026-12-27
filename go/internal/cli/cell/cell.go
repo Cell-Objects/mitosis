@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/coretypes"
 	"github.com/Cell-Objects/mitosis-go/go/internal/deploy"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/history/shelf"
 	"github.com/Cell-Objects/mitosis-go/go/internal/history/tidy"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/cellscope"
@@ -45,15 +47,27 @@ func Run(ctx context.Context, env *common.Env, args []string) error {
 	return common.Usagef("unknown cell command: %s; use cellobjects cell list, show, classes, gc or fsck", args[0])
 }
 
-type cell string
+type cell struct {
+	scope  string
+	shared bool
+	app    string
+}
 
-func (c cell) Text() string   { return string(c) }
-func (c cell) Cursor() string { return string(c) }
+func (c cell) Lines() []string {
+	if c.app == "" {
+		return []string{c.scope}
+	}
+	return []string{c.scope + "  (" + c.app + ")"}
+}
+func (c cell) Cursor() string { return c.scope }
 
 func (c cell) JSON() any {
-	row := map[string]any{"scope": string(c), "class": nil, "id": string(c), "reserved": false}
-	if class, id, ok := strings.Cut(string(c), ":"); ok {
+	row := map[string]any{"scope": c.scope, "class": nil, "id": c.scope, "reserved": false}
+	if class, id, ok := strings.Cut(c.scope, ":"); ok {
 		row["class"], row["id"], row["reserved"] = class, id, deploy.IsReservedClass(class)
+	}
+	if c.shared {
+		row["app"] = c.app
 	}
 	return row
 }
@@ -79,7 +93,11 @@ func cellPage(ctx context.Context, store *bucket.Store, options listOptions, lim
 	if bounded {
 		after = &boundary
 	}
-	return cellScopes(children, options.class, after), next, nil
+	scopes = cellScopes(children, options.class, after)
+	if app := options.fleet.App; app != (scope.App{}) {
+		scopes = slices.DeleteFunc(scopes, func(cell string) bool { return !app.Owns(cell) })
+	}
+	return scopes, next, nil
 }
 
 func cellScopes(children []string, class, after *string) []string {
@@ -114,16 +132,24 @@ func runList(ctx context.Context, env *common.Env, args []string) error {
 		return err
 	}
 	defer func() { _ = store.Close() }()
+	if err := options.checkApp(ctx, store); err != nil {
+		return err
+	}
 
 	out := common.NewOutput(env, options.format())
 	defer func() { _ = out.Finish() }()
+	apps, err := common.Apps(ctx, store)
+	if err != nil {
+		return err
+	}
+	owners := scope.OwnersOf(apps)
 	started := env.Now()
 	listed, err := common.List(ctx, out, options.bounds,
 		func(ctx context.Context, limit int, resume common.Resume) (common.Page[cell], error) {
 			scopes, next, err := cellPage(ctx, store, options, limit, resume)
 			page := common.Page[cell]{Next: next}
 			for _, scope := range scopes {
-				page.Rows = append(page.Rows, cell(scope))
+				page.Rows = append(page.Rows, cell{scope, len(apps) > 0, owners.Of(scope).String()})
 			}
 			return page, err
 		})
@@ -159,12 +185,12 @@ func (c cellEpochs) JSON() any {
 	return map[string]any{"scope": c.scope, "epochs": c.epochs, "base": c.base, "bytes": c.bytes}
 }
 
-func (c cellEpochs) Text() string {
+func (c cellEpochs) Lines() []string {
 	names := make([]string, len(c.epochs))
 	for i, epoch := range c.epochs {
 		names[i] = "e" + strconv.FormatUint(epoch, 10)
 	}
-	return fmt.Sprintf("%s %s %d bytes (not needed by e%d)", c.scope, strings.Join(names, " "), c.bytes, c.base)
+	return []string{fmt.Sprintf("%s %s %d bytes (not needed by e%d)", c.scope, strings.Join(names, " "), c.bytes, c.base)}
 }
 
 func runGC(ctx context.Context, env *common.Env, args []string) error {
@@ -184,6 +210,9 @@ func runGC(ctx context.Context, env *common.Env, args []string) error {
 		return err
 	}
 	defer func() { _ = store.Close() }()
+	if err := options.list.checkApp(ctx, store); err != nil {
+		return err
+	}
 
 	out := common.NewOutput(env, options.list.format())
 	defer func() { _ = out.Finish() }()
@@ -269,8 +298,8 @@ func (c whole) Cursor() string { return c.scope }
 func (c whole) JSON() any {
 	return map[string]any{"scope": c.scope, "save": c.room.UpTo, "packages": len(c.room.Packages), "sum": fmt.Sprintf("%016x", c.room.Sum)}
 }
-func (c whole) Text() string {
-	return fmt.Sprintf("%s is whole: save %d, %d packages, sum %016x", c.scope, c.room.UpTo, len(c.room.Packages), c.room.Sum)
+func (c whole) Lines() []string {
+	return []string{fmt.Sprintf("%s is whole: save %d, %d packages, sum %016x", c.scope, c.room.UpTo, len(c.room.Packages), c.room.Sum)}
 }
 
 func runFsck(ctx context.Context, env *common.Env, args []string) error {
@@ -290,6 +319,9 @@ func runFsck(ctx context.Context, env *common.Env, args []string) error {
 		return err
 	}
 	defer func() { _ = store.Close() }()
+	if err := options.checkApp(ctx, store); err != nil {
+		return err
+	}
 	out := common.NewOutput(env, options.format())
 	defer func() { _ = out.Finish() }()
 	bad := 0

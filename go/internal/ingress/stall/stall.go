@@ -5,12 +5,19 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"time"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 )
 
 var ErrNotReading = errors.New("the client stopped reading")
 
-const looks = 4
+const (
+	looks     = 4
+	lookEvery = 3 * time.Second
+	piece     = 64 << 10
+)
 
 type Conn struct {
 	net.Conn
@@ -28,6 +35,11 @@ func New(conn net.Conn, limit time.Duration) net.Conn {
 	if limit <= 0 {
 		return conn
 	}
+	if socket, ok := conn.(syscall.Conn); ok {
+		if raw, err := socket.SyscallConn(); err == nil {
+			line.LimitUnsent(raw)
+		}
+	}
 	return &Conn{Conn: conn, limit: limit, moved: time.Now()}
 }
 
@@ -42,10 +54,12 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 	return c.Conn.SetWriteDeadline(t)
 }
 
+func (c *Conn) every() time.Duration { return min(c.limit/looks, lookEvery) }
+
 func (c *Conn) arm() (own bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	next := time.Now().Add(c.limit / looks)
+	next := time.Now().Add(c.every())
 	if !c.deadline.IsZero() && c.deadline.Before(next) {
 		next, own = c.deadline, true
 	}
@@ -77,9 +91,22 @@ func (c *Conn) look(written int, blocked bool) (stalled bool) {
 		c.stalled = true
 	}
 	if known && waiting > 0 && !c.stalled && c.watch == nil {
-		c.watch = time.AfterFunc(c.limit/looks, c.watched)
+		c.watch = time.AfterFunc(c.every(), c.watched)
 	}
 	return c.stalled
+}
+
+func (c *Conn) Resting() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	waiting, known := unacknowledged(c.Conn)
+	if !known || waiting == 0 {
+		return 0
+	}
+	if waiting < c.expect {
+		c.expect, c.moved = waiting, time.Now()
+	}
+	return time.Since(c.moved)
 }
 
 func (c *Conn) watched() {
@@ -101,13 +128,13 @@ func (c *Conn) Write(p []byte) (int, error) {
 		if err != nil {
 			return written, err
 		}
-		n, err := c.Conn.Write(p[written:])
+		n, err := c.Conn.Write(p[written:min(len(p), written+piece)])
 		written += n
 		late := err != nil && !own && errors.Is(err, os.ErrDeadlineExceeded)
 		if c.look(n, late) {
 			return written, ErrNotReading
 		}
-		if !late {
+		if err != nil && !late || written == len(p) {
 			return written, err
 		}
 	}

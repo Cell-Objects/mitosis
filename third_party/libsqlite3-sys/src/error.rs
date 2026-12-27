@@ -2,57 +2,32 @@ use std::error;
 use std::fmt;
 use std::os::raw::c_int;
 
-/// Error Codes
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ErrorCode {
-    /// Internal logic error in SQLite
     InternalMalfunction,
-    /// Access permission denied
     PermissionDenied,
-    /// Callback routine requested an abort
     OperationAborted,
-    /// The database file is locked
     DatabaseBusy,
-    /// A table in the database is locked
     DatabaseLocked,
-    /// A malloc() failed
     OutOfMemory,
-    /// Attempt to write a readonly database
     ReadOnly,
-    /// Operation terminated by sqlite3_interrupt()
     OperationInterrupted,
-    /// Some kind of disk I/O error occurred
     SystemIoFailure,
-    /// The database disk image is malformed
     DatabaseCorrupt,
-    /// Unknown opcode in sqlite3_file_control()
     NotFound,
-    /// Insertion failed because database is full
     DiskFull,
-    /// Unable to open the database file
     CannotOpen,
-    /// Database lock protocol error
     FileLockingProtocolFailed,
-    /// The database schema changed
     SchemaChanged,
-    /// String or BLOB exceeds size limit
     TooBig,
-    /// Abort due to constraint violation
     ConstraintViolation,
-    /// Data type mismatch
     TypeMismatch,
-    /// Library used incorrectly
     ApiMisuse,
-    /// Uses OS features not supported on host
     NoLargeFileSupport,
-    /// Authorization denied
     AuthorizationForStatementDenied,
-    /// 2nd parameter to sqlite3_bind out of range
     ParameterOutOfRange,
-    /// File opened that is not a database file
     NotADatabase,
-    /// SQL error or missing database
     Unknown,
 }
 
@@ -115,14 +90,6 @@ impl error::Error for Error {
         code_to_str(self.extended_code)
     }
 }
-
-// Result codes.
-// Note: These are not public because our bindgen bindings export whichever
-// constants are present in the current version of SQLite. We repeat them here
-// so we don't have to worry about which version of SQLite added which
-// constants, and we only use them to implement code_to_str below.
-
-// Extended result codes.
 
 const SQLITE_ERROR_MISSING_COLLSEQ: c_int = super::SQLITE_ERROR | (1 << 8);
 const SQLITE_ERROR_RETRY: c_int = super::SQLITE_ERROR | (2 << 8);
@@ -199,23 +166,23 @@ pub fn code_to_str(code: c_int) -> &'static str {
         super::SQLITE_IOERR_UNLOCK            => "I/O error within xUnlock of a VFS object",
         super::SQLITE_IOERR_RDLOCK            => "I/O error within xLock of a VFS object (trying to obtain a read lock)",
         super::SQLITE_IOERR_DELETE            => "I/O error within xDelete of a VFS object",
-        super::SQLITE_IOERR_BLOCKED           => "SQLITE_IOERR_BLOCKED", // no longer used
+        super::SQLITE_IOERR_BLOCKED           => "SQLITE_IOERR_BLOCKED",
         super::SQLITE_IOERR_NOMEM             => "Out of memory in I/O layer",
         super::SQLITE_IOERR_ACCESS            => "I/O error within xAccess of a VFS object",
         super::SQLITE_IOERR_CHECKRESERVEDLOCK => "I/O error within then xCheckReservedLock method",
         super::SQLITE_IOERR_LOCK              => "I/O error in the advisory file locking layer",
         super::SQLITE_IOERR_CLOSE             => "I/O error within the xClose method",
-        super::SQLITE_IOERR_DIR_CLOSE         => "SQLITE_IOERR_DIR_CLOSE", // no longer used
+        super::SQLITE_IOERR_DIR_CLOSE         => "SQLITE_IOERR_DIR_CLOSE",
         super::SQLITE_IOERR_SHMOPEN           => "I/O error within the xShmMap method (trying to open a new shared-memory segment)",
         super::SQLITE_IOERR_SHMSIZE           => "I/O error within the xShmMap method (trying to resize an existing shared-memory segment)",
-        super::SQLITE_IOERR_SHMLOCK           => "SQLITE_IOERR_SHMLOCK", // no longer used
+        super::SQLITE_IOERR_SHMLOCK           => "SQLITE_IOERR_SHMLOCK",
         super::SQLITE_IOERR_SHMMAP            => "I/O error within the xShmMap method (trying to map a shared-memory segment into process address space)",
         super::SQLITE_IOERR_SEEK              => "I/O error within the xRead or xWrite (trying to seek within a file)",
         super::SQLITE_IOERR_DELETE_NOENT      => "File being deleted does not exist",
         super::SQLITE_IOERR_MMAP              => "I/O error while trying to map or unmap part of the database file into process address space",
         super::SQLITE_IOERR_GETTEMPPATH       => "VFS is unable to determine a suitable directory for temporary files",
         super::SQLITE_IOERR_CONVPATH          => "cygwin_conv_path() system call failed",
-        super::SQLITE_IOERR_VNODE             => "SQLITE_IOERR_VNODE", // not documented?
+        super::SQLITE_IOERR_VNODE             => "SQLITE_IOERR_VNODE",
         super::SQLITE_IOERR_AUTH              => "SQLITE_IOERR_AUTH",
         SQLITE_IOERR_BEGIN_ATOMIC      => "SQLITE_IOERR_BEGIN_ATOMIC",
         SQLITE_IOERR_COMMIT_ATOMIC     => "SQLITE_IOERR_COMMIT_ATOMIC",
@@ -231,7 +198,7 @@ pub fn code_to_str(code: c_int) -> &'static str {
         super::SQLITE_BUSY_SNAPSHOT           => "Cannot promote read transaction to write transaction because of writes by another connection",
         SQLITE_BUSY_TIMEOUT           => "SQLITE_BUSY_TIMEOUT",
 
-        super::SQLITE_CANTOPEN_NOTEMPDIR      => "SQLITE_CANTOPEN_NOTEMPDIR", // no longer used
+        super::SQLITE_CANTOPEN_NOTEMPDIR      => "SQLITE_CANTOPEN_NOTEMPDIR",
         super::SQLITE_CANTOPEN_ISDIR          => "Attempted to open directory as file",
         super::SQLITE_CANTOPEN_FULLPATH       => "Unable to convert filename into full pathname",
         super::SQLITE_CANTOPEN_CONVPATH       => "cygwin_conv_path() system call failed",
@@ -268,20 +235,17 @@ pub fn code_to_str(code: c_int) -> &'static str {
 
         super::SQLITE_WARNING_AUTOINDEX       => "Automatic indexing used - database might benefit from additional indexes",
 
-        super::SQLITE_AUTH_USER               => "SQLITE_AUTH_USER", // not documented?
+        super::SQLITE_AUTH_USER               => "SQLITE_AUTH_USER",
 
         _ => "Unknown error code",
     }
 }
 
-/// Loadable extension initialization error
 #[cfg(feature = "loadable_extension")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InitError {
-    /// Version mismatch between the extension and the SQLite3 library
     VersionMismatch { compile_time: i32, runtime: i32 },
-    /// Invalid function pointer in one of sqlite3_api_routines fields
     NullFunctionPointer,
 }
 #[cfg(feature = "loadable_extension")]

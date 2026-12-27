@@ -38,20 +38,19 @@ func newHTTPClient(t Timeouts, l lane, noProxy bool) *http.Client {
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
 type clientOptions struct {
-	noProxy     bool
-	dial        DialFunc `optional:"a plain connection: the node's own buckets go wherever the operator says"`
-	httpsOnly   bool
-	noRedirects bool
-	steps       bool
+	noProxy bool
+	dial    DialFunc `optional:"a plain connection: the node's own buckets go wherever the operator says"`
+	remote  bool
 }
 
 func newClient(t Timeouts, l lane, o clientOptions) *http.Client {
 	dial := o.dial
-	moving := l == laneUpload || o.steps && l != laneStream
+	moving := l == laneUpload || o.remote && l != laneStream
 	var control line.Control
 	if moving {
-		control = func(_ context.Context, network, address string, raw syscall.RawConn) error {
-			return limitUnsent(network, address, raw)
+		control = func(_ context.Context, _, _ string, raw syscall.RawConn) error {
+			line.LimitUnsent(raw)
+			return nil
 		}
 	}
 	dialContext := line.Dialer(t.Connect, t.Probes, control).DialContext
@@ -59,13 +58,7 @@ func newClient(t Timeouts, l lane, o clientOptions) *http.Client {
 		dialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(ctx, t.Connect)
 			defer cancel()
-			conn, err := dial(ctx, network, address)
-			if raw, ok := conn.(syscall.Conn); ok && err == nil && moving {
-				if control, err := raw.SyscallConn(); err == nil {
-					_ = limitUnsent(network, address, control)
-				}
-			}
-			return conn, err
+			return dial(ctx, network, address)
 		}
 	}
 	transport := line.Transport(90 * time.Second)
@@ -73,6 +66,7 @@ func newClient(t Timeouts, l lane, o clientOptions) *http.Client {
 	transport.DialContext, transport.TLSHandshakeTimeout = dialContext, t.Connect
 	transport.TLSClientConfig = &tls.Config{Time: fleetclock.Now}
 	transport.MaxIdleConns, transport.MaxIdleConnsPerHost = 256, 128
+	transport.MaxResponseHeaderBytes = line.MaxAnswerHead
 	transport.ExpectContinueTimeout = time.Second
 	transport.DisableCompression = true
 	protocols := new(http.Protocols)
@@ -92,16 +86,13 @@ func newClient(t Timeouts, l lane, o clientOptions) *http.Client {
 		client.Transport = checkedRange{Transport: transport, stall: t.Stall}
 	case l == laneUpload:
 		client.Transport = movingUpload{Transport: transport, stall: t.Stall}
-	case o.steps:
+	case o.remote:
 		client.Transport = movingUpload{Transport: transport, stall: t.Stall, next: client.Transport}
 	default:
 		client.Timeout = t.Request
 	}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if o.httpsOnly && req.URL.Scheme != "https" {
-			return &Error{Kind: KindOther, Op: "redirect", Err: fmt.Errorf("refusing a redirect to a %s URL", req.URL.Scheme)}
-		}
-		if o.noRedirects || l == laneCAS || len(via) >= 10 || req.Response == nil {
+		if o.remote || l == laneCAS || len(via) >= 10 || req.Response == nil {
 			return http.ErrUseLastResponse
 		}
 		switch req.Response.StatusCode {
@@ -160,21 +151,27 @@ type retireRejected struct{ *http.Transport }
 
 func (t retireRejected) RoundTrip(req *http.Request) (*http.Response, error) {
 	const suffix = "</Error"
-	resp, err := t.Transport.RoundTrip(req)
-	if err != nil || resp.StatusCode < 400 ||
-		resp.ContentLength <= int64(len(suffix)) || resp.ContentLength > 1<<20 {
+	ctx, retire := context.WithCancel(req.Context())
+	resp, err := t.Transport.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		retire()
 		return resp, err
 	}
+	answer := &cancelBody{resp.Body, retire}
+	resp.Body = answer
+	if resp.StatusCode < 400 || resp.ContentLength <= int64(len(suffix)) || resp.ContentLength > 1<<20 {
+		return resp, nil
+	}
 	body := make([]byte, resp.ContentLength-1, resp.ContentLength)
-	n, err := io.ReadFull(resp.Body, body)
+	n, err := io.ReadFull(answer, body)
 	switch {
 	case err != nil:
-		resp.Body = prefixedBody{io.MultiReader(bytes.NewReader(body[:n]), failedReader{err}), resp.Body}
+		resp.Body = prefixedBody{io.MultiReader(bytes.NewReader(body[:n]), failedReader{err}), answer}
 	case bytes.HasSuffix(body, []byte(suffix)):
-		_ = resp.Body.Close()
+		retire()
 		resp.Body = io.NopCloser(bytes.NewReader(append(body, '>')))
 	default:
-		resp.Body = prefixedBody{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+		resp.Body = prefixedBody{io.MultiReader(bytes.NewReader(body), answer), answer}
 	}
 	return resp, nil
 }

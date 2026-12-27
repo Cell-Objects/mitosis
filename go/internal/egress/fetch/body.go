@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -94,10 +95,10 @@ func (b *ResponseBody) drain(response *http.Response) {
 	_, _ = io.CopyN(io.Discard, b, redirectBody+1)
 }
 
-func failed(url string, err error) error {
+func failed(asked *url.URL, err error) error {
 	var known *Error
 	if errors.As(err, &known) {
 		return err
 	}
-	return &Error{Kind: Failed, URL: url, Err: err}
+	return &Error{Kind: Failed, URL: asked, Err: err}
 }

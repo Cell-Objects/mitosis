@@ -10,8 +10,6 @@ API.
 The [KV example](../../examples/kv) reads, writes, and deletes values in a KV
 namespace.
 
-<!-- cellobjects-example: kv -->
-
 ## API
 
 - `get(key, type)` returns the value as `"text"`, `"json"`, `"arrayBuffer"`, or

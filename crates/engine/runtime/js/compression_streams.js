@@ -5,6 +5,8 @@
 
 return (() => {
 
+const abandoned = new FinalizationRegistry(__zlib_stream_drop); // SHIELD
+
 function bytes(chunk) {
   if (ArrayBuffer.isView(chunk))
     return new Uint8Array(chunk.buffer, chunk.byteOffset,
@@ -21,9 +23,10 @@ function make(format, decompress) {
       format !== 'deflate-raw')
     throw new TypeError(
       `Unsupported compression format: '${format}'`);
-  const id = __zlib_stream_new(format, decompress);
+  const native = { id: __zlib_stream_new(format, decompress) }; // SHIELD
+  abandoned.register(native, native.id); // SHIELD
   const push = (input, controller) => { // SHIELD
-    const [out, taken] = __zlib_stream_push(id, input); // SHIELD
+    const [out, taken] = __zlib_stream_push(native.id, input); // SHIELD
     if (out.byteLength) controller.enqueue(out);
     return input.subarray(taken); // SHIELD
   }; // SHIELD
@@ -48,11 +51,11 @@ function make(format, decompress) {
         return pushRest(rest.slice(), controller); // SHIELD
     },
     flush(controller) {
-      const out = __zlib_stream_end(id);
+      const out = __zlib_stream_end(native.id); // SHIELD
       if (out.byteLength) controller.enqueue(out);
     },
     cancel() {
-      __zlib_stream_drop(id);
+      __zlib_stream_drop(native.id); // SHIELD
       cancelled = true;
       wake?.();
     },

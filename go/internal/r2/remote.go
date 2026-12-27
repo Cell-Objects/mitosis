@@ -19,6 +19,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/parts"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/rustdebug"
 )
 
@@ -45,6 +46,7 @@ func CredentialVars(binding string) (accessKeyID, secretAccessKey string) {
 }
 
 type RemoteConfig struct {
+	App             string
 	Binding         string
 	Endpoint        string
 	Bucket          string
@@ -97,19 +99,42 @@ func ValidRemoteBucket(name string) bool {
 	return true
 }
 
-func OpenRemote(ctx context.Context, config RemoteConfig) (*bucket.Store, error) {
-	return openRemote(ctx, config, nil, false)
-}
-
-func openRemote(ctx context.Context, config RemoteConfig, dial bucket.DialFunc, opened bool) (*bucket.Store, error) {
+func OpenRemote(ctx context.Context, config RemoteConfig, dial bucket.DialFunc) (*bucket.Store, error) {
+	if dial == nil {
+		return nil, parts.Cannot("open a bucket of an application's own", "nothing here says where it may reach")
+	}
 	return bucket.Open(ctx, bucket.OpenOptions{
 		URL: "s3://" + config.Bucket, Endpoint: config.Endpoint, Region: config.Region,
 		Credentials: &bucket.StaticCredentials{
 			AccessKeyID: config.AccessKeyID, SecretAccessKey: config.SecretAccessKey,
 		},
-		App: "r2-remote", NoProxy: true, Dial: dial, Remote: true, NoRedirects: opened,
+		App: "r2-remote", NoProxy: true, Dial: dial, Remote: true,
 		Env: bucket.IsolatedEnvironment(),
 	})
+}
+
+func Dialing(dialer *dial.Dialer) func(app string) bucket.DialFunc {
+	return func(app string) bucket.DialFunc {
+		return func(ctx context.Context, _, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			number, err := strconv.ParseUint(port, 10, 16)
+			if err != nil {
+				return nil, err
+			}
+			conn, err := dialer.Dial(ctx, dial.Target{Tenant: app, Host: host, Port: uint16(number), Channel: dial.R2Open, Scheme: "https"})
+			var denied *dial.Denied
+			switch {
+			case errors.As(err, &denied):
+				return nil, &bucket.Error{Kind: bucket.KindNotSent, Op: "connect", Err: err}
+			case err != nil:
+				return nil, err
+			}
+			return conn, nil
+		}
+	}
 }
 
 type remote struct {
@@ -207,20 +232,17 @@ func (r *remote) bucket(ctx context.Context) (*bucket.Store, error) {
 	r.retryAt = options.Now().Add(wait)
 	r.refusal = shortError(r.config.Binding, err)
 	traceProof(ctx, r, "failed", began, wait, err)
-	options.Logger.Warn("R2 remote bucket unavailable", "binding", logline.Display(r.config.Binding), "bucket", logline.Display(r.config.Bucket),
+	options.LogOf(r.config.App).Warn("R2 remote bucket unavailable", "binding", logline.Display(r.config.Binding), "bucket", logline.Display(r.config.Bucket),
 		"failures", r.failures, "retry_in_ms", wait.Milliseconds(), logline.Error(err))
 	return nil, r.refusal
 }
 
 func (r *remote) prove(ctx context.Context) (*bucket.Store, error) {
-	open := r.store.options.OpenRemote
-	if r.opened {
-		open = r.store.options.OpenOpened
-	}
-	store, err := open(ctx, r.config)
+	store, err := r.store.options.Open(ctx, r.config)
 	if err != nil {
 		return nil, err
 	}
+	store = store.LogTo(r.store.options.LogOf(r.config.App))
 	bound := r.store.timing.proof
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
@@ -252,7 +274,7 @@ func (r *remote) failed(err error) error {
 	}
 	r.mu.Unlock()
 	if log {
-		options.Logger.Warn("R2 remote bucket op failed",
+		options.LogOf(r.config.App).Warn("R2 remote bucket op failed",
 			"binding", logline.Display(r.config.Binding), "bucket", logline.Display(r.config.Bucket), logline.Error(err))
 	}
 	return shortError(r.config.Binding, err)

@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
 )
 
@@ -17,6 +18,7 @@ type Options struct {
 	Region      option.Opt[string]
 	DryRun      bool
 	JSON        bool
+	Place       Place
 	Vars        VarOverrides
 	LocalImages bool
 }
@@ -39,6 +41,16 @@ OPTIONS:
                          --endpoint and ignores --region
   --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT
   --region REGION        Storage region; defaults to AWS_REGION
+  --app APP              An application of a shared node (--dedicated-apps), such
+                         as shop, or anna.shop for a customer's. --bucket names
+                         the fleet, not the folder of the application
+  --primary              Make this script the one visitors reach. The script
+                         that was it stays in the application
+  --rename NAME          This script had the name NAME until now. It keeps its
+                         objects, workflows and schedules
+  --replace NAME         Put this script in the place of the script NAME, which
+                         leaves the application. What NAME stored stays in the
+                         bucket, and this script starts without it
   --dry-run              Bundle and print the version without writing
   --json                 Print the deployment as one JSON object
   -h, --help             Show this help
@@ -51,6 +63,13 @@ Worker projects are bundled with the esbuild built into cellobjects; set
 CELLOBJECTS_ESBUILD to run another one. Static assets, service bindings, and
 string vars are supported. Routes are not; use Wrangler for route
 configuration.
+
+An application is one script or several. The first one deployed to a bucket is
+its primary script, the one visitors reach. Another one is added beside it, and
+the primary stays, unless --primary or --replace says otherwise. cellobjects
+delete NAME takes a script out. The first name of a renamed script is never
+given to another one.
+
 A running node polls the deployment pointer and adopts the new version in
 place; nothing restarts.
 The config ` + "`name`" + ` uses lowercase ASCII letters, digits, and internal hyphens. It is at most %d bytes.`
@@ -59,6 +78,7 @@ func HelpText() string { return fmt.Sprintf(helpText, maxScriptNameBytes) }
 
 func ParseArguments(arguments []string) (Options, bool, error) {
 	var options Options
+	var app, rename, replace option.Opt[string]
 	refused := func(err error) (Options, bool, error) { return Options{}, false, err }
 	for i := 0; i < len(arguments); i++ {
 		argument := arguments[i]
@@ -72,6 +92,15 @@ func ParseArguments(arguments []string) (Options, bool, error) {
 		case "--json":
 			options.JSON = true
 			continue
+		case "--primary":
+			options.Place.Primary = true
+			continue
+		case "--app":
+			into = &app
+		case "--rename":
+			into = &rename
+		case "--replace":
+			into = &replace
 		case "--config":
 			into = &options.Config
 		case "--bucket":
@@ -95,6 +124,24 @@ func ParseArguments(arguments []string) (Options, bool, error) {
 			return refused(errors.New(argument + " requires a value"))
 		}
 		*into = option.Some(arguments[i])
+	}
+	if app.IsSome() {
+		var err error
+		if options.Place.App, err = scope.AppOf(app.Value); err != nil {
+			return refused(err)
+		}
+	}
+	options.Place.Rename, options.Place.Replace = rename.Value, replace.Value
+	switch {
+	case rename.IsSome() && rename.Value == "":
+		return refused(errors.New("--rename needs the name that the script had until now"))
+	case rename.IsSome() && (replace.IsSome() || options.Place.Primary):
+		return refused(errors.New("--rename goes neither with --replace nor with --primary: the script keeps the place it has"))
+	case replace.IsSome() && replace.Value == "":
+		return refused(errors.New("--replace needs the name of the script to replace"))
+	case replace.IsSome() && options.Place.Primary:
+		return refused(errors.New("--primary and --replace do not go together: " +
+			"--replace gives this script the place of the other one, and with it the primary's when that was the primary"))
 	}
 	return options, true, nil
 }

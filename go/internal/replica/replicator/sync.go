@@ -26,6 +26,7 @@ func (r *Replicator) syncCell(ctx context.Context, c *cell) error {
 		err = staged.failed
 	}
 	if err != nil {
+		c.lastSyncMs.Store(max(r.clock.MonoMs(), 1))
 		c.ready.notify()
 		return err
 	}
@@ -42,8 +43,13 @@ func (r *Replicator) syncCell(ctx context.Context, c *cell) error {
 		raise(&c.uploadedTXID, last)
 		c.creditPercell(last)
 	}
+	had := c.folderSeq.Load()
+	raise(&c.folderSeq, staged.sample.tickets)
 	if !r.creditBucket(c, staged.sample, staged.position) {
 		return context.Cause(r.ctx)
+	}
+	if had < c.awaitedSeq.Load() {
+		r.dirty.notify()
 	}
 	c.lastSyncMs.Store(max(r.clock.MonoMs(), 1))
 	r.queueIfDue(c)
@@ -60,6 +66,11 @@ func (r *Replicator) uploadRows(ctx context.Context, c *cell, rows []Row) error 
 }
 
 func (r *Replicator) putRows(ctx context.Context, c *cell, rows []Row) ([]contents.Package, error) {
+	if len(rows) > 0 {
+		if err := r.lineFirst(ctx, c); err != nil {
+			return nil, err
+		}
+	}
 	if merged, ok := MergeL0Rows(rows, r.log); ok {
 		p, err := r.uploadL0(ctx, c, rows[0].TXID, rows[len(rows)-1].TXID, merged)
 		return []contents.Package{p}, err
@@ -100,7 +111,6 @@ func (r *Replicator) syncWait(ctx context.Context, key cellKey, timeout time.Dur
 }
 
 func (r *Replicator) syncLoop() {
-	slots := newSemaphore(r.config.SyncSlots)
 	for r.idle(r.dirty) {
 		sinks := r.registered()
 		paced := r.config.Flush > 0 && sinks != nil && sinks.shipper.Active()
@@ -108,26 +118,26 @@ func (r *Replicator) syncLoop() {
 			continue
 		}
 		now := r.clock.MonoMs()
-		for _, c := range r.active((*cell).dirty) {
+		for _, c := range r.active((*cell).unsynced) {
 			if last := c.lastSyncMs.Load(); paced && last != 0 && now-min(now, last) < uint64(r.config.Flush.Milliseconds()) {
 				continue
 			}
-			if !c.syncing.CompareAndSwap(false, true) {
+			if r.lineComes(c) || !c.syncing.CompareAndSwap(false, true) {
 				continue
 			}
-			if !r.tasks.spawn(func() { r.syncWorker(c, slots, paced) }) {
+			if !r.tasks.spawn(func() { r.syncWorker(c, paced) }) {
 				return
 			}
 		}
 	}
 }
 
-func (r *Replicator) syncWorker(c *cell, slots semaphore, paced bool) {
+func (r *Replicator) syncWorker(c *cell, paced bool) {
 	for !r.tasks.isStopped() {
-		err := slots.acquire(r.ctx)
+		err := c.uploads.acquire(r.ctx)
 		if err == nil {
 			err = r.tracedSync(r.ctx, c)
-			slots.release()
+			c.uploads.release()
 		}
 		if errors.Is(err, errClosed) {
 			break
@@ -135,12 +145,12 @@ func (r *Replicator) syncWorker(c *cell, slots semaphore, paced bool) {
 		if err != nil {
 			r.log.Warn("ltx sync failed", "cell", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
 		}
-		if !c.dirty() || paced || err != nil && !r.pause(syncRetryPause) {
+		if !c.unsynced() || paced || err != nil && !r.pause(syncRetryPause) {
 			break
 		}
 	}
 	c.syncing.Store(false)
-	if !r.tasks.isStopped() && c.dirty() {
+	if !r.tasks.isStopped() && c.unsynced() {
 		r.dirty.notify()
 	}
 }

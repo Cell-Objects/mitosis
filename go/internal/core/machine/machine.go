@@ -25,7 +25,7 @@ type Machine struct {
 	nextOp     core.OpId
 	nextTimer  uint64
 	draining   bool
-	versions   core.GenerationFacts
+	versions   versions
 	memory     memory
 	activity   core.ActivitySnapshot
 	lastWorker option.Opt[core.CellId]

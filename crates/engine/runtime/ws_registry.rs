@@ -151,7 +151,7 @@ impl Drop for CapturedWsBatch {
 
 pub struct WsDispatch {
     pub frames: WsBatch,
-    pub write_position: Option<u64>,
+    pub write_position: Option<crate::host_channels::AskedSave>, // SHIELD
     pub observed_position: Option<u64>,
 }
 
@@ -353,6 +353,7 @@ impl From<WsIn> for WsPull {
 #[doc(hidden)]
 pub struct WsMeta {
     pub scope: String,
+    pub instance: u64, // SHIELD
     pub hibernatable: bool,
     pub tags: Vec<String>,
     pub attachment: Option<Vec<u8>>,
@@ -484,19 +485,25 @@ pub(crate) fn ws_release_unanswered(id: u64, scope: &str) {
 }
 
 pub fn ws_next_id() -> u64 {
-    asyncrt::services()
+    ws_next_ids(1).start // SHIELD
+} // SHIELD
+
+pub(crate) fn ws_next_ids(count: u64) -> std::ops::Range<u64> { // SHIELD
+    let start = asyncrt::services() // SHIELD
         .websockets()
         .next_id
-        .fetch_add(1, Ordering::Relaxed)
+        .fetch_add(count, Ordering::Relaxed); // SHIELD
+    start..start + count // SHIELD
 }
 
-pub fn ws_register_outbound(id: u64, scope: &str, facet: Option<FacetSocket>) {
+pub fn ws_register_outbound(id: u64, scope: &str, instance: u64, facet: Option<FacetSocket>) { // SHIELD
     let inserted = {
         let registry = ws_registry();
         let mut registry = registry.lock().unwrap();
         if let std::collections::hash_map::Entry::Vacant(entry) = registry.metadata.entry(id) {
             entry.insert(WsMeta {
                 scope: scope.to_string(),
+                instance,
                 hibernatable: false,
                 tags: Vec::new(),
                 attachment: None,
@@ -825,6 +832,10 @@ pub fn ws_record(id: u64) -> Option<WsRecord> { // SHIELD
     }) // SHIELD
 } // SHIELD
 
+pub(crate) fn ws_is_held(id: u64) -> bool { // SHIELD
+    ws_registry().lock().unwrap().metadata.contains_key(&id) // SHIELD
+} // SHIELD
+
 pub fn ws_set_first_id(first: u64) { // SHIELD
     asyncrt::services()
         .websockets()
@@ -893,6 +904,7 @@ pub fn ws_adopt(cell: &str, sockets: Vec<AdoptedWebSocket>, pair: Option<(String
                 socket.id, // SHIELD
                 WsMeta { // SHIELD
                     scope: cell.to_string(), // SHIELD
+                    instance: 0, // SHIELD
                     hibernatable: true,
                     tags: socket.tags, // SHIELD
                     attachment: socket.attachment, // SHIELD
@@ -922,18 +934,37 @@ pub fn ws_adopt(cell: &str, sockets: Vec<AdoptedWebSocket>, pair: Option<(String
 } // SHIELD
 
 pub fn ws_forget_regular(cell: &str) { // SHIELD
-    let ids: Vec<u64> = ws_registry() // SHIELD
-        .lock()
-        .unwrap()
-        .metadata
-        .iter()
-        .filter(|(_, meta)| meta.scope == cell && !meta.hibernatable) // SHIELD
-        .map(|(id, _)| *id)
-        .collect();
-    for id in ids {
+    for id in sockets_of(|meta| !meta.hibernatable && meta.scope == cell) { // SHIELD
         ws_unregister(id);
     }
 }
+
+pub fn ws_answered(id: u64) { // SHIELD
+    if let Some(meta) = ws_registry().lock().unwrap().metadata.get_mut(&id).filter(|meta| meta.hibernatable) { // SHIELD
+        meta.instance = 0; // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub(crate) fn ws_end_with(cell: &str, instance: u64, reason: &str) { // SHIELD
+    let ids = sockets_of(|meta| meta.instance == instance); // SHIELD
+    if ids.is_empty() { // SHIELD
+        return; // SHIELD
+    } // SHIELD
+    tracing::warn!(event = "sockets_ended_with_their_object", %cell, sockets = ids.len(), %reason); // SHIELD
+    let words = "the Durable Object was reset"; // SHIELD
+    let closes = ids.iter().map(|id| (*id, WsOut::Close(1011, words.to_string()))).collect(); // SHIELD
+    ws_host_frames(None, closes, None); // SHIELD
+    for id in ids { // SHIELD
+        ws_unregister(id);
+    }
+}
+
+fn sockets_of(of: impl Fn(&WsMeta) -> bool) -> Vec<u64> { // SHIELD
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
+    let sockets = registry.metadata.iter().filter(|(_, meta)| of(meta)); // SHIELD
+    sockets.map(|(id, _)| *id).collect() // SHIELD
+} // SHIELD
 
 pub(crate) fn ws_host_state(request: Option<crate::engine_api::RequestId>, id: u64) { // SHIELD
     let Some(host) = ws_host() else { return }; // SHIELD
@@ -1048,7 +1079,7 @@ pub(crate) fn ws_host_frames( // SHIELD
             .into_iter()
             .filter_map(|(id, out)| match binding.get_mut(&id) { // SHIELD
                 Some((_, held)) => { // SHIELD
-                    held.push((request, ticket, out)); // SHIELD
+                    held.push((request, ticket.clone(), out)); // SHIELD
                     None // SHIELD
                 } // SHIELD
                 None => Some((id, out)), // SHIELD
@@ -1086,7 +1117,7 @@ fn ws_host_frames_now( // SHIELD
             cell, // SHIELD
             request, // SHIELD
             frames, // SHIELD
-            ticket, // SHIELD
+            ticket: ticket.clone(), // SHIELD
         }); // SHIELD
     } // SHIELD
 } // SHIELD

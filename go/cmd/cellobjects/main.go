@@ -21,6 +21,7 @@ import (
 	queuecmd "github.com/Cell-Objects/mitosis-go/go/internal/cli/queue"
 	r2cmd "github.com/Cell-Objects/mitosis-go/go/internal/cli/r2"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/config"
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
 )
 
@@ -28,6 +29,7 @@ type command func(ctx context.Context, env *common.Env, args []string) error
 
 var commands = map[string]command{
 	"deploy":      runDeploy,
+	"delete":      runDelete,
 	"dev":         devcmd.Run,
 	"cell":        cellcmd.Run,
 	"d1":          d1cmd.Run,
@@ -62,7 +64,11 @@ func execute(ctx context.Context, env *common.Env, args []string) int {
 }
 
 func startTrace(env *common.Env, args []string) (stop func()) {
-	_, stop = trace.Start(trace.FromEnv(env.Raw), filepath.Join(os.TempDir(), "cellobjects-trace", "cli.trace"), "cli:"+commandWord(args))
+	file := config.CacheDir(env.Raw)
+	if file != "" {
+		file = filepath.Join(file, "cellobjects", "trace", "cli.trace")
+	}
+	_, stop = trace.Start(trace.FromEnv(env.Raw), file, "cli:"+commandWord(args))
 	return stop
 }
 

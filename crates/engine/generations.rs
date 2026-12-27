@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
 use std::time::Duration;
 
-use cellobjects::js::BuildWatch;
 use cellobjects::js::ModuleSource;
 use cellobjects::js::WorkerConfigOptions;
 use cellobjects::runtime::AlarmObserver;
@@ -24,9 +25,28 @@ pub struct EngineSettings {
 pub struct Generation {
     pub id: u64,
     app: String,
+    tenant: String,
     workers: HashMap<String, (String, StatelessRuntime)>,
     retry_delays: HashMap<(String, String), u32>,
     built: Mutex<Built>,
+    entered: AtomicU64,
+    left: AtomicU64,
+}
+
+pub struct InUse(Arc<Generation>);
+
+impl std::ops::Deref for InUse {
+    type Target = Generation;
+
+    fn deref(&self) -> &Generation {
+        &self.0
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0.left.fetch_add(1, Ordering::Release);
+    }
 }
 
 enum Built {
@@ -102,13 +122,14 @@ impl Generation {
                 Some(std::mem::take(&mut worker.assets_binding)).filter(|name| !name.is_empty());
             let d1_openers = d1_openers(&mut worker);
             let crons = crons(&mut worker);
+            let loader_bindings = std::mem::take(&mut worker.loaders);
             deployments.push(cellobjects::generation::LoadedDeployment {
                 options: worker_options(worker, settings)?,
                 script_name: name,
                 version: id.to_string(),
                 prefix: String::new(),
                 asset_binding,
-                loader_bindings: Vec::new(),
+                loader_bindings,
                 d1_openers,
                 services,
                 crons,
@@ -135,7 +156,7 @@ impl Generation {
             node: settings.node.clone(),
             region: settings.region.clone(),
         };
-        let built = within_build_bound(|| {
+        let built = cellobjects::js::within_build_bound(BUILD_BOUND, || {
             cellobjects::generation::Generation::build_with(id, graph, options, &|config| {
                 let (limits, waits) = limits.get(&config.script_name).copied().unwrap_or(fallback);
                 config.for_engine(limits, waits).with_start_optional(alone)
@@ -147,6 +168,8 @@ impl Generation {
                 &format!("generation {id}: {failure:#}"),
             )
         })?;
+        let tenant = keys.iter().find(|(_, script)| *script == primary);
+        let tenant = tenant.map(|(tenant, _)| tenant.clone()).unwrap_or_default();
         let mut workers = HashMap::new();
         for (tenant, script) in keys {
             let runtime = built.worker(&script).ok_or_else(|| {
@@ -160,9 +183,12 @@ impl Generation {
         Ok(Self {
             id,
             app,
+            tenant,
             workers,
             retry_delays,
             built: Mutex::new(Built::Loaded(Box::new(built))),
+            entered: AtomicU64::new(0),
+            left: AtomicU64::new(0),
         })
     }
 
@@ -195,8 +221,7 @@ impl Generation {
                 let tenant = self
                     .workers
                     .get(&script)
-                    .map(|(tenant, _)| tenant.as_str())
-                    .unwrap_or_default();
+                    .map_or(self.tenant.as_str(), |(tenant, _)| tenant.as_str());
                 pools.push(pool_census(tenant, &script, self.id, census, true));
             }
         }
@@ -212,8 +237,6 @@ impl Generation {
 }
 
 const BUILD_BOUND: Duration = Duration::from_secs(120);
-
-const BUILD_BOUND_VARIABLE: &str = "CELLOBJECTS_ENGINE_TEST_BUILD_BOUND_MS";
 
 fn pool_census(
     tenant: &str,
@@ -239,36 +262,11 @@ fn pool_census(
     }
 }
 
-fn within_build_bound<T>(build: impl FnOnce() -> T) -> T {
-    let bound = std::env::var(BUILD_BOUND_VARIABLE)
-        .ok()
-        .and_then(|millis| millis.parse().ok())
-        .map_or(BUILD_BOUND, Duration::from_millis);
-    let watch = Arc::new(BuildWatch::default());
-    let timer = {
-        let watch = watch.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(bound).await;
-            watch.stop();
-        })
-    };
-    let built = cellobjects::js::with_build_watch(watch, build);
-    timer.abort();
-    built
-}
-
 fn worker_options(
     worker: v1::Worker,
     settings: &EngineSettings,
 ) -> Result<WorkerConfigOptions, v1::Error> {
     let name = worker.script_name.clone();
-    let unsupported = [(!worker.workflow_bindings.is_empty(), "workflow bindings")];
-    if let Some((_, feature)) = unsupported.iter().find(|(present, _)| *present) {
-        return Err(error(
-            v1::ErrorKind::Unsupported,
-            &format!("script {name} declares {feature}, which this engine cannot run yet"),
-        ));
-    }
     if let Some(binding) = worker
         .bindings
         .iter()
@@ -331,7 +329,15 @@ fn worker_options(
                 retry_delay: consumer.retry_delay,
             })
             .collect(),
-        workflow_bindings: Vec::new(),
+        workflow_bindings: worker
+            .workflow_bindings
+            .into_iter()
+            .map(|binding| cellobjects::engine_api::WorkflowBinding {
+                environment: binding.environment,
+                workflow: binding.workflow,
+                class: binding.class,
+            })
+            .collect(),
         vars: worker
             .vars
             .into_iter()
@@ -346,6 +352,7 @@ fn worker_options(
             sqlite_vec: compat.sqlite_vec,
             websocket_standard_binary_type: compat.websocket_standard_binary_type,
             queue_json_messages: compat.queue_json_messages,
+            rpc_params_dup_stubs: compat.rpc_params_dup_stubs,
         },
     })
 }
@@ -483,18 +490,16 @@ impl Generations {
         Ok(previous.and_then(|previous| state.loaded.get(&previous).cloned()))
     }
 
-    pub fn get(&self, id: u64) -> Result<Arc<Generation>, v1::Error> {
+    pub fn get(&self, id: u64) -> Result<InUse, v1::Error> {
         let state = self.state.read().expect("generation lock poisoned");
         let id = match id {
             0 => state.apps.get("").and_then(|app| app.current)
                 .ok_or_else(|| error(v1::ErrorKind::NotFound, "no generation is adopted"))?,
             id => id,
         };
-        state
-            .loaded
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| unknown_generation(id))
+        let generation = state.loaded.get(&id).ok_or_else(|| unknown_generation(id))?;
+        generation.entered.fetch_add(1, Ordering::Relaxed);
+        Ok(InUse(generation.clone()))
     }
 
     pub fn census(&self) -> Vec<v1::PoolCensus> {
@@ -511,12 +516,17 @@ impl Generations {
     }
 
     pub async fn drained(&self, generation: Arc<Generation>) -> u64 {
-        while !generation.is_drained() {
+        loop {
+            let entered = generation.entered.load(Ordering::Relaxed);
+            if generation.left.load(Ordering::Acquire) == entered && generation.is_drained() {
+                let mut state = self.state.write().expect("generation lock poisoned");
+                if generation.entered.load(Ordering::Relaxed) == entered {
+                    state.loaded.remove(&generation.id);
+                    return generation.id;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        let mut state = self.state.write().expect("generation lock poisoned");
-        state.loaded.remove(&generation.id);
-        generation.id
     }
 }
 

@@ -20,12 +20,12 @@ type check struct {
 	verdict, subject, detail string
 }
 
-func (c check) Text() string {
+func (c check) Lines() []string {
 	text := c.verdict + " " + c.subject
 	if c.detail != "" {
 		text += ": " + c.detail
 	}
-	return text
+	return []string{text}
 }
 
 func (c check) JSON() any {

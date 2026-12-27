@@ -2,6 +2,7 @@ package requesturl
 
 import (
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/httpauth"
@@ -45,8 +46,8 @@ func first(header http.Header, name string) string {
 
 func last(header http.Header, name string) string {
 	if lines := header[name]; len(lines) > 0 {
-		line := text(lines[len(lines)-1])
-		return strings.TrimSpace(line[strings.LastIndexByte(line, ',')+1:])
+		line := lines[len(lines)-1]
+		return strings.TrimSpace(text(line[strings.LastIndexByte(line, ',')+1:]))
 	}
 	return ""
 }
@@ -71,18 +72,40 @@ func (b *Builder) Build(header http.Header, target string) string {
 	return scheme + "://" + host + PathAndQuery(target)
 }
 
+func (b *Builder) Visitor(header http.Header, remote string) string {
+	if b.TrustForwarded {
+		if ip, ok := Named(header, "X-Forwarded-For"); ok {
+			return ip
+		}
+	}
+	ip, _ := address(remote)
+	return ip
+}
+
+func Named(header http.Header, name string) (string, bool) { return address(last(header, name)) }
+
+func address(text string) (string, bool) {
+	at, err := netip.ParseAddrPort(text)
+	ip := at.Addr()
+	if err != nil {
+		inside, opened := strings.CutPrefix(text, "[")
+		inside, closed := strings.CutSuffix(inside, "]")
+		if ip, err = netip.ParseAddr(inside); err != nil || opened != closed || opened && ip.Is4() {
+			return "", false
+		}
+	}
+	return ip.Unmap().WithZone("").String(), true
+}
+
 func PathAndQuery(target string) string {
 	target, _, _ = strings.Cut(target, "#")
-	if strings.HasPrefix(target, "/") || target == "*" {
+	if strings.HasPrefix(target, "/") {
 		return target
 	}
-	if i := strings.Index(target, "://"); i >= 0 {
-		rest := target[i+len("://"):]
-		at := strings.IndexAny(rest, "/?")
-		if at < 0 {
-			return "/"
+	if _, rest, absolute := strings.Cut(target, "://"); absolute {
+		if at := strings.IndexAny(rest, "/?"); at >= 0 {
+			return "/" + strings.TrimPrefix(rest[at:], "/")
 		}
-		return rest[at:]
 	}
 	return "/"
 }

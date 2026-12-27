@@ -51,7 +51,7 @@ dsa.workspace = true
 x25519-dalek.workspace = true
 rand.workspace = true
 regex.workspace = true
-rusqlite = { workspace = true, features = ["backup", "bundled", "hooks", "serialize"] }
+rusqlite = { workspace = true, features = ["bundled", "hooks"] }
 sqlite-vec.workspace = true
 rsa.workspace = true
 serde.workspace = true

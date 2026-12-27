@@ -1,32 +1,19 @@
 use std::env;
 use std::path::Path;
 
-/// Tells whether we're building for Windows. This is more suitable than a plain
-/// `cfg!(windows)`, since the latter does not properly handle cross-compilation
-///
-/// Note that there is no way to know at compile-time which system we'll be
-/// targetting, and this test must be made at run-time (of the build script) See
-/// https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-build-scripts
 fn win_target() -> bool {
     env::var("CARGO_CFG_WINDOWS").is_ok()
 }
 
-/// Tells whether we're building for Android.
-/// See [`win_target`]
 #[cfg(any(feature = "bundled", feature = "bundled-windows"))]
 fn android_target() -> bool {
     env::var("CARGO_CFG_TARGET_OS").map_or(false, |v| v == "android")
 }
 
-/// Tells whether a given compiler will be used `compiler_name` is compared to
-/// the content of `CARGO_CFG_TARGET_ENV` (and is always lowercase)
-///
-/// See [`win_target`]
 fn is_compiler(compiler_name: &str) -> bool {
     env::var("CARGO_CFG_TARGET_ENV").map_or(false, |v| v == compiler_name)
 }
 
-/// Copy bindgen file from `dir` to `out_path`.
 fn copy_bindings<T: AsRef<Path>>(dir: &str, bindgen_name: &str, out_path: T) {
     let from = if cfg!(feature = "loadable_extension") {
         format!("{dir}/{bindgen_name}_ext.rs")
@@ -40,8 +27,6 @@ fn main() {
     let out_dir = env::var("OUT_DIR").unwrap();
     let out_path = Path::new(&out_dir).join("bindgen.rs");
     if cfg!(feature = "in_gecko") {
-        // When inside mozilla-central, we are included into the build with
-        // sqlite3.o directly, so we don't want to provide any linker arguments.
         copy_bindings("sqlite3", "bindgen_bundled_version", out_path);
         return;
     }
@@ -100,7 +85,6 @@ mod build_bundled {
     pub fn main(out_dir: &str, out_path: &Path) {
         let lib_name = super::lib_name();
 
-        // This is just a sanity check, the top level `main` should ensure this.
         assert!(!(cfg!(feature = "bundled-windows") && !cfg!(feature = "bundled") && !win_target()),
             "This module should not be used: we're not on Windows and the bundled feature has not been enabled");
 
@@ -137,7 +121,7 @@ mod build_bundled {
             .flag("-DSQLITE_THREADSAFE=1")
             .flag("-DSQLITE_USE_URI")
             .flag("-DHAVE_USLEEP=1")
-            .flag("-D_POSIX_THREAD_SAFE_FUNCTIONS") // cross compile with MinGW
+            .flag("-D_POSIX_THREAD_SAFE_FUNCTIONS")
             .warnings(false);
 
         if cfg!(feature = "bundled-sqlcipher") {
@@ -191,8 +175,6 @@ mod build_bundled {
 
             if cfg!(feature = "bundled-sqlcipher-vendored-openssl") {
                 cfg.include(env::var("DEP_OPENSSL_INCLUDE").unwrap());
-                // cargo will resolve downstream to the static lib in
-                // openssl-sys
             } else if use_openssl {
                 cfg.include(inc_dir.to_string_lossy().as_ref());
                 let lib_name = if is_windows { "libcrypto" } else { "crypto" };
@@ -203,14 +185,10 @@ mod build_bundled {
                 println!("cargo:rustc-link-lib=framework=Security");
                 println!("cargo:rustc-link-lib=framework=CoreFoundation");
             } else {
-                // branch not taken on Windows, just `crypto` is fine.
                 println!("cargo:rustc-link-lib=dylib=crypto");
             }
         }
 
-        // on android sqlite can't figure out where to put the temp files.
-        // the bundled sqlite on android also uses `SQLITE_TEMP_STORE=3`.
-        // https://android.googlesource.com/platform/external/sqlite/+/2c8c9ae3b7e6f340a19a0001c2a889a211c9d8b2/dist/Android.mk
         if super::android_target() {
             cfg.flag("-DSQLITE_TEMP_STORE=3");
         }
@@ -219,19 +197,10 @@ mod build_bundled {
             cfg.flag("-fsanitize=address");
         }
 
-        // If explicitly requested: enable static linking against the Microsoft Visual
-        // C++ Runtime to avoid dependencies on vcruntime140.dll and similar libraries.
         if cfg!(target_feature = "crt-static") && is_compiler("msvc") {
             cfg.static_crt(true);
         }
 
-        // Older versions of visual studio don't support c99 (including isnan), which
-        // causes a build failure when the linker fails to find the `isnan`
-        // function. `sqlite` provides its own implementation, using the fact
-        // that x != x when x is NaN.
-        //
-        // There may be other platforms that don't support `isnan`, they should be
-        // tested for here.
         if is_compiler("msvc") {
             use cc::windows_registry::{find_vs_version, VsVers};
             let vs_has_nan = match find_vs_version() {
@@ -250,7 +219,6 @@ mod build_bundled {
         if env::var("TARGET").map_or(false, |v| v == "wasm32-wasi") {
             cfg.flag("-USQLITE_THREADSAFE")
                 .flag("-DSQLITE_THREADSAFE=0")
-                // https://github.com/rust-lang/rust/issues/74393
                 .flag("-DLONGDOUBLE_TYPE=double")
                 .flag("-D_WASI_EMULATED_MMAN")
                 .flag("-D_WASI_EMULATED_GETPID")
@@ -394,11 +362,6 @@ mod build_linked {
         )) || (win_target() && cfg!(feature = "bundled-windows")))
             && !cfg!(feature = "buildtime_bindgen")
         {
-            // Generally means the `bundled_bindings` feature is enabled.
-            // Most users are better off with turning
-            // on buildtime_bindgen instead, but this is still supported as we
-            // have runtime version checks and there are good reasons to not
-            // want to run bindgen.
             super::copy_bindings(lib_name(), "bindgen_bundled_version", out_path);
         } else {
             bindings::write_to_out_dir(header, out_path);
@@ -407,14 +370,11 @@ mod build_linked {
 
     #[cfg(not(feature = "loadable_extension"))]
     fn find_link_mode() -> &'static str {
-        // If the user specifies SQLITE3_STATIC (or SQLCIPHER_STATIC), do static
-        // linking, unless it's explicitly set to 0.
         match &env::var(format!("{}_STATIC", env_prefix())) {
             Ok(v) if v != "0" => "static",
             _ => "dylib",
         }
     }
-    // Prints the necessary cargo link commands and returns the path to the header.
     fn find_sqlite() -> HeaderLocation {
         let link_lib = lib_name();
 
@@ -425,21 +385,14 @@ mod build_linked {
             println!("cargo:rerun-if-env-changed=VCPKGRS_DYNAMIC");
         }
 
-        // dependents can access `DEP_SQLITE3_LINK_TARGET` (`sqlite3` being the
-        // `links=` value in our Cargo.toml) to get this value. This might be
-        // useful if you need to ensure whatever crypto library sqlcipher relies
-        // on is available, for example.
         #[cfg(not(feature = "loadable_extension"))]
         println!("cargo:link-target={link_lib}");
 
-        // Allow users to specify where to find SQLite.
         if let Ok(dir) = env::var(format!("{}_LIB_DIR", env_prefix())) {
-            // Try to use pkg-config to determine link commands
             let pkgconfig_path = Path::new(&dir).join("pkgconfig");
             env::set_var("PKG_CONFIG_PATH", pkgconfig_path);
             #[cfg(not(feature = "loadable_extension"))]
             if pkg_config::Config::new().probe(link_lib).is_err() {
-                // Otherwise just emit the bare minimum link commands.
                 println!("cargo:rustc-link-lib={}={link_lib}", find_link_mode());
                 println!("cargo:rustc-link-search={dir}");
             }
@@ -450,7 +403,6 @@ mod build_linked {
             return header;
         }
 
-        // See if pkg-config can do everything for us.
         if let Ok(mut lib) = pkg_config::Config::new()
             .print_system_libs(false)
             .probe(link_lib)
@@ -461,10 +413,6 @@ mod build_linked {
                 HeaderLocation::Wrapper
             }
         } else {
-            // No env var set and pkg-config couldn't help; just output the link-lib
-            // request and hope that the library exists on the system paths. We used to
-            // output /usr/lib explicitly, but that can introduce other linking problems;
-            // see https://github.com/rusqlite/rusqlite/issues/207.
             #[cfg(not(feature = "loadable_extension"))]
             println!("cargo:rustc-link-lib={}={link_lib}", find_link_mode());
             HeaderLocation::Wrapper
@@ -473,7 +421,6 @@ mod build_linked {
 
     fn try_vcpkg() -> Option<HeaderLocation> {
         if cfg!(feature = "vcpkg") && is_compiler("msvc") {
-            // See if vcpkg can find it.
             if let Ok(mut lib) = vcpkg::Config::new().probe(lib_name()) {
                 if let Some(header) = lib.include_paths.pop() {
                     return Some(HeaderLocation::FromPath(header.to_string_lossy().into()));
@@ -523,11 +470,7 @@ mod bindings {
         }
     }
 
-    // Are we generating the bundled bindings? Used to avoid emitting things
-    // that would be problematic in bundled builds. This env var is set by
-    // `upgrade.sh`.
     fn generating_bundled_bindings() -> bool {
-        // Hacky way to know if we're generating the bundled bindings
         println!("cargo:rerun-if-env-changed=LIBSQLITE3_SYS_BUNDLING");
         match std::env::var("LIBSQLITE3_SYS_BUNDLING") {
             Ok(v) => v != "0",
@@ -544,7 +487,7 @@ mod bindings {
             .header(header.clone())
             .parse_callbacks(Box::new(SqliteTypeChooser));
         if cfg!(feature = "loadable_extension") {
-            bindings = bindings.ignore_functions(); // see generate_functions
+            bindings = bindings.ignore_functions();
         } else {
             bindings = bindings
                 .blocklist_function("sqlite3_auto_extension")
@@ -590,24 +533,11 @@ mod bindings {
             bindings = bindings.clang_arg("-DSQLITE_ENABLE_SESSION");
         }
 
-        // When cross compiling unless effort is taken to fix the issue, bindgen
-        // will find the wrong headers. There's only one header included by the
-        // amalgamated `sqlite.h`: `stdarg.h`.
-        //
-        // Thankfully, there's almost no case where rust code needs to use
-        // functions taking `va_list` (It's nearly impossible to get a `va_list`
-        // in Rust unless you get passed it by C code for some reason).
-        //
-        // Arguably, we should never be including these, but we include them for
-        // the cases where they aren't totally broken...
         let target_arch = std::env::var("TARGET").unwrap();
         let host_arch = std::env::var("HOST").unwrap();
         let is_cross_compiling = target_arch != host_arch;
 
-        // Note that when generating the bundled file, we're essentially always
-        // cross compiling.
         if generating_bundled_bindings() || is_cross_compiling {
-            // Get rid of va_list, as it's not
             bindings = bindings
                 .blocklist_function("sqlite3_vmprintf")
                 .blocklist_function("sqlite3_vsnprintf")
@@ -641,10 +571,7 @@ mod bindings {
 
 #[cfg(all(feature = "buildtime_bindgen", feature = "loadable_extension"))]
 mod loadable_extension {
-    /// try to generate similar rust code for all `#define sqlite3_xyz
-    /// sqlite3_api->abc` macros` in sqlite3ext.h
     pub fn generate_functions(output: &mut String) {
-        // (1) parse sqlite3_api_routines fields from bindgen output
         let ast: syn::File = syn::parse_str(output).expect("could not parse bindgen output");
         let sqlite3_api_routines: syn::ItemStruct = ast
             .items
@@ -665,21 +592,19 @@ mod loadable_extension {
         let p_api = quote::format_ident!("p_api");
         let mut stores = Vec::new();
         let mut malloc = Vec::new();
-        // (2) `#define sqlite3_xyz sqlite3_api->abc` => `pub unsafe fn
-        // sqlite3_xyz(args) -> ty {...}` for each `abc` field:
         for field in sqlite3_api_routines.fields {
             let ident = field.ident.expect("unamed field");
             let span = ident.span();
             let name = ident.to_string();
             if name == "vmprintf" || name == "xvsnprintf" || name == "str_vappendf" {
-                continue; // skip va_list
+                continue;
             } else if name == "aggregate_count"
                 || name == "expired"
                 || name == "global_recover"
                 || name == "thread_cleanup"
                 || name == "transfer_bindings"
             {
-                continue; // omit deprecated
+                continue;
             }
             let sqlite3_name = match name.as_ref() {
                 "xthreadsafe" => "sqlite3_threadsafe".to_owned(),
@@ -699,10 +624,9 @@ mod loadable_extension {
                 .map(|i| &i.name.as_ref().unwrap().0)
                 .collect();
             let args = &method.inputs;
-            // vtab_config/sqlite3_vtab_config: ok
             let varargs = &method.variadic;
             if varargs.is_some() && "db_config" != name && "log" != name && "vtab_config" != name {
-                continue; // skip ...
+                continue;
             }
             let ty = &method.output;
             let tokens = if "db_config" == name {
@@ -754,11 +678,9 @@ mod loadable_extension {
                 }
             });
         }
-        // (3) generate rust code similar to SQLITE_EXTENSION_INIT2 macro
         let tokens = quote::quote! {
-            /// Like SQLITE_EXTENSION_INIT2 macro
             pub unsafe fn rusqlite_extension_init2(#p_api: *mut #sqlite3_api_routines_ident) -> ::std::result::Result<(),crate::InitError> {
-                #(#malloc)* // sqlite3_malloc needed by to_sqlite_error
+                #(#malloc)*
                 if let Some(fun) = (*#p_api).libversion_number {
                     let version = fun();
                     if SQLITE_VERSION_NUMBER > version {

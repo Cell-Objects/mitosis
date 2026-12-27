@@ -17,6 +17,7 @@ type Room struct {
 	Called       bool
 	Asleep       AsleepSockets
 	Use          Use
+	PassedOver   bool
 }
 
 type Use struct {

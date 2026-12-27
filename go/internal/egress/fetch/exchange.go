@@ -149,9 +149,10 @@ type upload struct {
 	ex     *exchange
 	source *stream.Uploader
 
-	mu    sync.Mutex
-	rest  []byte
-	ended bool
+	mu     sync.Mutex
+	rest   []byte
+	ended  bool
+	closed atomic.Bool
 }
 
 func (b *upload) Read(p []byte) (int, error) {
@@ -168,7 +169,9 @@ func (b *upload) Read(p []byte) (int, error) {
 		if outcome.Ended(err) {
 			b.ended = true
 		} else if err != nil {
-			b.ex.fail(err)
+			if !b.closed.Load() {
+				b.ex.fail(err)
+			}
 			return 0, err
 		}
 		b.rest = data
@@ -199,6 +202,7 @@ func (ex *exchange) unsendable() error {
 }
 
 func (b *upload) Close() error {
+	b.closed.Store(true)
 	if b.source != nil && b.ex.begun.Load() {
 		b.source.Cancel(stream.ErrFinished)
 	}

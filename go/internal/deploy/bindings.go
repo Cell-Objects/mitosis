@@ -3,10 +3,15 @@ package deploy
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
+	"github.com/Cell-Objects/mitosis-go/go/internal/dynamicworkers"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/protocol"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/cellscope"
+	"github.com/Cell-Objects/mitosis-go/go/internal/workflows"
 )
 
 type bindingReader struct {
@@ -20,7 +25,19 @@ type bindingReader struct {
 	openers       int
 }
 
-func (b *bindingReader) add(binding map[string]any) { b.bindings = append(b.bindings, binding) }
+func (b *bindingReader) add(kind protocol.BindingType, name string, members map[string]any) {
+	binding := map[string]any{"type": string(kind), "name": name}
+	maps.Copy(binding, members)
+	b.bindings = append(b.bindings, binding)
+}
+
+func declares(metadata map[string]any, kind protocol.BindingType) bool {
+	bindings, _ := metadata["bindings"].([]any)
+	return slices.ContainsFunc(bindings, func(binding any) bool {
+		word, _ := textMember(binding, "type")
+		return word == string(kind)
+	})
+}
 
 func (b *bindingReader) addRuntimeClass(class string) {
 	b.project.doClasses = append(b.project.doClasses, class)
@@ -41,7 +58,8 @@ func (b *bindingReader) list(key string) ([]any, error) {
 
 func (b *bindingReader) read(overrides VarOverrides, warn func(string)) error {
 	for _, section := range []func() error{
-		b.durableObjects, b.serviceBindings, b.d1, b.d1Openers, b.kv, b.queues, b.workflows, b.r2, b.r2Remote, b.r2RemoteOpeners, b.workerLoaders,
+		b.durableObjects, b.serviceBindings, b.d1, b.d1Openers, b.kv, b.queues, b.workflows, b.r2, b.r2Remote, b.r2RemoteOpeners,
+		func() error { return b.workerLoaders(warn) },
 		func() error { return b.vars(overrides, warn) },
 		b.assetBinding, b.unique,
 	} {
@@ -76,7 +94,7 @@ func (b *bindingReader) durableObjects() error {
 			}
 		}
 		b.project.doClasses = append(b.project.doClasses, class)
-		b.add(map[string]any{"type": "durable_object_namespace", "name": name, "class_name": class})
+		b.add(protocol.BindingDurableObject, name, map[string]any{"class_name": class})
 	}
 	return nil
 }
@@ -98,10 +116,24 @@ func (b *bindingReader) serviceBindings() error {
 		if !ok {
 			return fmt.Errorf("service binding %s has no `service`", name)
 		}
-		binding := map[string]any{"type": "service", "name": name, "service": target}
+		if target == "" {
+			return fmt.Errorf("service binding %s has an empty `service`; name the script it calls", name)
+		}
+		if environment, _ := textMember(entry, "environment"); environment != "" {
+			return fmt.Errorf("service binding %s has an `environment`, which cellobjects does not support. "+
+				"Cloudflare reads it as the script %s-%s: write that name as the `service`", name, target, environment)
+		}
+		object, _ := entry.(map[string]any)
+		if unsupported := unknownKeys(object, "binding", "service", "entrypoint", "props", "remote"); len(unsupported) > 0 {
+			return fmt.Errorf("service binding %s has unsupported options: %s", name, strings.Join(unsupported, ", "))
+		}
+		binding := map[string]any{"service": target}
 		if value, found := member(entry, "entrypoint"); found {
 			if binding["entrypoint"], ok = value.(string); !ok {
 				return fmt.Errorf("service binding %s `entrypoint` must be a string", name)
+			}
+			if value == "" {
+				return fmt.Errorf("service binding %s has an empty `entrypoint`; name an export of the script, or leave it out for the default one", name)
 			}
 		}
 		if props, found := member(entry, "props"); found {
@@ -111,7 +143,7 @@ func (b *bindingReader) serviceBindings() error {
 			binding["props"] = props
 			b.project.serviceProps = true
 		}
-		b.add(binding)
+		b.add(protocol.BindingService, name, binding)
 		b.services++
 	}
 	return nil
@@ -140,7 +172,7 @@ func (b *bindingReader) d1() error {
 		if database == "" {
 			return fmt.Errorf("d1 binding %s has an empty `database_name`", name)
 		}
-		binding := map[string]any{"type": "d1", "name": name, "database_name": database}
+		binding := map[string]any{"database_name": database}
 		if value, found := member(entry, "database_id"); found {
 			id, _ := value.(string)
 			if id == "" {
@@ -148,7 +180,7 @@ func (b *bindingReader) d1() error {
 			}
 			binding["database_id"] = id
 		}
-		b.add(binding)
+		b.add(protocol.BindingD1, name, binding)
 	}
 	if len(entries) > 0 {
 		b.addRuntimeClass(D1Class)
@@ -191,7 +223,7 @@ func (b *bindingReader) kv() error {
 			return errors.New("duplicate kv namespace id: " + quoted(id))
 		}
 		ids[id] = true
-		b.add(map[string]any{"type": "kv", "name": name, "id": id})
+		b.add(protocol.BindingKV, name, map[string]any{"id": id})
 	}
 	if len(entries) > 0 {
 		b.addRuntimeClass(KVClass)
@@ -205,7 +237,7 @@ func (b *bindingReader) workflows() error {
 	if err != nil {
 		return err
 	}
-	names := map[string]bool{}
+	var bindings []workflows.Binding
 	for _, entry := range entries {
 		object, _ := entry.(map[string]any)
 		if unsupported := unknownKeys(object, "name", "binding", "class_name", "script_name"); len(unsupported) > 0 {
@@ -224,18 +256,11 @@ func (b *bindingReader) workflows() error {
 		if !ok {
 			return fmt.Errorf("workflow binding %s has no `name`", name)
 		}
-		if !validResourceName(workflow) {
+		if !scope.ValidResourceName(workflow) {
 			return fmt.Errorf("invalid workflow name %s: use letters, digits, `-` and `_` "+
 				"(not starting with `-`), at most 64 characters", quoted(workflow))
 		}
-		if names[workflow] {
-			return errors.New("duplicate workflow name: " + quoted(workflow))
-		}
-		names[workflow] = true
 		class, _ := textMember(entry, "class_name")
-		if class == "" {
-			return fmt.Errorf("workflow binding %s has no `class_name`", name)
-		}
 		if IsReservedClass(class) {
 			return fmt.Errorf("workflow %s names the reserved class %s as its "+
 				"`class_name`; export a WorkflowEntrypoint subclass of your own", quoted(workflow), quoted(class))
@@ -244,19 +269,25 @@ func (b *bindingReader) workflows() error {
 			return fmt.Errorf("workflow %s sets `script_name` %s; cellobjects runs a "+
 				"workflow only in the script that declares it", quoted(workflow), quoted(script))
 		}
-		b.add(map[string]any{"type": "workflow", "name": name, "workflow_name": workflow, "class_name": class})
+		bindings = append(bindings, workflows.Binding{Name: name, Workflow: workflow, Class: class})
 	}
-	if len(entries) > 0 {
+	if err := workflows.Check(bindings); err != nil {
+		return err
+	}
+	for _, w := range bindings {
+		b.add(protocol.BindingWorkflow, w.Name, map[string]any{"workflow_name": w.Workflow, "class_name": w.Class})
+	}
+	if len(bindings) > 0 {
 		if b.project.entry == nil {
-			return errors.New("config declares `workflows` without `main`; a workflow needs a Worker module to export its class")
+			return workflows.ErrNoWorker
 		}
-		b.addRuntimeClass(WorkflowClassFor(b.project.scriptName))
+		b.addRuntimeClass(workflows.ClassOf(b.project.scriptName))
 		b.project.hasWorkflows = true
 	}
 	return nil
 }
 
-func (b *bindingReader) workerLoaders() error {
+func (b *bindingReader) workerLoaders(warn func(string)) error {
 	entries, err := b.list("worker_loaders")
 	if err != nil {
 		return err
@@ -277,22 +308,14 @@ func (b *bindingReader) workerLoaders() error {
 		if !validBinding(name) {
 			return errors.New("invalid worker loader binding name: " + quoted(name))
 		}
-		if unsupported := unknownKeys(loader, "binding"); len(unsupported) > 0 {
-			problem := "which is not a supported worker_loaders option"
-			separator := ", "
-			switch unsupported[0] {
-			case "limits":
-				separator, problem = "; ", "set limits in WorkerCode or getEntrypoint()"
-			case "tails":
-				separator, problem = "; ", "set tails in WorkerCode"
-			case "allowExperimental":
-				problem = "which cellobjects does not support"
-			}
-			return fmt.Errorf("worker loader %s sets `%s`%s%s", name, unsupported[0], separator, problem)
+		if err := dynamicworkers.Check(name, unknownKeys(loader, "binding")); err != nil {
+			return err
 		}
-		b.add(map[string]any{"type": "worker_loader", "name": name})
+		b.add(protocol.BindingWorkerLoader, name, nil)
 	}
-	b.loaders = len(entries)
+	if b.loaders = len(entries); b.loaders > 0 {
+		warn(dynamicworkers.WhoseCode)
+	}
 	return nil
 }
 
@@ -320,7 +343,7 @@ func (b *bindingReader) vars(overrides VarOverrides, warn func(string)) error {
 		if !validBinding(name) {
 			return errors.New("invalid var binding name: " + quoted(name))
 		}
-		b.add(map[string]any{"type": "plain_text", "name": name, "text": vars[name]})
+		b.add(protocol.BindingPlainText, name, map[string]any{"text": vars[name]})
 	}
 	return nil
 }
@@ -359,7 +382,7 @@ func (b *bindingReader) assetBinding() error {
 	}
 	if assets := p.assets; assets != nil {
 		if name, ok := assets.config.Binding.Get(); ok {
-			b.add(map[string]any{"type": "assets", "name": name})
+			b.add(protocol.BindingAssets, name, nil)
 		}
 	}
 	return nil

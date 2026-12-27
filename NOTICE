@@ -25,6 +25,24 @@ of the documentation are translated or adapted from celld, and were changed too.
 Mitosis includes changes adapted from Cello (https://github.com/ryuzcorp/cello),
 Copyright 2026 Ryuz Corp., also licensed under the Apache License 2.0.
 
+Tests of who may use a TCP socket, in crates/engine/tests/tcp.rs, are adapted
+from tests of forks of celld, all licensed under the Apache License 2.0 with the
+copyright of Deno Land Inc.; Reactive Technologies LLC rewrote them for its own
+test harness:
+
+  https://github.com/axle-h/celld
+      tests/conformance/cases/sockets/cross-request-socket
+  https://github.com/anolilab/celld
+      crates/celld/tests/e2e/sockets.rs
+  https://github.com/finitecomputer/celld
+      crates/celld/tests/socket_owners.rs
+  https://github.com/mechane-ai/celld
+      crates/celld/tests/tcp_ownership.mjs
+      crates/celld/tests/fixtures/tcp_ownership.js
+  https://github.com/ryuzcorp/cello
+      crates/cello/tests/d1_concurrency_conformance.rs
+      (modified by Ryuz Corp.)
+
 Every version up to the tag `rust-final` is under the Apache License 2.0 as a
 whole.
 

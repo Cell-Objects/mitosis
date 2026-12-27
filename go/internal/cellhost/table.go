@@ -72,17 +72,18 @@ type cell struct {
 }
 
 type request struct {
-	app        string
-	generation uint64
-	id         uint64
-	cell       *cell
-	node       *conn.Node
-	op         uint64
-	unsent     bool
-	abort      option.Opt[actor.CancelReason]
-	leaving    bool
-	ends       []func(leaving bool)
-	holds      []func(context.Context) error
+	call     WorkerCall
+	chain    Chain
+	id       uint64
+	cell     *cell
+	node     *conn.Node
+	op       uint64
+	unsent   bool
+	abort    option.Opt[actor.CancelReason]
+	leaving  bool
+	answered bool
+	ends     []func(leaving bool)
+	holds    []func(context.Context) error
 }
 
 type release struct {

@@ -34,6 +34,7 @@ type LiveLoad struct {
 	Restoring          atomic.Uint64
 	RebalancePaused    atomic.Bool
 	Draining           atomic.Bool
+	NoCells            atomic.Bool
 	Containers         func() map[string]uint64 `optional:"the lease says that this node runs no containers: true until containers are served"`
 }
 
@@ -61,6 +62,7 @@ func (l *LiveLoad) Record(wallMs uint64) records.NodeLoad {
 		Restoring:             l.Restoring.Load(),
 		RebalancePaused:       option.Some(l.RebalancePaused.Load()),
 		Draining:              option.Some(l.Draining.Load()),
+		NoCells:               l.NoCells.Load(),
 	}
 	if l.OwnershipConfirmed.Load() {
 		load.OwnedCells = option.Some(uint(l.OwnedCells.Load()))

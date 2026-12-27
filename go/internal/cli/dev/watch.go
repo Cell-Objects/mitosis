@@ -64,15 +64,40 @@ func relevantProjectEvent(project string, event fsnotify.Event, ignored []patter
 	return event.Op&^fsnotify.Chmod != 0 && !ignoredProjectPath(project, event.Name, ignored)
 }
 
-type projectWatcher struct {
-	project string
-	ignored []pattern
-	notify  *fsnotify.Watcher
+type projectWatchers struct {
+	all     []*projectWatcher
 	changes chan struct{}
 	failed  chan error
 }
 
-func watchProject(project string, ignored []pattern) (*projectWatcher, error) {
+func watchProjects(projects []string, ignored []pattern) (*projectWatchers, error) {
+	w := &projectWatchers{changes: make(chan struct{}, 1), failed: make(chan error, len(projects))}
+	for _, project := range projects {
+		one, err := watchProject(project, ignored, w.changes, w.failed)
+		if err != nil {
+			w.Close()
+			return nil, err
+		}
+		w.all = append(w.all, one)
+	}
+	return w, nil
+}
+
+func (w *projectWatchers) Close() {
+	for _, one := range w.all {
+		_ = one.notify.Close()
+	}
+}
+
+type projectWatcher struct {
+	project string
+	ignored []pattern
+	notify  *fsnotify.Watcher
+	changes chan<- struct{}
+	failed  chan<- error
+}
+
+func watchProject(project string, ignored []pattern, changes chan<- struct{}, failed chan<- error) (*projectWatcher, error) {
 	notify, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, fmt.Errorf("create the project watcher: %w", err)
@@ -81,8 +106,8 @@ func watchProject(project string, ignored []pattern) (*projectWatcher, error) {
 		project: project,
 		ignored: ignored,
 		notify:  notify,
-		changes: make(chan struct{}, 1),
-		failed:  make(chan error, 1),
+		changes: changes,
+		failed:  failed,
 	}
 	if err := w.add(project, nil); err != nil {
 		_ = notify.Close()
@@ -91,8 +116,6 @@ func watchProject(project string, ignored []pattern) (*projectWatcher, error) {
 	go w.run()
 	return w, nil
 }
-
-func (w *projectWatcher) Close() { _ = w.notify.Close() }
 
 func (w *projectWatcher) run() {
 	for {

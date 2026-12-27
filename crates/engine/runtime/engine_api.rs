@@ -3,6 +3,7 @@
 // only: see LICENSE at the top of the repository. The other lines stay under the
 // licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
 
+use crate::host_channels::AskedSave; // SHIELD
 use crate::ws_registry::WorkerWebSocket;
 use anyhow::Result;
 use cellobjects_engine_logic::isolate::Refusal; // SHIELD
@@ -113,7 +114,7 @@ pub struct HttpResponse {
     pub stream: Option<HttpChunkStream>,
     pub headers: Vec<(String, String)>,
     pub websocket: Option<HttpResponseWebSocket>,
-    pub write_position: Option<u64>,
+    pub write_position: Option<AskedSave>, // SHIELD
     pub observed_position: Option<u64>,
 }
 
@@ -216,6 +217,18 @@ impl std::fmt::Display for CpuLimitExceeded { // SHIELD
 
 impl std::error::Error for CpuLimitExceeded {} // SHIELD
 
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct MemoryLimitExceeded(pub(crate) String); // SHIELD
+
+impl std::fmt::Display for MemoryLimitExceeded { // SHIELD
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MemoryLimitExceeded {} // SHIELD
+
 #[derive(Clone, Copy, Default)]
 pub struct Compat {
     pub delete_all_deletes_alarm: bool,
@@ -224,6 +237,7 @@ pub struct Compat {
     pub sqlite_vec: bool,
     pub websocket_standard_binary_type: bool,
     pub queue_json_messages: bool,
+    pub rpc_params_dup_stubs: bool, // SHIELD
 }
 
 #[derive(Clone)]
@@ -231,6 +245,24 @@ pub enum ModuleSource {
     Text(String),
     EsModule(String),
     Wasm(bytes::Bytes),
+    Json(String),
+    Data(bytes::Bytes), // SHIELD
+} // SHIELD
+
+impl ModuleSource { // SHIELD
+    pub fn content(&self) -> bytes::Bytes { // SHIELD
+        match self { // SHIELD
+            Self::Text(text) | Self::EsModule(text) | Self::Json(text) => bytes::Bytes::copy_from_slice(text.as_bytes()), // SHIELD
+            Self::Wasm(bytes) | Self::Data(bytes) => bytes.clone(), // SHIELD
+        }
+    }
+
+    pub fn size(&self) -> usize { // SHIELD
+        match self { // SHIELD
+            Self::Text(text) | Self::EsModule(text) | Self::Json(text) => text.len(), // SHIELD
+            Self::Wasm(bytes) | Self::Data(bytes) => bytes.len(), // SHIELD
+        }
+    }
 }
 
 pub struct WorkflowBinding {
@@ -266,7 +298,7 @@ pub struct WorkerConfigOptions {
 
 #[derive(Debug)]
 pub struct FailedInTurn {
-    pub(crate) write_position: Option<u64>,
+    pub(crate) write_position: Option<AskedSave>, // SHIELD
     pub(crate) observed_position: Option<u64>,
     source: anyhow::Error,
 }
@@ -286,7 +318,7 @@ impl std::error::Error for FailedInTurn {
 
 pub(crate) fn fail_in_turn_error(
     error: anyhow::Error,
-    positions: (Option<u64>, Option<u64>),
+    positions: (Option<AskedSave>, Option<u64>), // SHIELD
 ) -> anyhow::Error {
     let (write_position, observed_position) = positions;
     if write_position.is_none() && observed_position.is_none() {
@@ -300,25 +332,32 @@ pub(crate) fn fail_in_turn_error(
 }
 
 pub fn exceeded_cpu_limit(error: &anyhow::Error) -> bool { // SHIELD
-    let handlers = error // SHIELD
-        .downcast_ref::<FailedInTurn>()
-        .map_or(error, |failed| &failed.source); // SHIELD
-    handlers.is::<CpuLimitExceeded>() // SHIELD
-}
+    handlers_own(error).is::<CpuLimitExceeded>() // SHIELD
+} // SHIELD
 
-pub fn failed_write_position(error: &anyhow::Error) -> Option<u64> {
+pub fn exceeded_memory_limit(error: &anyhow::Error) -> bool { // SHIELD
+    handlers_own(error).is::<MemoryLimitExceeded>() // SHIELD
+} // SHIELD
+
+fn handlers_own(error: &anyhow::Error) -> &anyhow::Error { // SHIELD
     error
         .downcast_ref::<FailedInTurn>()
-        .and_then(|failed| failed.write_position)
+        .map_or(error, |failed| &failed.source) // SHIELD
+}
+
+pub fn failed_write_position(error: &anyhow::Error) -> Option<AskedSave> { // SHIELD
+    error
+        .downcast_ref::<FailedInTurn>()
+        .and_then(|failed| failed.write_position.clone()) // SHIELD
 }
 
 pub enum RequestBody {
     Bytes(bytes::Bytes),
-    Stream(u64),
-}
+    Stream(crate::http_streams::BodyRef), // SHIELD
+} // SHIELD
 
 impl RequestBody {
-    pub fn stream_id(&self) -> Option<u64> {
+    pub fn stream_id(&self) -> Option<crate::http_streams::BodyRef> { // SHIELD
         match self {
             Self::Bytes(_) => None,
             Self::Stream(id) => Some(*id),
@@ -409,17 +448,12 @@ pub(crate) const KV_NAMESPACE_KEY: &str = "cells:v1:kv:__KvNamespace";
 pub(crate) const QUEUE_NAMESPACE_KEY: &str = "cells:v1:queue:__Queue";
 
 fn shared_namespace_key(class_name: &str) -> Option<&'static str> {
-    match class_name {
-        crate::reserved::D1_CLASS => Some(D1_NAMESPACE_KEY), // SHIELD
-        crate::reserved::KV_CLASS => Some(KV_NAMESPACE_KEY), // SHIELD
-        crate::reserved::QUEUE_CLASS => Some(QUEUE_NAMESPACE_KEY), // SHIELD
-        _ => {
-            debug_assert!(
-                !crate::reserved::is_shared_reserved_class(class_name), // SHIELD
-                "a shared reserved class needs a fleet-wide namespace key: {class_name}"
-            );
-            None
-        }
+    use crate::reserved::RuntimeClass; // SHIELD
+    match RuntimeClass::named(class_name)? { // SHIELD
+        RuntimeClass::D1 => Some(D1_NAMESPACE_KEY), // SHIELD
+        RuntimeClass::Kv => Some(KV_NAMESPACE_KEY), // SHIELD
+        RuntimeClass::Queue => Some(QUEUE_NAMESPACE_KEY), // SHIELD
+        RuntimeClass::Workflow | RuntimeClass::Cron => None, // SHIELD
     }
 }
 
@@ -519,24 +553,23 @@ pub struct RuntimeFetch {
     pub method: String,
     pub body: RequestBody,
     pub headers: Vec<(String, String)>,
-    pub request_id: Option<RequestId>,
     pub order: Option<crate::js::CallOrder>,
 }
 
 pub struct RpcOutcome {
     pub data: RpcData,
-    pub write_position: Option<u64>,
+    pub write_position: Option<AskedSave>, // SHIELD
     pub observed_position: Option<u64>,
 }
 
 pub trait GatedAnswer {
-    fn write_position(&self) -> Option<u64>;
+    fn write_position(&self) -> Option<&AskedSave>; // SHIELD
     fn observed_position(&self) -> Option<u64>;
 }
 
 impl GatedAnswer for HttpResponse {
-    fn write_position(&self) -> Option<u64> {
-        self.write_position
+    fn write_position(&self) -> Option<&AskedSave> { // SHIELD
+        self.write_position.as_ref() // SHIELD
     }
 
     fn observed_position(&self) -> Option<u64> {
@@ -545,8 +578,8 @@ impl GatedAnswer for HttpResponse {
 }
 
 impl GatedAnswer for RpcOutcome {
-    fn write_position(&self) -> Option<u64> {
-        self.write_position
+    fn write_position(&self) -> Option<&AskedSave> { // SHIELD
+        self.write_position.as_ref() // SHIELD
     }
 
     fn observed_position(&self) -> Option<u64> {
@@ -555,8 +588,8 @@ impl GatedAnswer for RpcOutcome {
 }
 
 impl GatedAnswer for crate::ws_registry::WsDispatch { // SHIELD
-    fn write_position(&self) -> Option<u64> {
-        self.write_position
+    fn write_position(&self) -> Option<&AskedSave> { // SHIELD
+        self.write_position.as_ref() // SHIELD
     }
 
     fn observed_position(&self) -> Option<u64> {
@@ -564,21 +597,16 @@ impl GatedAnswer for crate::ws_registry::WsDispatch { // SHIELD
     }
 }
 
-pub fn failure_ticket(error: &anyhow::Error) -> Option<GateTicket> { // SHIELD
+pub fn failure_positions(error: &anyhow::Error) -> Option<(Option<&AskedSave>, Option<u64>)> { // SHIELD
     error
         .downcast_ref::<FailedInTurn>()
-        .map(|failed| GateTicket::response(failed.write_position, failed.observed_position)) // SHIELD
-}
+        .map(|failed| (failed.write_position.as_ref(), failed.observed_position)) // SHIELD
+} // SHIELD
 
-pub fn answer_ticket<T: GatedAnswer>(result: &Result<T>) -> Option<GateTicket> {
+pub fn answer_positions<T: GatedAnswer>(result: &Result<T>) -> Option<(Option<&AskedSave>, Option<u64>)> { // SHIELD
     match result {
-        Ok(answer) => Some(GateTicket::response(
-            answer.write_position(),
-            answer.observed_position(),
-        )),
-        Err(error) => error
-            .downcast_ref::<FailedInTurn>()
-            .map(|failed| GateTicket::response(failed.write_position, failed.observed_position)),
+        Ok(answer) => Some((answer.write_position(), answer.observed_position())), // SHIELD
+        Err(error) => failure_positions(error), // SHIELD
     }
 }
 
@@ -600,19 +628,6 @@ pub(crate) fn injected_swap_release_failure() -> Option<anyhow::Error> {
         .then(|| anyhow::anyhow!("injected generation swap release failure"))
 }
 
-pub(crate) fn facet_cell(root: &str, names: &[String]) -> String {
-    use sha2::Digest;
-    let mut cell = root.to_string();
-    for name in names {
-        let digest = sha2::Sha256::digest(name.as_bytes());
-        cell.push_str("/facets/");
-        for byte in &digest[..16] {
-            cell.push_str(&format!("{byte:02x}"));
-        }
-    }
-    cell
-}
-
 pub fn admission_wait() -> std::time::Duration {
     let ms = crate::env_vars::with_default("CELLOBJECTS_ADMISSION_WAIT_MS", 1000u64)
         .expect("validated CELLOBJECTS_ADMISSION_WAIT_MS");
@@ -631,8 +646,6 @@ pub fn alarm_run() -> Option<std::time::Duration> { // SHIELD
     ALARM_RUN.get().copied() // SHIELD
 } // SHIELD
 
-const DEFAULT_WORKER_NOT_READING: std::time::Duration = std::time::Duration::from_secs(120); // SHIELD
-
 static WORKER_NOT_READING: OnceLock<std::time::Duration> = OnceLock::new(); // SHIELD
 
 pub fn set_worker_not_reading(limit: std::time::Duration) { // SHIELD
@@ -640,10 +653,9 @@ pub fn set_worker_not_reading(limit: std::time::Duration) { // SHIELD
 } // SHIELD
 
 pub fn worker_not_reading() -> std::time::Duration { // SHIELD
-    WORKER_NOT_READING // SHIELD
+    *WORKER_NOT_READING // SHIELD
         .get() // SHIELD
-        .copied() // SHIELD
-        .unwrap_or(DEFAULT_WORKER_NOT_READING) // SHIELD
+        .expect("Init says how long a body waits for its next read") // SHIELD
 } // SHIELD
 
 pub fn set_default_cpu_limit_ms(limit_ms: Option<u32>) { // SHIELD
@@ -671,15 +683,16 @@ pub fn set_line_budgets( // SHIELD
     }); // SHIELD
 } // SHIELD
 
-pub fn caller_waits() -> Option<std::time::Duration> { // SHIELD
-    match LINE_BUDGETS.get() { // SHIELD
-        Some(budgets) => budgets.caller_waits, // SHIELD
-        None => Some(handler_budget()), // SHIELD
-    } // SHIELD
+fn line_budgets() -> &'static LineBudgets { // SHIELD
+    LINE_BUDGETS.get().expect("Init sets the line budgets") // SHIELD
 } // SHIELD
 
-pub fn nobody_waits() -> Option<std::time::Duration> { // SHIELD
-    LINE_BUDGETS.get().map(|budgets| budgets.nobody_waits) // SHIELD
+pub fn caller_waits() -> Option<std::time::Duration> { // SHIELD
+    line_budgets().caller_waits // SHIELD
+} // SHIELD
+
+pub fn nobody_waits() -> std::time::Duration { // SHIELD
+    line_budgets().nobody_waits // SHIELD
 }
 
 pub fn handler_budget() -> std::time::Duration {
@@ -703,23 +716,12 @@ pub fn operation_deadline_ms() -> anyhow::Result<u64> {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateTicket {
     pub channel: Channel,
-    pub position: Option<u64>,
+    pub save: Option<AskedSave>, // SHIELD
     pub observed: Option<u64>,
     pub epoch: Option<u64>,
-}
-
-impl GateTicket {
-    pub const fn response(position: Option<u64>, observed: Option<u64>) -> Self {
-        Self {
-            channel: Channel::Response,
-            position,
-            observed,
-            epoch: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

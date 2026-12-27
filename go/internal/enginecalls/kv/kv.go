@@ -23,13 +23,15 @@ func Register(host *cellhost.Host, store kvblob.Store, log *slog.Logger) {
 	}
 	host.HandleRequests(cellhost.KindKvBlob, cellhost.RequestFunc(func(ctx context.Context, r *cellhost.Request) {
 		ctx, span := traceBegin(ctx, r)
-		result, fault := serve(ctx, store, r)
+		result, value, fault := serve(ctx, store, r)
 		traceEnd(span, result, fault)
 		if fault != nil {
 			log.Debug("a KV blob call failed", "event", "kv_blob_failed", "cell", r.Cell(), logline.ErrorText(fault.GetKind().String()), "reason", fault.GetMessage())
 			result = &wire.KvBlobReply{Error: fault}
 		}
-		_ = r.Reply(&wire.ToEngine{Msg: &wire.ToEngine_KvBlobReply{KvBlobReply: result}})
+		if r.Reply(&wire.ToEngine{Msg: &wire.ToEngine_KvBlobReply{KvBlobReply: result}}, value.Uploads...) == nil {
+			value.Pump(context.Background(), nil, func(error) wire.StreamCode { return wire.StreamCode_STREAM_CODE_UPSTREAM })
+		}
 	}))
 }
 
@@ -49,11 +51,11 @@ func modeName(mode wire.KvBlobMode) (string, bool) {
 	return "", false
 }
 
-func fail(kind wire.ErrorKind, text string) (*wire.KvBlobReply, *wire.Error) {
-	return nil, &wire.Error{Kind: kind, Message: text}
+func fail(kind wire.ErrorKind, text string) (*wire.KvBlobReply, *body.Sending, *wire.Error) {
+	return nil, &body.Sending{}, &wire.Error{Kind: kind, Message: text}
 }
 
-func serve(ctx context.Context, store kvblob.Store, r *cellhost.Request) (*wire.KvBlobReply, *wire.Error) {
+func serve(ctx context.Context, store kvblob.Store, r *cellhost.Request) (*wire.KvBlobReply, *body.Sending, *wire.Error) {
 	call := r.Message.GetKvBlob()
 	if store == nil {
 		body.Refuse(r, call.GetValue())
@@ -78,35 +80,29 @@ func serve(ctx context.Context, store kvblob.Store, r *cellhost.Request) (*wire.
 			if errors.Is(err, body.ErrTooLarge) {
 				return fail(wire.ErrorKind_ERROR_KIND_INVALID_ARGUMENT, "the KV value is over the limit")
 			}
-			return nil, stopped(ctx, err)
+			return stopped(ctx, err)
 		}
 	}
 	reply, err := kvblob.Run(ctx, store, kvblob.Request{
 		Pass: gate.Ungated, Cell: r.Cell(), Epoch: r.Epoch(), JSON: request, Value: value,
 	})
 	if err != nil {
-		return nil, stopped(ctx, err)
+		return stopped(ctx, err)
 	}
 	if reply.Bytes == nil {
-		return &wire.KvBlobReply{Result: &wire.KvBlobReply_Json{Json: reply.JSON}}, nil
+		return &wire.KvBlobReply{Result: &wire.KvBlobReply_Json{Json: reply.JSON}}, &body.Sending{}, nil
 	}
-	sending, err := body.Open(r, body.Out{Bytes: reply.Bytes})
-	if err != nil {
-		return fail(wire.ErrorKind_ERROR_KIND_INTERNAL, err.Error())
-	}
-	if sending.Streams() {
-		go sending.Pump(context.Background(), nil, func(error) wire.StreamCode { return wire.StreamCode_STREAM_CODE_UPSTREAM })
-	}
-	return &wire.KvBlobReply{Result: &wire.KvBlobReply_Bytes{Bytes: sending.Body}}, nil
+	sending := body.Prepare(body.Out{Bytes: reply.Bytes})
+	return &wire.KvBlobReply{Result: &wire.KvBlobReply_Bytes{Bytes: sending.Body}}, sending, nil
 }
 
-func stopped(ctx context.Context, err error) *wire.Error {
+func stopped(ctx context.Context, err error) (*wire.KvBlobReply, *body.Sending, *wire.Error) {
 	if ctx.Err() != nil {
 		var withdrawn *conn.AbortedError
 		if errors.As(context.Cause(ctx), &withdrawn) {
-			return &wire.Error{Kind: wire.ErrorKind_ERROR_KIND_CANCELLED, Message: "the KV blob call was aborted"}
+			return fail(wire.ErrorKind_ERROR_KIND_CANCELLED, "the KV blob call was aborted")
 		}
-		return &wire.Error{Kind: wire.ErrorKind_ERROR_KIND_DISCONNECTED, Message: "the engine is gone"}
+		return fail(wire.ErrorKind_ERROR_KIND_DISCONNECTED, "the engine is gone")
 	}
-	return &wire.Error{Kind: wire.ErrorKind_ERROR_KIND_UPSTREAM, Message: err.Error()}
+	return fail(wire.ErrorKind_ERROR_KIND_UPSTREAM, err.Error())
 }

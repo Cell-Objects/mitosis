@@ -72,6 +72,11 @@ func (t *Table) set(id core.CellId, now Room) {
 }
 
 func (t *Table) write(id core.CellId, was keys, now Room) {
+	now.PassedOver = false
+	t.store(id, was, now)
+}
+
+func (t *Table) store(id core.CellId, was keys, now Room) {
 	if room, known := t.rooms.Get(id); known {
 		*room = now
 	} else {

@@ -9,12 +9,20 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/reply"
 )
 
 func IsUpgrade(header http.Header) bool {
 	return hasToken(header["Connection"], "upgrade") && hasToken(header["Upgrade"], "websocket")
+}
+
+func WantsSocket(header http.Header) bool {
+	return hasToken(header["Upgrade"], "websocket")
 }
 
 func hasToken(values []string, token string) bool {
@@ -28,21 +36,25 @@ func hasToken(values []string, token string) bool {
 	return false
 }
 
-func CheckHandshake(method string, header http.Header) (status int, err error) {
-	if method != http.MethodGet {
-		return http.StatusMethodNotAllowed, errors.New("a WebSocket handshake is a GET")
+func CheckHandshake(r *http.Request) (status int, refusal reply.Text) {
+	header := r.Header
+	if r.Method != http.MethodGet {
+		return http.StatusMethodNotAllowed, reply.Fixed("ws upgrade: a WebSocket handshake is a GET")
+	}
+	if r.ContentLength != 0 {
+		return http.StatusBadRequest, reply.Fixed("ws upgrade: a WebSocket handshake has no body")
 	}
 	if !hasToken(header["Sec-Websocket-Version"], "13") {
-		return http.StatusBadRequest, errors.New("Sec-Websocket-Version must be 13")
+		return http.StatusBadRequest, reply.Fixed("ws upgrade: Sec-Websocket-Version must be 13")
 	}
 	if len(header["Sec-Websocket-Key"]) == 0 {
-		return http.StatusBadRequest, errors.New("Sec-WebSocket-Key header is missing")
+		return http.StatusBadRequest, reply.Fixed("ws upgrade: Sec-WebSocket-Key header is missing")
 	}
 	key, err := base64.StdEncoding.DecodeString(header.Get("Sec-Websocket-Key"))
 	if err != nil || len(key) != 16 {
-		return http.StatusBadRequest, errors.New("Sec-WebSocket-Key header is malformed")
+		return http.StatusBadRequest, reply.Fixed("ws upgrade: Sec-WebSocket-Key header is malformed")
 	}
-	return 0, nil
+	return 0, reply.Text{}
 }
 
 func ForwardsHeader(name string) bool {
@@ -57,6 +69,13 @@ func ForwardsHeader(name string) bool {
 type Conn struct {
 	net.Conn
 	ws *websocket.Conn
+}
+
+func (c *Conn) resting() time.Duration {
+	if watched, ok := c.Conn.(interface{ Resting() time.Duration }); ok {
+		return watched.Resting()
+	}
+	return 0
 }
 
 var upgrader = websocket.Upgrader{
@@ -112,11 +131,14 @@ func (w *streamWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return w.conn, bufio.NewReadWriter(empty, bufio.NewWriter(w.conn)), nil
 }
 
+const piece = 64 << 10
+
 type headless struct {
 	net.Conn
-	mu   sync.Mutex
-	seen []byte
-	done bool
+	waits atomic.Pointer[time.Time]
+	mu    sync.Mutex
+	seen  []byte
+	done  bool
 }
 
 var headEnd = []byte("\r\n\r\n")
@@ -125,7 +147,7 @@ func (c *headless) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	if c.done {
 		c.mu.Unlock()
-		return c.Conn.Write(p)
+		return c.pass(p)
 	}
 	c.seen = append(c.seen, p...)
 	end := bytes.Index(c.seen, headEnd)
@@ -138,11 +160,30 @@ func (c *headless) Write(p []byte) (int, error) {
 	c.seen, c.done = nil, true
 	c.mu.Unlock()
 	if len(rest) > 0 {
-		if _, err := c.Conn.Write(rest); err != nil {
+		if _, err := c.pass(rest); err != nil {
 			return 0, err
 		}
 	}
 	return len(p), nil
+}
+
+func (c *headless) pass(p []byte) (written int, err error) {
+	defer c.waits.Store(nil)
+	for {
+		began := time.Now()
+		c.waits.Store(&began)
+		n, err := c.Conn.Write(p[written:min(len(p), written+piece)])
+		if written += n; err != nil || written == len(p) {
+			return written, err
+		}
+	}
+}
+
+func (c *headless) Resting() time.Duration {
+	if began := c.waits.Load(); began != nil {
+		return time.Since(*began)
+	}
+	return 0
 }
 
 func (c *headless) CloseWrite() error {

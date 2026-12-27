@@ -15,7 +15,7 @@ pub use crate::engine_api::RuntimeFetch;
 pub use crate::engine_api::RuntimeOptions;
 use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +50,17 @@ pub struct RequestCancellationLifetime {
     run_ended: AtomicBool, // SHIELD
     begins: tokio::sync::watch::Sender<bool>, // SHIELD
     socket: Mutex<SocketLife>, // SHIELD
+    loader: Option<Arc<RequestCancellationLifetime>>, // SHIELD
+    loaded: Mutex<Vec<Arc<RequestCancellationLifetime>>>, // SHIELD
+} // SHIELD
+
+static LIFETIMES: Mutex<BTreeMap<js::RequestId, std::sync::Weak<RequestCancellationLifetime>>> = // SHIELD
+    Mutex::new(BTreeMap::new()); // SHIELD
+
+impl Drop for RequestCancellationLifetime { // SHIELD
+    fn drop(&mut self) {
+        LIFETIMES.lock().expect("lifetimes poisoned").remove(&self.request_id); // SHIELD
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -66,7 +77,33 @@ impl RequestCancellationLifetime {
     }
 
     fn from_request_id(request_id: js::RequestId) -> Arc<Self> {
-        Arc::new(Self {
+        Self::new(request_id, None) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn of_loaded_code(request: Option<js::RequestId>) -> Arc<Self> { // SHIELD
+        let loader = request.and_then(Self::named); // SHIELD
+        let event = Self::new(js::next_request_id(), loader.clone()); // SHIELD
+        if let Some(loader) = loader { // SHIELD
+            loader.loaded.lock().expect("loaded events poisoned").push(event.clone()); // SHIELD
+            if loader.is_stopping() { // SHIELD
+                event.publish_abort_for_shutdown(); // SHIELD
+            } // SHIELD
+        } // SHIELD
+        event // SHIELD
+    } // SHIELD
+
+    #[doc(hidden)]
+    pub fn named(request_id: js::RequestId) -> Option<Arc<Self>> { // SHIELD
+        LIFETIMES.lock().expect("lifetimes poisoned").get(&request_id)?.upgrade() // SHIELD
+    }
+
+    #[doc(hidden)]
+    pub fn loader(&self) -> Option<js::RequestId> { // SHIELD
+        Some(self.loader.as_ref()?.request_id) // SHIELD
+    } // SHIELD
+
+    fn new(request_id: js::RequestId, loader: Option<Arc<Self>>) -> Arc<Self> { // SHIELD
+        let lifetime = Arc::new(Self { // SHIELD
             request_id,
             finished: Mutex::new(false),
             retirement: tokio::sync::Notify::new(), // SHIELD
@@ -77,7 +114,14 @@ impl RequestCancellationLifetime {
             run_ended: AtomicBool::new(false), // SHIELD
             begins: tokio::sync::watch::Sender::new(false), // SHIELD
             socket: Mutex::new(SocketLife::None), // SHIELD
-        })
+            loader, // SHIELD
+            loaded: Mutex::default(), // SHIELD
+        }); // SHIELD
+        LIFETIMES // SHIELD
+            .lock() // SHIELD
+            .expect("lifetimes poisoned") // SHIELD
+            .insert(request_id, Arc::downgrade(&lifetime)); // SHIELD
+        lifetime
     }
 
     #[doc(hidden)]
@@ -95,16 +139,20 @@ impl RequestCancellationLifetime {
 
     #[doc(hidden)]
     pub async fn retired(&self) { // SHIELD
-        let mut retirement = std::pin::pin!(self.retirement.notified()); // SHIELD
-        retirement.as_mut().enable(); // SHIELD
-        if !*self // SHIELD
-            .finished
-            .lock()
-            .expect("request cancellation lifetime poisoned")
-        {
+        loop { // SHIELD
+            let mut retirement = std::pin::pin!(self.retirement.notified()); // SHIELD
+            retirement.as_mut().enable(); // SHIELD
+            let finished = *self // SHIELD
+                .finished
+                .lock()
+                .expect("request cancellation lifetime poisoned");
+            if finished && self.loaded.lock().expect("loaded events poisoned").is_empty() { // SHIELD
+                return; // SHIELD
+            } // SHIELD
             retirement.await; // SHIELD
         }
     }
+
 
     #[doc(hidden)]
     pub fn request_id(&self) -> js::RequestId {
@@ -166,12 +214,27 @@ impl RequestCancellationLifetime {
             self.stopped.notify_waiters(); // SHIELD
             js::abort_request_for_shutdown(self.request_id); // SHIELD
             js::stop_event_soon(self.request_id); // SHIELD
+        } // SHIELD
+        drop(finished); // SHIELD
+        self.stop_loaded_code(); // SHIELD
+    } // SHIELD
+
+    fn stop_loaded_code(&self) { // SHIELD
+        let loaded = self.loaded.lock().expect("loaded events poisoned").clone(); // SHIELD
+        for event in loaded { // SHIELD
+            event.publish_abort_for_shutdown(); // SHIELD
         }
     }
 
     #[doc(hidden)]
     pub fn run_was_ended(&self) -> bool { // SHIELD
         self.run_ended.load(Ordering::Acquire) // SHIELD
+    } // SHIELD
+
+    fn end_run(&self) { // SHIELD
+        if !self.run_ended.swap(true, Ordering::AcqRel) { // SHIELD
+            self.stop_loaded_code(); // SHIELD
+        }
     }
 
     #[doc(hidden)]
@@ -179,7 +242,7 @@ impl RequestCancellationLifetime {
         let _ = self.begins.subscribe().wait_for(|begun| *begun).await; // SHIELD
     } // SHIELD
 
-    fn is_stopping(&self) -> bool { // SHIELD
+    pub(crate) fn is_stopping(&self) -> bool { // SHIELD
         self.stopping.load(Ordering::Acquire) // SHIELD
     } // SHIELD
 
@@ -199,15 +262,24 @@ impl RequestCancellationLifetime {
         js::clear_request_cancellation(self.request_id);
         *finished = true;
         self.retirement.notify_waiters(); // SHIELD
+        if let Some(loader) = &self.loader { // SHIELD
+            let mut loaded = loader.loaded.lock().expect("loaded events poisoned"); // SHIELD
+            loaded.retain(|event| event.request_id != self.request_id); // SHIELD
+            loader.retirement.notify_waiters(); // SHIELD
+        }
     }
 
-    pub(crate) fn drive_fetch_job(
+    #[doc(hidden)]
+    pub fn drive_job( // SHIELD
         self: Arc<Self>,
         slot: Arc<crate::pool::Slot>,
         mut job: crate::WorkerJob,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        if let crate::WorkerJob::Fetch { request_id, .. } = &mut job {
-            *request_id = Some(self.request_id);
+        match &mut job { // SHIELD
+            crate::WorkerJob::Fetch { request_id: id, .. } | crate::WorkerJob::Rpc { host_request: id, .. } => { // SHIELD
+                *id = Some(self.request_id); // SHIELD
+            } // SHIELD
+            crate::WorkerJob::Queue { .. } => {} // SHIELD
         }
         let job = StatelessWorkerJob {
             job,
@@ -250,17 +322,6 @@ impl StatelessWorkerJob {
             },
             cancellation,
         }
-    }
-
-    fn driver_owned(job: crate::WorkerJob) -> Self {
-        let lifetime = match &job {
-            crate::WorkerJob::Fetch { request_id, .. } => {
-                request_id.map(RequestCancellationLifetime::from_request_id)
-            }
-            crate::WorkerJob::Rpc { .. } | crate::WorkerJob::Queue { .. } => None,
-        };
-        let cancellation = RequestCancellationGuard::new(lifetime);
-        Self { job, cancellation }
     }
 }
 
@@ -477,29 +538,11 @@ pub(crate) fn init_engine() {
 }
 
 pub(crate) fn cell_pool(config: Arc<WorkerConfig>) -> Arc<crate::pool::Pool> {
-    Arc::new(crate::pool::Pool::new(
+    Arc::new(crate::pool::Pool::of_cells( // SHIELD
         pool_limits(),
         admission_wait(),
-        Box::new(move || load_cell_isolate(config.clone())),
+        Arc::new(move || load_cell_isolate(config.clone())), // SHIELD
     ))
-}
-
-pub(crate) async fn receive_service_fetch_response(
-    response: impl std::future::Future<Output = anyhow::Result<HttpResponse>>,
-    cancellation: Arc<RequestCancellationLifetime>,
-    cancel: Option<tokio::sync::oneshot::Receiver<crate::host_channels::Withdrawal>>, // SHIELD
-) -> anyhow::Result<HttpResponse> {
-    match cancel {
-        Some(mut cancel) => crate::asyncrt::select_biased! {
-            "a completed service response wins a tie with an external disconnect";
-            response = response => response,
-            _ = &mut cancel => {
-                cancellation.publish_abort();
-                Err(anyhow!("service-binding caller disconnected"))
-            }
-        },
-        None => response.await,
-    }
 }
 
 impl RuntimeManager {
@@ -615,7 +658,7 @@ impl RuntimeManager {
             })
             .await
             .with_context(|| format!("release {cell} from its isolate for a generation swap"))?;
-            crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Swap).await;
+            crate::js::release_root_facets(cell, crate::js::facet_proofs::Left::ForAWhile).await; // SHIELD
             tracing::info!(
                 event = "generation_swap_out",
                 scope = %cell,
@@ -730,31 +773,17 @@ type PendingOp = std::pin::Pin<
     Box<dyn std::future::Future<Output = (u64, Result<asyncrt::OpOut, String>)> + Send>,
 >;
 
-type Ops = futures_util::stream::FuturesUnordered<PendingOp>;
+type Ops = futures_util::stream::FuturesUnordered<crate::pool::Turnless<PendingOp>>; // SHIELD
 
 fn adopt(ops: &mut Ops, started: Vec<js::Op>) {
     for (id, future) in started {
-        ops.push(Box::pin(async move { (id, future.await) }));
+        ops.push(crate::pool::Turnless(Box::pin(async move { (id, future.await) }))); // SHIELD
     }
 }
 
 fn abort_ops(ops: &mut Ops, entry: &mut js::InFlight) {
     ops.clear();
     entry.abandon();
-}
-
-#[doc(hidden)]
-pub fn drive(
-    slot: Arc<crate::pool::Slot>,
-    job: crate::WorkerJob,
-    telemetry: Option<(Arc<str>, Arc<str>)>,
-) -> impl std::future::Future<Output = ()> + Send + 'static {
-    drive_affiliated(
-        slot.affiliate(),
-        StatelessWorkerJob::driver_owned(job),
-        telemetry,
-        None,
-    )
 }
 
 fn drive_affiliated(
@@ -768,7 +797,7 @@ fn drive_affiliated(
         job.cancellation.lifetime().cloned(), // SHIELD
         affiliation.slot().app_waits(), // SHIELD
     ) // SHIELD
-    .in_isolate(&job.job, affiliation.slot()); // SHIELD
+    .in_isolate(affiliation.slot()); // SHIELD
     drive_affiliated_with_limit(affiliation, job, telemetry, limit, pool) // SHIELD
 } // SHIELD
 
@@ -823,16 +852,27 @@ async fn drive_worker(
     }; // SHIELD
     let mut ops = Ops::new();
 
-    let mut job = Some(job); // SHIELD
+    let came = Instant::now(); // SHIELD
+    let mut pending = Some(job);
     let mut anywhere = pool.is_none(); // SHIELD
     let (begun, started) = loop { // SHIELD
         let slot = affiliation.slot().clone();
+        let mut renewal = None; // SHIELD
         let turn = slot.turn_worker(caller, "worker_entry", None, |worker| { // SHIELD
-            (anywhere || !slot.is_condemned()) // SHIELD
-                .then(|| worker.turn_begin(job.take().expect("the first turn runs once"))) // SHIELD
+            renewal = worker.is_given_up().then(|| slot.renewal()).flatten(); // SHIELD
+            (renewal.is_none() && (anywhere || !slot.is_condemned())) // SHIELD
+                .then(|| worker.turn_begin(pending.take().expect("the first turn runs once"))) // SHIELD
         }); // SHIELD
         let Some(pool) = &pool else { // SHIELD
-            break turn.await.expect("begins anywhere"); // SHIELD
+            if let Some(begun) = turn.await { // SHIELD
+                break begun; // SHIELD
+            } // SHIELD
+            let renewal = renewal.expect("it begins anywhere else"); // SHIELD
+            if let Err(error) = limit.waits_for(came, renewal).await { // SHIELD
+                pending.take().expect("it did not begin").fail(error); // SHIELD
+                return; // SHIELD
+            } // SHIELD
+            continue; // SHIELD
         };
         crate::asyncrt::select_biased! {
             "a turn that came is the first turn, whatever else there is"; // SHIELD
@@ -844,7 +884,6 @@ async fn drive_worker(
         } // SHIELD
         limit.moved_to(affiliation.slot()); // SHIELD
     }; // SHIELD
-    drop(pool); // SHIELD
     let slot = affiliation.slot(); // SHIELD
     slot.ring_turned(); // SHIELD
     let Some(mut entry) = begun else {
@@ -893,10 +932,13 @@ async fn drive_worker(
                 .await; // SHIELD
                 Vec::new()
             }
-            Wake::Idle if entry.awaits_queue_run() => { // SHIELD
+            Wake::Idle | Wake::Hung if entry.awaits_queue_run() => { // SHIELD
+                let hangs = matches!(woke, Wake::Hung); // SHIELD
                 let why = js::WAITS_ON_NOTHING.to_string(); // SHIELD
                 slot.turn_worker(caller, "worker_lifecycle", None, |worker| { // SHIELD
-                    worker.turn_cut_queue(&mut entry, why) // SHIELD
+                    if !hangs || !entry.io_context().has_handed_ops() { // SHIELD
+                        worker.turn_cut_queue(&mut entry, why) // SHIELD
+                    } // SHIELD
                 }) // SHIELD
                 .await; // SHIELD
                 Vec::new() // SHIELD
@@ -925,7 +967,7 @@ async fn drive_worker(
                     .await // SHIELD
                 { // SHIELD
                     limit.watched = true; // SHIELD
-                } else { // SHIELD
+                } else if !entry.io_context().has_handed_ops() { // SHIELD
                     entry.hung(); // SHIELD
                 } // SHIELD
                 Vec::new()
@@ -963,6 +1005,13 @@ async fn drive_worker(
             adopt(&mut ops, started);
         } else {
             drop(started);
+            if entry.takes_operations() { // SHIELD
+                slot.turn_worker(caller, "worker_lifecycle", None, |worker| { // SHIELD
+                    worker.turn_leave(&mut entry) // SHIELD
+                }) // SHIELD
+                .await; // SHIELD
+                slot.ring_turned(); // SHIELD
+            } // SHIELD
             abort_ops(&mut ops, &mut entry);
         }
         after_turn(slot, &entry); // SHIELD
@@ -980,18 +1029,30 @@ fn lower(app: Option<Duration>, engine: Option<Duration>) -> Option<Duration> { 
     } // SHIELD
 } // SHIELD
 
+pub(crate) fn nobody_waits(app: crate::AppWaits) -> Duration { // SHIELD
+    let engine = crate::engine_api::nobody_waits(); // SHIELD
+    app.nobody_waits.map_or(engine, |app| app.min(engine)) // SHIELD
+} // SHIELD
+
 const UNLIMITED_WAIT: Duration = Duration::from_secs(3600); // SHIELD
+
+const ANSWERED_NAP: Duration = Duration::from_secs(10); // SHIELD
+
+const READING_NAP: Duration = Duration::from_secs(1); // SHIELD
 
 pub(crate) struct Limit { // SHIELD
     answer: Option<Duration>, // SHIELD
     nobody_waits: Option<Duration>, // SHIELD
     caller: Option<Arc<RequestCancellationLifetime>>, // SHIELD
     background: bool, // SHIELD
+    whole_answer: bool, // SHIELD
     answered: Option<Instant>, // SHIELD
+    place: Option<CellRequestPermit>, // SHIELD
     isolate: Option<Arc<crate::pool::Slot>>, // SHIELD
     home: Option<Arc<crate::pool::Slot>>, // SHIELD
     nap: Duration, // SHIELD
     watched: bool, // SHIELD
+    visitor: js::Visitor, // SHIELD
 } // SHIELD
 
 impl Limit { // SHIELD
@@ -1001,11 +1062,14 @@ impl Limit { // SHIELD
             nobody_waits: None, // SHIELD
             caller: None, // SHIELD
             background: false, // SHIELD
+            whole_answer: false, // SHIELD
             answered: None, // SHIELD
+            place: None, // SHIELD
             isolate: None,
             home: None,
             nap: CANCELLATION_TICK, // SHIELD
             watched: false, // SHIELD
+            visitor: js::Visitor::NONE, // SHIELD
         } // SHIELD
     } // SHIELD
 
@@ -1015,14 +1079,17 @@ impl Limit { // SHIELD
     ) -> Self { // SHIELD
         Self { // SHIELD
             answer: lower(app.caller_waits, crate::engine_api::caller_waits()), // SHIELD
-            nobody_waits: lower(app.nobody_waits, crate::engine_api::nobody_waits()), // SHIELD
+            nobody_waits: Some(nobody_waits(app)), // SHIELD
             caller, // SHIELD
             background: false, // SHIELD
+            whole_answer: false, // SHIELD
             answered: None, // SHIELD
+            place: None, // SHIELD
             isolate: None,
             home: None,
             nap: CANCELLATION_TICK, // SHIELD
             watched: false, // SHIELD
+            visitor: js::Visitor::NONE, // SHIELD
         } // SHIELD
     } // SHIELD
 
@@ -1048,18 +1115,14 @@ impl Limit { // SHIELD
             } // SHIELD
             crate::WorkerJob::Queue { .. } => Self::no_caller(), // SHIELD
         }; // SHIELD
-        limit.nobody_waits = lower(app.nobody_waits, crate::engine_api::nobody_waits()); // SHIELD
+        limit.nobody_waits = Some(nobody_waits(app)); // SHIELD
         limit.background = true; // SHIELD
+        limit.whole_answer = matches!(job, crate::WorkerJob::Rpc { .. }); // SHIELD
         limit // SHIELD
     } // SHIELD
 
-    fn in_isolate(mut self, job: &crate::WorkerJob, isolate: &Arc<crate::pool::Slot>) -> Self { // SHIELD
-        if matches!( // SHIELD
-            job, // SHIELD
-            crate::WorkerJob::Fetch { .. } | crate::WorkerJob::Rpc { .. } // SHIELD
-        ) { // SHIELD
-            self.isolate = Some(isolate.clone()); // SHIELD
-        } // SHIELD
+    fn in_isolate(mut self, isolate: &Arc<crate::pool::Slot>) -> Self { // SHIELD
+        self.isolate = Some(isolate.clone()); // SHIELD
         self.home = Some(isolate.clone()); // SHIELD
         self // SHIELD
     } // SHIELD
@@ -1074,12 +1137,12 @@ impl Limit { // SHIELD
         self.home = Some(slot.clone()); // SHIELD
     } // SHIELD
 
+    fn nobody_else(&self) -> bool { // SHIELD
+        self.isolate.as_ref().is_none_or(|isolate| isolate.alone()) // SHIELD
+    } // SHIELD
+
     fn hangs(&self, entry: &js::InFlight) -> bool { // SHIELD
-        !self.watched // SHIELD
-            && self // SHIELD
-                .isolate // SHIELD
-                .as_ref() // SHIELD
-                .is_some_and(|isolate| isolate.alone() && !entry.has_pending_events()) // SHIELD
+        !self.watched && self.isolate.is_some() && self.nobody_else() && !entry.has_pending_events() // SHIELD
     } // SHIELD
 
     fn idle_nap(&mut self) -> Duration { // SHIELD
@@ -1109,12 +1172,12 @@ impl Limit { // SHIELD
         self.nap = CANCELLATION_TICK; // SHIELD
     } // SHIELD
 
-    fn caller_left(&self) -> Option<Instant> { // SHIELD
-        self.caller.as_ref()?.caller_left() // SHIELD
+    fn visitor_left(&self, entry: &js::InFlight) -> bool { // SHIELD
+        self.visitor.has_left() && !entry.answered() && !entry.hangup_held_back() // SHIELD
     } // SHIELD
 
     fn unwaited_at(&self) -> Option<Instant> { // SHIELD
-        self.caller_left()?.checked_add(self.nobody_waits?) // SHIELD
+        self.caller.as_ref()?.unwaited_since()?.checked_add(self.nobody_waits?) // SHIELD
     } // SHIELD
 
     fn deadline(&self, started: Instant) -> Option<Instant> { // SHIELD
@@ -1125,12 +1188,26 @@ impl Limit { // SHIELD
         } // SHIELD
     } // SHIELD
 
+    async fn waits_for(&self, came: Instant, renewal: crate::pool::Renewal) -> anyhow::Result<()> { // SHIELD
+        let mut look = tokio::time::interval(CANCELLATION_TICK); // SHIELD
+        loop {
+            crate::asyncrt::select_biased! {
+                "an isolate that is there counts, also when the time is up"; // SHIELD
+                renewed = renewal.clone() => return renewed.map_err(|error| anyhow!(error)), // SHIELD
+                _ = look.tick() => {} // SHIELD
+            } // SHIELD
+            if self.deadline(came).is_some_and(|deadline| Instant::now() >= deadline) { // SHIELD
+                return Err(anyhow!(self.why_expired(came))); // SHIELD
+            } // SHIELD
+        } // SHIELD
+    } // SHIELD
+
     fn watches_caller(&self) -> bool { // SHIELD
         self.nobody_waits.is_some() // SHIELD
             && self // SHIELD
                 .caller // SHIELD
                 .as_ref() // SHIELD
-                .is_some_and(|caller| caller.caller_left().is_none()) // SHIELD
+                .is_some_and(|caller| caller.unwaited_since().is_none()) // SHIELD
     } // SHIELD
 
     fn why_expired(&self, started: Instant) -> String { // SHIELD
@@ -1150,7 +1227,12 @@ impl Limit { // SHIELD
             return None; // SHIELD
         } // SHIELD
         let since = match &self.caller { // SHIELD
-            Some(caller) => caller.unwaited_since()?, // SHIELD
+            Some(caller) => { // SHIELD
+                if self.whole_answer { // SHIELD
+                    caller.body_delivered(); // SHIELD
+                } // SHIELD
+                caller.unwaited_since()? // SHIELD
+            } // SHIELD
             None => answered, // SHIELD
         }; // SHIELD
         Some( // SHIELD
@@ -1158,6 +1240,10 @@ impl Limit { // SHIELD
                 .checked_add(rest)? // SHIELD
                 .saturating_duration_since(Instant::now()), // SHIELD
         ) // SHIELD
+    } // SHIELD
+
+    fn background_may_start(&self, entry: &js::InFlight) -> bool { // SHIELD
+        self.background && self.nobody_waits.is_some() && entry.has_background() // SHIELD
     } // SHIELD
 
     fn why_unwaited(&self) -> String { // SHIELD
@@ -1200,11 +1286,16 @@ async fn wake_with_cross_entry_gate(
     limit: &mut Limit, // SHIELD
 ) -> Wake {
     let wait = entry.prepare_cross_entry_gate_wait();
-    match wait
+    let woke = wait // SHIELD
         .wait(wake(ops, entry, limit), |wake| matches!(wake, Wake::Idle)) // SHIELD
-        .await
-    {
+        .await; // SHIELD
+    match woke { // SHIELD
         js::input_gate_lifecycle::WaitOutcome::StateChanged => Wake::CrossEntryGateChanged,
+        js::input_gate_lifecycle::WaitOutcome::Ordinary(Wake::Op(op, Err(why))) // SHIELD
+            if js::shutdown_cancellation_pending(entry.request_id()) => // SHIELD
+        { // SHIELD
+            take_cancellation_wake(entry.request_id()).unwrap_or(Wake::Op(op, Err(why))) // SHIELD
+        } // SHIELD
         js::input_gate_lifecycle::WaitOutcome::Ordinary(wake) => wake,
     }
 }
@@ -1215,15 +1306,27 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, limit: &mut Limit) -> Wak
         if entry.cut_while_it_waited() { // SHIELD
             return Wake::Cut; // SHIELD
         } // SHIELD
-        if !entry.has_refed_ops() && entry.has_pending_events() {
+        if entry.is_left_over() { // SHIELD
+            return Wake::CrossEntryGateChanged; // SHIELD
+        } // SHIELD
+        let answered = entry.is_answered_elsewhere(); // SHIELD
+        if answered && !entry.held_back() { // SHIELD
+            return Wake::Poll;
+        }
+        if limit.visitor_left(entry) { // SHIELD
+            return Wake::Cancelled { shutdown: false }; // SHIELD
+        } // SHIELD
+        if !entry.has_refed_ops() && entry.has_pending_events() && limit.nobody_else() { // SHIELD
             return Wake::PendingEventIdle;
         }
         let Some(left) = entry.remaining(limit.deadline(entry.started())) else { // SHIELD
+            limit.place = None; // SHIELD
             let request_id = entry.request_id();
             let unwaited = limit.background_left(entry); // SHIELD
             if unwaited == Some(Duration::ZERO) { // SHIELD
                 return Wake::Unwaited; // SHIELD
-            }
+            } // SHIELD
+            let unwaited = if answered { Some(CANCELLATION_TICK) } else { unwaited }; // SHIELD
             let Some(request_id) = request_id else {
                 let context = entry.io_context();
                 let waiting = async { // SHIELD
@@ -1246,6 +1349,7 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, limit: &mut Limit) -> Wak
                     None => continue,
                 }
             };
+            let news = js::abort_news(); // SHIELD
             if js::cancellation_pending() { // SHIELD
                 if let Some(cancelled) = take_cancellation_wake(Some(request_id)) {
                     if matches!(cancelled, Wake::Cancelled { shutdown: true }) {
@@ -1253,26 +1357,28 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, limit: &mut Limit) -> Wak
                     }
                 }
             }
-            let next = if ops.is_empty() {
-                asyncrt::sleep(CANCELLATION_TICK).await;
-                None
-            } else {
-                asyncrt::select_biased! {
-                    "completed waitUntil work wins a tie with periodic lifecycle cancellation sampling";
-                    result = ops.next() => Some(match result {
+            let nap = match unwaited { // SHIELD
+                Some(left) => left.min(ANSWERED_NAP), // SHIELD
+                None if limit.background_may_start(entry) => READING_NAP, // SHIELD
+                None => ANSWERED_NAP, // SHIELD
+            }; // SHIELD
+            let context = entry.io_context();
+            asyncrt::select_biased! {
+                "completed waitUntil work wins a tie with a look for what else moves the event"; // SHIELD
+                result = ops.next(), if !ops.is_empty() => { // SHIELD
+                    return match result { // SHIELD
                         Some((op, result)) => Wake::Op(op, result),
                         None => Wake::Idle,
-                    }),
-                    _ = asyncrt::sleep(CANCELLATION_TICK) => None,
-                }
-            };
-            if let Some(next) = next {
-                return next;
+                    };
+                },
+                _ = context.handed_ready() => {},
+                _ = news => {},
+                _ = asyncrt::sleep(nap) => {}, // SHIELD
             }
             continue;
         };
         let only_unrefed = !ops.is_empty() && !entry.has_refed_ops();
-        let ticks = entry.cancellable() || only_unrefed || limit.watches_caller(); // SHIELD
+        let ticks = answered || entry.cancellable() || only_unrefed || limit.watches_caller() || limit.visitor.has_left(); // SHIELD
         let capped = match left { // SHIELD
             Some(left) if ticks => left.min(CANCELLATION_TICK), // SHIELD
             Some(left) => left, // SHIELD
@@ -1280,20 +1386,28 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, limit: &mut Limit) -> Wak
             None => UNLIMITED_WAIT, // SHIELD
         };
         let context = entry.io_context();
-        if ops.is_empty() {
+        if ops.is_empty() || entry.only_facets_run() { // SHIELD
             if left == Some(Duration::ZERO) { // SHIELD
-                return Wake::Idle;
-            }
+                return if ops.is_empty() { Wake::Idle } else { Wake::Expired }; // SHIELD
+            } // SHIELD
             if limit.hangs(entry) { // SHIELD
                 return Wake::Hung; // SHIELD
             } // SHIELD
             let nap = limit.idle_nap(); // SHIELD
+            let left_op = async { // SHIELD
+                match ops.next().await { // SHIELD
+                    Some(done) => done, // SHIELD
+                    None => std::future::pending().await,
+                }
+            };
             asyncrt::select_biased! {
                 "an op another turn hands over wins a tie with the cancellation tick";
                 _ = context.handed_ready() => {},
+                (op, result) = left_op => return Wake::Op(op, result), // SHIELD
                 _ = limit.isolate_left() => {}, // SHIELD
                 _ = limit.turn_ended() => {}, // SHIELD
                 _ = js::request_news() => {}, // SHIELD
+                _ = limit.visitor.leaves() => {}, // SHIELD
                 _ = tokio::time::sleep(left.map_or(nap, |left| left.min(nap))) => {}, // SHIELD
             }
             if let Some(cancelled) = take_hangup_wake(entry) { // SHIELD
@@ -1307,6 +1421,7 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, limit: &mut Limit) -> Wak
                 "an operation result wins a tie with an op another turn hands over";
                 result = ops.next() => Some(result),
                 _ = context.handed_ready() => None,
+                _ = limit.visitor.leaves() => None, // SHIELD
             }
         })
         .await;
@@ -1410,10 +1525,10 @@ impl StatelessRuntime {
             move || { // SHIELD
                 let mut worker = Worker::load_config(config.clone())?; // SHIELD
                 if starts.load(Ordering::Relaxed) && worker.start_app()? { // SHIELD
-                    worker.settle_heap();
-                }
-                Ok(worker)
-            }
+                    worker.settle_started_heap()?; // SHIELD
+                } // SHIELD
+                Ok(worker) // SHIELD
+            } // SHIELD
         };
         let mut limits = pool_limits();
         limits.min_live = 1;
@@ -1423,10 +1538,11 @@ impl StatelessRuntime {
         let isolates = Arc::new(crate::pool::Pool::new(
             limits,
             admission_wait(),
-            Box::new(build),
-        ));
+            Arc::new(build), // SHIELD
+        )); // SHIELD
         let mut warm = isolates.warm(); // SHIELD
-        if let (Err(failure), true) = (&warm, config.start_optional()) { // SHIELD
+        let again = |failure: &&anyhow::Error| config.start_optional() && !failure.is::<js::BuildStopped>(); // SHIELD
+        if let Some(failure) = warm.as_ref().err().filter(again) { // SHIELD
             tracing::error!(
                 event = "app_load_failed", // SHIELD
                 script = %config.script_name, // SHIELD
@@ -1588,15 +1704,10 @@ pub async fn drive_cell(
     let cancellation = job
         .request_id()
         .map(RequestCancellationLifetime::from_request_id);
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        report,
-        Limit::fixed(js::handler_budget()), // SHIELD
-        cancellation,
-    )
-    .await;
-}
+    let mut limit = Limit::fixed(js::handler_budget()); // SHIELD
+    limit.visitor = job.visitor(); // SHIELD
+    drive_cell_inner(affiliation, job, report, limit, cancellation).await; // SHIELD
+} // SHIELD
 
 fn traced_turn_caller(scope: &str, job: &CellJob) -> Option<js::RequestId> { // SHIELD
     if !crate::pool::trace_turn_scope(scope) { // SHIELD
@@ -1617,6 +1728,7 @@ fn trace_cell_turn(caller: Option<js::RequestId>, phase: &'static str, op: u64) 
 enum GaveWay { // SHIELD
     Stopping, // SHIELD
     TooLate, // SHIELD
+    NoIsolate(Arc<str>), // SHIELD
 } // SHIELD
 
 fn gives_way_at(job: &CellJob) -> Option<Instant> { // SHIELD
@@ -1654,8 +1766,12 @@ fn gave_way(lifetime: Option<&Arc<RequestCancellationLifetime>>, at: Option<Inst
     at.is_some_and(|at| Instant::now() >= at).then_some(GaveWay::TooLate) // SHIELD
 } // SHIELD
 
-fn refuse_unbegun(job: CellJob, way: GaveWay) { // SHIELD
+fn refuse_unbegun(job: CellJob, order: Option<js::CallOrder>, way: GaveWay) { // SHIELD
     let error = match (&job, way) { // SHIELD
+        (CellJob::Alarm { .. }, GaveWay::NoIsolate(why)) => { // SHIELD
+            anyhow::Error::new(js::AlarmNotAdmitted(why.to_string())) // SHIELD
+        } // SHIELD
+        (_, GaveWay::NoIsolate(why)) => anyhow!(why), // SHIELD
         (CellJob::Alarm { .. }, GaveWay::Stopping) => { // SHIELD
             anyhow::Error::new(js::AlarmNotAdmitted(js::STOPPING.to_string())) // SHIELD
         } // SHIELD
@@ -1668,7 +1784,7 @@ fn refuse_unbegun(job: CellJob, way: GaveWay) { // SHIELD
             let why = "the alarm run did not begin within twice the operation deadline of its arrival"; // SHIELD
             anyhow::Error::new(js::AlarmNotAdmitted(why.to_string())) // SHIELD
         } // SHIELD
-        (_, GaveWay::Stopping) => anyhow::Error::new(js::NotBegun(())), // SHIELD
+        (_, GaveWay::Stopping) => anyhow::Error::new(js::NotBegun(order)), // SHIELD
     }; // SHIELD
     job.fail(error); // SHIELD
 }
@@ -1680,7 +1796,7 @@ async fn drive_cell_inner(
     report: Option<AlarmReporter>,
     mut limit: Limit, // SHIELD
     request_cancellation: Option<Arc<RequestCancellationLifetime>>,
-) -> anyhow::Result<Option<u64>> {
+) {
     let lifetime = request_cancellation.clone(); // SHIELD
     let _request_cancellation = request_cancellation.map(RequestCancellationGuard::shared);
     let gives_way_at = gives_way_at(&job); // SHIELD
@@ -1693,38 +1809,43 @@ async fn drive_cell_inner(
             Some(permit) => Some(permit),
             None => {
                 job.fail(anyhow!(js::CellOverloaded));
-                return Ok(None);
+                return;
             }
         }
     } else {
         None
     };
-    let mut order = job.take_order();
-    if let Some(order) = order.as_mut() {
+    let order = job.take_order(); // SHIELD
+    if let Some(place) = &order { // SHIELD
         let way = asyncrt::select_biased! { // SHIELD
             "a call whose turn came goes before it gives way"; // SHIELD
-            _ = order.wait() => None, // SHIELD
+            _ = place.wait() => None, // SHIELD
             way = give_way(lifetime.as_ref(), gives_way_at) => Some(way), // SHIELD
         }; // SHIELD
         if let Some(way) = way { // SHIELD
-            refuse_unbegun(job, way); // SHIELD
-            return Ok(None);
-        }
-    }
+            refuse_unbegun(job, order, way); // SHIELD
+            return; // SHIELD
+        } // SHIELD
+    } // SHIELD
     let mut ops = Ops::new();
     let mut pending = Some(job);
     let started_event = match pending.as_mut() {
         Some(CellJob::WsMessage { started, .. }) => started.take(),
         _ => None,
     };
-    let (begun, started, moves) = loop {
+    let begun = loop { // SHIELD
         let mut waiting = None;
         let mut way = None; // SHIELD
+        let mut full = None; // SHIELD
         trace_cell_turn(turn_caller, "initial_queued", 0); // SHIELD
         let taken = asyncrt::select_biased! { // SHIELD
             "a turn that is taken goes on"; // SHIELD
             taken = slot.turn_cell(&scope, |worker| {
                 trace_cell_turn(turn_caller, "initial_acquired", 0); // SHIELD
+                if worker.is_given_up() { // SHIELD
+                    full = Some(slot.renewal()); // SHIELD
+                    return None; // SHIELD
+                } // SHIELD
                 let job = pending.take().expect("one job per attempt");
                 way = gave_way(lifetime.as_ref(), gives_way_at); // SHIELD
                 if way.is_some() { // SHIELD
@@ -1732,7 +1853,7 @@ async fn drive_cell_inner(
                     return None;
                 }
                 worker.end_cut_instance(job.scope()); // SHIELD
-                if let Some(open) = js::cell_gate_wait(job.scope()) {
+                if let Some(open) = js::cell_gate_wait(job.scope(), job.section()) { // SHIELD
                     trace_cell_turn(turn_caller, "input_gate_closed", 0); // SHIELD
                     waiting = Some(open);
                     pending = Some(job);
@@ -1749,52 +1870,58 @@ async fn drive_cell_inner(
                 None // SHIELD
             } // SHIELD
         }; // SHIELD
-        if let Some(way) = way { // SHIELD
-            if let Some(job) = pending.take() {
-                refuse_unbegun(job, way); // SHIELD
+        match full { // SHIELD
+            Some(Some(renewal)) => { // SHIELD
+                way = asyncrt::select_biased! { // SHIELD
+                    "a new isolate goes before giving way"; // SHIELD
+                    renewed = renewal => renewed.err().map(GaveWay::NoIsolate), // SHIELD
+                    gave = give_way(lifetime.as_ref(), gives_way_at) => Some(gave), // SHIELD
+                }; // SHIELD
             } // SHIELD
-            return Ok(None);
-        }
-        match taken {
-            Some(taken) => break taken,
+            Some(None) => way = Some(GaveWay::NoIsolate(js::full_isolate(Some(&scope)).to_string().into())), // SHIELD
+            None => {} // SHIELD
+        } // SHIELD
+        if let Some(way) = way { // SHIELD
+            break Err(way); // SHIELD
+        } // SHIELD
+        match taken { // SHIELD
+            Some(taken) => break Ok(taken), // SHIELD
             None => match waiting {
                 None => {}
                 Some(open) => match asyncrt::select_biased! { // SHIELD
                     "an open gate goes before giving way"; // SHIELD
                     opened = open => opened, // SHIELD
-                    way = give_way(lifetime.as_ref(), gives_way_at) => { // SHIELD
-                        if let Some(job) = pending.take() {
-                            refuse_unbegun(job, way); // SHIELD
-                        } // SHIELD
-                        return Ok(None);
-                    }
-                } {
+                    way = give_way(lifetime.as_ref(), gives_way_at) => break Err(way), // SHIELD
+                } { // SHIELD
                     Ok(Ok(())) => {}
+                    Ok(Err(failure)) if failure.isolate_full => {} // SHIELD
                     Ok(Err(failure)) => {
                         let stopping = failure.stopping // SHIELD
                             || lifetime.as_ref().is_some_and(|lifetime| lifetime.is_stopping()); // SHIELD
-                        match pending.take() { // SHIELD
-                            Some(job) if stopping => refuse_unbegun(job, GaveWay::Stopping), // SHIELD
-                            Some(job) => job.fail(anyhow!(failure.to_string())), // SHIELD
-                            None => {} // SHIELD
-                        }
-                        return Ok(None);
-                    }
-                    Err(_) => {
-                        if let Some(job) = pending.take() {
-                            refuse_unbegun(job, GaveWay::Stopping); // SHIELD
+                        if stopping { // SHIELD
+                            break Err(GaveWay::Stopping); // SHIELD
                         } // SHIELD
-                        return Ok(None);
-                    }
-                },
-            },
+                        if let Some(job) = pending.take() {
+                            job.fail(anyhow!(failure.to_string())); // SHIELD
+                        } // SHIELD
+                        return; // SHIELD
+                    } // SHIELD
+                    Err(_) => break Err(GaveWay::Stopping), // SHIELD
+                }, // SHIELD
+            }, // SHIELD
+        } // SHIELD
+    }; // SHIELD
+    let (begun, started, moves) = match begun { // SHIELD
+        Ok(begun) => begun, // SHIELD
+        Err(way) => { // SHIELD
+            if let Some(job) = pending.take() {
+                refuse_unbegun(job, order, way); // SHIELD
+            } // SHIELD
+            return; // SHIELD
         }
     };
     if let Some(started) = started_event {
         let _ = started.send(());
-    }
-    if let Some(order) = order.as_mut() {
-        order.delivered();
     }
     drop(order);
     report_alarm_moves(&report, moves);
@@ -1802,13 +1929,13 @@ async fn drive_cell_inner(
     slot.ring_turned(); // SHIELD
     let Some(mut entry) = begun else {
         drop(started);
-        return Ok(None);
+        return;
     };
     let tell_ended = |entry: &js::InFlight| { // SHIELD
         if let (true, Some(lifetime)) = (entry.was_ended(), &lifetime) { // SHIELD
-            lifetime.run_ended.store(true, Ordering::Release); // SHIELD
-        }
-    };
+            lifetime.end_run(); // SHIELD
+        } // SHIELD
+    }; // SHIELD
     tell_ended(&entry); // SHIELD
     if entry.keeps_native_ops() {
         adopt(&mut ops, started);
@@ -1816,10 +1943,31 @@ async fn drive_cell_inner(
         drop(started);
         abort_ops(&mut ops, &mut entry);
     }
-    while !entry.finished() {
-        let woke = wake_with_cross_entry_gate(&mut ops, &mut entry, &mut limit).await; // SHIELD
+    loop {
+        if entry.owes_alarm() {
+            let moves = slot // SHIELD
+                .turn(|worker| {
+                    worker.turn_finish_alarm(&mut entry); // SHIELD
+                    worker.take_alarm_moves() // SHIELD
+                })
+                .await;
+            report_alarm_moves(&report, moves);
+        }
+        let woke = if entry.owes_alarm() { // SHIELD
+            adopt(&mut ops, entry.take_handed_ops()); // SHIELD
+            asyncrt::select_biased! {
+                "an operation result wins a tie with the next try"; // SHIELD
+                Some((op, result)) = ops.next() => Wake::Op(op, result), // SHIELD
+                _ = asyncrt::sleep(CANCELLATION_TICK) => continue, // SHIELD
+            } // SHIELD
+        } else if entry.finished() { // SHIELD
+            break; // SHIELD
+        } else { // SHIELD
+            wake_with_cross_entry_gate(&mut ops, &mut entry, &mut limit).await // SHIELD
+        }; // SHIELD
         let looked = matches!(woke, Wake::Poll); // SHIELD
         let (started, moves) = match woke { // SHIELD
+            Wake::Op(op, _) if entry.facet_event_over(op) => (Vec::new(), Vec::new()), // SHIELD
             Wake::Op(op, result) => {
                 trace_cell_turn(turn_caller, "resume_queued", op); // SHIELD
                 slot.turn_continuation(&scope, "native_completion", |worker| { // SHIELD
@@ -1909,25 +2057,10 @@ async fn drive_cell_inner(
         }
         report_alarm_moves(&report, moves);
     }
-
-    let mut alarm_write = Ok(None);
-    if entry.owes_alarm() {
-        alarm_write = loop { // SHIELD
-            let (moves, write) = slot
-                .turn(|worker| {
-                    let write = worker.turn_finish_alarm(&mut entry);
-                    (worker.take_alarm_moves(), write)
-                })
-                .await;
-            report_alarm_moves(&report, moves);
-            match write {
-                Some(write) => break write, // SHIELD
-                None => asyncrt::sleep(CANCELLATION_TICK).await, // SHIELD
-            } // SHIELD
-        }; // SHIELD
-    }
-    slot.turn(|worker| worker.turn_abandon_input_gates(&mut entry)) // SHIELD
-        .await;
+    slot.turn(|worker| {
+        worker.turn_abandon_input_gates(&mut entry); // SHIELD
+        worker.turn_leave_facets(&mut entry); // SHIELD
+    }) // SHIELD
+    .await; // SHIELD
     entry.abandon();
-    alarm_write
 }

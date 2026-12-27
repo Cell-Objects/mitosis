@@ -3,6 +3,10 @@
 // only: see LICENSE at the top of the repository. The other lines stay under the
 // licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
 
+const __PrivateTable = class extends WeakMap {}; // SHIELD
+for (const name of ["get", "set", "has", "delete"]) // SHIELD
+  Object.defineProperty(__PrivateTable.prototype, name, { value: WeakMap.prototype[name] }); // SHIELD
+
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__cellobjectsBodyBytes instanceof Uint8Array)
@@ -133,6 +137,12 @@ async function __drainBody(target) {
   target._body = undefined;
   return bytes;
 }
+async function __bodyBuffer(message) { // SHIELD
+  if (message._bodyBytes !== null) return (await message._consume()).slice().buffer; // SHIELD
+  if (__bodyIsUsed(message)) throw new TypeError(__USED_BODY_MESSAGE); // SHIELD
+  message.bodyUsed = true; // SHIELD
+  return (await __drainBody({ body: message.body })).buffer; // SHIELD
+}
 class CellObjectsBodyStream extends ReadableStream {
   constructor(owner) {
     if (!(owner instanceof globalThis.Request) &&
@@ -174,71 +184,104 @@ class CellObjectsBodyStream extends ReadableStream {
     return super._cancel(reason);
   }
 }
+let __bodyStreamId; // SHIELD
+let __uploadOf; // SHIELD
+const __bodiesOf = new __PrivateTable(); // SHIELD
+const __unreadBody = new FinalizationRegistry(({ bodies, body }) => bodies.delete(body)); // SHIELD
+let __endBodies; // SHIELD
 class CellObjectsHttpBodyStream extends ReadableStream {
-  constructor(streamId, abort) { // SHIELD
+  #id;
+  #abort;
+  #unwatch;
+  #upload;
+  static {
+    __uploadOf = (body) => // SHIELD
+      body !== null && typeof body === "object" && #upload in body // SHIELD
+        ? body.#upload : undefined; // SHIELD
+    __bodyStreamId = __cellobjects.__bodyStreamId = (body) => // SHIELD
+      body !== null && typeof body === "object" && #id in body // SHIELD
+        ? body.#id : undefined; // SHIELD
+    __endBodies = (signal) => { // SHIELD
+      const bodies = __bodiesOf.get(signal); // SHIELD
+      __bodiesOf.delete(signal); // SHIELD
+      for (const body of bodies ?? []) body.deref()?.#aborted(); // SHIELD
+    }; // SHIELD
+  } // SHIELD
+  constructor(streamId, abort, upload) { // SHIELD
     const id = Number(streamId);
-    let unwatch;
     super({
       async pull(controller) {
         let chunk;
         try {
           chunk = await __http_stream_read(id); // SHIELD
         } catch (error) {
-          unwatch?.(); // SHIELD
+          stream.#unwatch?.(); // SHIELD
           throw error; // SHIELD
         } // SHIELD
         if (typeof chunk === "string") {
-          unwatch?.(); // SHIELD
+          stream.#unwatch?.(); // SHIELD
           controller.close();
         } else controller.enqueue(chunk); // SHIELD
       },
       cancel() {
-        unwatch?.(); // SHIELD
+        stream.#unwatch?.(); // SHIELD
         __http_stream_cancel(id);
       },
     }, { highWaterMark: 0 });
-    this.__cellobjectsStreamId = id;
+    const stream = this;
+    this.#id = id; // SHIELD
+    this.#upload = upload; // SHIELD
     if (abort == null) return; // SHIELD
-    const { signal, withdraw } = abort; // SHIELD
-    const onAbort = () => {
-      unwatch = undefined; // SHIELD
-      withdraw(); // SHIELD
-      __http_stream_cancel(id); // SHIELD
-      this._controller.error(signal.reason); // SHIELD
-    };
+    this.#abort = abort; // SHIELD
+    const { signal } = abort; // SHIELD
     if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    unwatch = () => { // SHIELD
-      unwatch = undefined; // SHIELD
-      signal.removeEventListener("abort", onAbort);
-    };
+      this.#aborted(); // SHIELD
+      return; // SHIELD
+    } // SHIELD
+    let bodies = __bodiesOf.get(signal); // SHIELD
+    if (bodies === undefined) __bodiesOf.set(signal, bodies = new Set()); // SHIELD
+    const body = new WeakRef(this); // SHIELD
+    bodies.add(body); // SHIELD
+    this.#unwatch = () => bodies.delete(body); // SHIELD
+    __unreadBody.register(this, { bodies, body }); // SHIELD
+  } // SHIELD
+  #aborted() { // SHIELD
+    __do_call_cancel(this.#abort.cancelId); // SHIELD
+    __http_stream_cancel(this.#id); // SHIELD
+    this._controller.error(this.#abort.signal.reason); // SHIELD
   }
   tee() {
     if (this.locked) throw new TypeError("ReadableStream is locked");
     this._locked = true;
     this._disturbed = true;
-    const [left, right] = JSON.parse(
-      __http_stream_tee(this.__cellobjectsStreamId),
-    );
-    return [
-      new CellObjectsHttpBodyStream(left),
-      new CellObjectsHttpBodyStream(right),
-    ];
-  }
-}
+    this.#unwatch?.(); // SHIELD
+    if (this._errored) { // SHIELD
+      const failed = () => new ReadableStream({ start: (part) => part.error(this._error) }); // SHIELD
+      return [failed(), failed()]; // SHIELD
+    } // SHIELD
+    const [left, right] = __jsonParse(__http_stream_tee(this.#id)); // SHIELD
+    return [ // SHIELD
+      new CellObjectsHttpBodyStream(left, this.#abort, this.#upload), // SHIELD
+      new CellObjectsHttpBodyStream(right, this.#abort, this.#upload), // SHIELD
+    ]; // SHIELD
+  } // SHIELD
+} // SHIELD
+const __answerBody = (answer, signal, call, upload) => // SHIELD
+  answer.streamId !== undefined // SHIELD
+    ? new CellObjectsHttpBodyStream(answer.streamId, // SHIELD
+      signal && { signal, cancelId: call.__cellobjectsCancelId }, upload?.sent) // SHIELD
+    : answer.body !== undefined // SHIELD
+      ? answer.body // SHIELD
+      : Uint8Array.from(answer.bodyBytes || []); // SHIELD
 for (const bodyStream of [CellObjectsBodyStream, CellObjectsHttpBodyStream]) {
   Object.defineProperty(bodyStream.prototype, "constructor", {
     value: ReadableStream, writable: true, configurable: true,
   });
 }
 let __responseTarget, __setResponseTarget; // SHIELD
-const __jsonParse = JSON.parse; // SHIELD
 const __jsonStringify = JSON.stringify; // SHIELD
+const __dateNow = Date.now; // SHIELD
 const __target = (id, scope, tunnel) => ({ __proto__: null, id, scope, tunnel }); // SHIELD
-const __setPrototypeOf = Object.setPrototypeOf; // SHIELD
 const __hostAnswer = (text) => { // SHIELD
   const answer = __setPrototypeOf(__jsonParse(text), null); // SHIELD
   if (answer.wsTarget) __setPrototypeOf(answer.wsTarget, null); // SHIELD
@@ -246,6 +289,10 @@ const __hostAnswer = (text) => { // SHIELD
 }; // SHIELD
 const __isResponse = __cellobjects.__isResponse = (value) => // SHIELD
   value instanceof __Response || value instanceof globalThis.Response; // SHIELD
+const __bodyIsUsed = (message) => message._bodyUsed || // SHIELD
+  (message.body !== null && message.body._disturbed === true); // SHIELD
+const __USED_BODY_MESSAGE = "Body has already been used. It can only be used once. " + // SHIELD
+  "Use tee() first if you need to read it multiple times."; // SHIELD
 const __Response = globalThis.Response = class Response { // SHIELD
   #wsTarget = null; // SHIELD
   static { // SHIELD
@@ -292,9 +339,11 @@ const __Response = globalThis.Response = class Response { // SHIELD
     this.redirected = false;
     this.type = "default";
     this.url = "";
-    this.bodyUsed = false;
+    this._bodyUsed = false; // SHIELD
     if (init.cf !== undefined) this.cf = init.cf;
   }
+  get bodyUsed() { return __bodyIsUsed(this); } // SHIELD
+  set bodyUsed(used) { this._bodyUsed = used; } // SHIELD
   static json(data, init = {}) {
     const headers = new Headers(init.headers || {});
     if (!headers.has("content-type"))
@@ -324,29 +373,23 @@ const __Response = globalThis.Response = class Response { // SHIELD
     return response;
   }
   async _consume() {
+    if (this.body !== null) this.bodyUsed = true; // SHIELD
     if (this._bodyBytes !== null) {
       if (this.body !== null && this.body._cancelled)
-        throw new TypeError(
-          "Body has already been used. It can only be used once. " +
-          "Use tee() first if you need to read it multiple times.");
+        throw new TypeError(__USED_BODY_MESSAGE); // SHIELD
       return this._bodyBytes;
     }
     return __drainBody(this);
   }
   async text() {
-    this.bodyUsed = true;
     return new TextDecoder().decode(await this._consume());
   }
   async json() { return JSON.parse(await this.text()); }
   async formData() {
-    this.bodyUsed = true;
     return __cellobjects.__parseFormData(
       await this._consume(), this.headers.get('content-type'));
   }
-  async arrayBuffer() {
-    this.bodyUsed = true;
-    return (await this._consume()).slice().buffer;
-  }
+  async arrayBuffer() { return __bodyBuffer(this); } // SHIELD
   async blob() {
     return new Blob([await this.arrayBuffer()],
       { type: this.headers.get("content-type") || "" });
@@ -375,7 +418,17 @@ const __Response = globalThis.Response = class Response { // SHIELD
 };
 const __HTTP_METHODS = new Set(
   ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]);
+const __BODILESS_METHODS = new Set(["GET", "HEAD"]); // SHIELD
 const __FETCH_REDIRECT_MODES = new Set(["follow", "manual", "error"]);
+const __usableBody = (stream) => { // SHIELD
+  if (stream._disturbed) // SHIELD
+    throw new TypeError("This ReadableStream is disturbed (has already been " + // SHIELD
+      "read from), and cannot be used as a body."); // SHIELD
+  if (stream.locked) // SHIELD
+    throw new TypeError("This ReadableStream is locked to a reader, and " + // SHIELD
+      "cannot be used as a body."); // SHIELD
+  return stream;
+};
 globalThis.Request = class Request {
   constructor(input, init = {}) {
     const prior = input instanceof Request ? input : null;
@@ -392,13 +445,23 @@ globalThis.Request = class Request {
         throw new TypeError(`Invalid HTTP method string: ${raw}`);
       this.method = upper;
     }
-    const hasBody =
-      Object.prototype.hasOwnProperty.call(init, "body");
+    const hasBody = init.body !== undefined; // SHIELD
     let body = hasBody ? init.body : null;
+    const takesOver = !hasBody && prior !== null && prior.body !== null; // SHIELD
+    if (takesOver) { // SHIELD
+      if (prior.bodyUsed) // SHIELD
+        throw new TypeError("Cannot reconstruct a Request with a used body."); // SHIELD
+      if (prior.body.locked) // SHIELD
+        throw new TypeError("The ReadableStream has been locked to a reader."); // SHIELD
+    } // SHIELD
+    if (init.__headersJson === undefined && !init.__cloned && // SHIELD
+        !(init instanceof Request) && __BODILESS_METHODS.has(this.method) && // SHIELD
+        (hasBody ? body !== null : takesOver && init.method !== undefined)) // SHIELD
+      throw new TypeError("Request with a GET or HEAD method cannot have a body."); // SHIELD
     let stream = null;
     let typed = null;
     if (hasBody && body !== null && typeof body === "object") {
-      if (body instanceof ReadableStream) stream = body;
+      if (body instanceof ReadableStream) stream = __usableBody(body); // SHIELD
       else if ((typed = __typedBody(body)) !== null) {   }
       else {
         const iterable = __iterableBody(body);
@@ -406,15 +469,17 @@ globalThis.Request = class Request {
         else if (iterable !== null) body = iterable;
       }
     }
-    if (!hasBody && prior && prior._bodyBytes === null) {
-      stream = prior.body;
+    if (takesOver) { // SHIELD
       prior.bodyUsed = true;
+      if (prior._bodyBytes === null) stream = prior.body; // SHIELD
+      else prior.body._disturbed = true; // SHIELD
     }
     this._bodyBytes = stream !== null
       ? null
       : hasBody
         ? (typed ? typed.bytes : __bodyBytes(body))
-        : (prior ? prior._bodyBytes.slice() : new Uint8Array());
+        : takesOver ? prior._bodyBytes // SHIELD
+          : (prior ? prior._bodyBytes.slice() : new Uint8Array());
     this._body = undefined;
     if (init.__headersJson !== undefined) {
       this._headersJson = init.__headersJson;
@@ -432,10 +497,11 @@ globalThis.Request = class Request {
     if (typed && typed.type && !this.headers.has("content-type")) {
       this.headers.set("content-type", typed.type);
     }
-    this.bodyUsed = false;
+    this._bodyUsed = false; // SHIELD
+    const supplied = hasBody ? body !== null : prior !== null && prior.body !== null; // SHIELD
     this.body = stream !== null
       ? stream
-      : ["GET", "HEAD"].includes(this.method)
+      : !supplied || __BODILESS_METHODS.has(this.method) // SHIELD
         ? null : new CellObjectsBodyStream(this);
     this.redirect = String(init.redirect === undefined
       ? (prior ? prior.redirect : "follow")
@@ -455,6 +521,8 @@ globalThis.Request = class Request {
         ? this.signal
         : (prior ? prior._signalForSubrequests : null);
   }
+  get bodyUsed() { return __bodyIsUsed(this); } // SHIELD
+  set bodyUsed(used) { this._bodyUsed = used; } // SHIELD
   get headers() {
     if (this._headers === null) {
       const src = this._headersJson !== undefined
@@ -472,24 +540,21 @@ globalThis.Request = class Request {
     this._headersInit = undefined;
   }
   async _consume() {
-    if (this._bodyBytes !== null) return this._bodyBytes;
-    return __drainBody(this);
+    if (this.body !== null) this.bodyUsed = true; // SHIELD
+    if (this._bodyBytes === null) return __drainBody(this); // SHIELD
+    if (this.body !== null) this.body._disturbed = true; // SHIELD
+    return this._bodyBytes;
   }
   async text() {
-    this.bodyUsed = true;
     const bytes = await this._consume();
     return this._body ??= new TextDecoder().decode(bytes);
   }
   async json() { return JSON.parse(await this.text()); }
   async formData() {
-    this.bodyUsed = true;
     return __cellobjects.__parseFormData(
       await this._consume(), this.headers.get('content-type'));
   }
-  async arrayBuffer() {
-    this.bodyUsed = true;
-    return (await this._consume()).slice().buffer;
-  }
+  async arrayBuffer() { return __bodyBuffer(this); } // SHIELD
   async blob() {
     return new Blob([await this.arrayBuffer()],
       { type: this.headers.get("content-type") || "" });
@@ -499,16 +564,20 @@ globalThis.Request = class Request {
     if (this._bodyBytes === null) {
       const [left, right] = this.body.tee();
       this.body = left;
-      return new Request(this, { body: right });
-    }
-    return new Request(this);
-  }
-};
+      return new Request(this, { body: right, __cloned: true }); // SHIELD
+    } // SHIELD
+    return new Request(this, // SHIELD
+      this.body === null ? undefined : { body: this._bodyBytes }); // SHIELD
+  } // SHIELD
+}; // SHIELD
+const __FRAMES_A_BODY = /\["(?:content-length|transfer-encoding)"/i; // SHIELD
 const __makeRequest = __cellobjects.__makeRequest = (
   url, method, body, headersJson = "[]", signal = undefined,
-  incomingSignal = false,
+  incomingSignal = false, cfJson = undefined, // SHIELD
 ) => new Request(url, {
-  method, body, __headersJson: headersJson, signal, cf: {},
+  method, body: body?.byteLength === 0 && !__FRAMES_A_BODY.test(headersJson) // SHIELD
+    ? null : body, // SHIELD
+  __headersJson: headersJson, signal, cf: cfJson === undefined ? {} : __cfOf(cfJson), // SHIELD
   redirect: "manual",
   __cellobjectsIncomingSignal: incomingSignal,
 });
@@ -546,27 +615,39 @@ globalThis.console = {
   },
 };
 
-const __subrequestBody = async (req, absent = false, upload = false) => { // SHIELD
-  if (absent) return { body: undefined, streamId: undefined };
-  if (req._bodyBytes !== null)
-    return { body: req._bodyBytes, streamId: undefined };
-  const streamId = req.body?.__cellobjectsStreamId;
-  if (streamId === undefined) {
-    if (upload && req.body) return __streamingUpload(req); // SHIELD
-    req.bodyUsed = true;
-    return { body: await req._consume(), streamId: undefined };
-  }
+const __streamedBody = (req) => { // SHIELD
+  if (req._bodyBytes !== null || req.body === null) // SHIELD
+    return { body: req._bodyBytes ?? new Uint8Array(), streamId: undefined }; // SHIELD
+  const streamId = __bodyStreamId(req.body); // SHIELD
+  if (streamId === undefined) return __streamingUpload(req); // SHIELD
   req.bodyUsed = true;
   req.body.getReader();
   return {
     body: new Uint8Array(), streamId, expectedLength: __streamLength(req.body), // SHIELD
+    sent: __uploadOf(req.body), // SHIELD
   }; // SHIELD
+}; // SHIELD
+const __withUpload = async (upload, call) => { // SHIELD
+  try { // SHIELD
+    return await call(); // SHIELD
+  } catch (error) {
+    upload.cancel?.(error); // SHIELD
+    throw upload.sourceError ?? error; // SHIELD
+  } // SHIELD
+}; // SHIELD
+const __sayEmptyBody = (req, body, streamId) => { // SHIELD
+  if (streamId === undefined && body.byteLength === 0 && req.body !== null && // SHIELD
+      !req.headers.has("content-length") &&
+      !req.headers.has("transfer-encoding"))
+    req.headers.set("content-length", "0"); // SHIELD
 }; // SHIELD
 const __streamLength = (stream) => { // SHIELD
   if (stream._disturbed) return undefined; // SHIELD
   const length = stream._expectedLength ?? stream.__cellobjectsDeclaredLength; // SHIELD
   return Number.isSafeInteger(length) && length >= 0 ? length : undefined; // SHIELD
 }; // SHIELD
+const __UPLOAD_PIECE = 64 * 1024; // SHIELD
+const __UPLOAD_GATHERED = 1000; // SHIELD
 const __streamingUpload = (req) => { // SHIELD
   const expectedLength = __streamLength(req.body); // SHIELD
   const streamId = __request_stream_create(); // SHIELD
@@ -584,49 +665,59 @@ const __streamingUpload = (req) => { // SHIELD
     if (status === "cancelled") // SHIELD
       stop(new Error("The request body is no longer being sent")); // SHIELD
   }, () => {});
-  const fail = async (error) => { // SHIELD
-    stopped = true; // SHIELD
-    upload.sourceError = error; // SHIELD
-    try { reader.cancel(error).catch(() => {}); } catch {} // SHIELD
-    try { // SHIELD
-      await __response_stream_close(streamId, // SHIELD
-        "the request body stream failed: " + (error?.message ?? String(error))); // SHIELD
-    } catch {} // SHIELD
+  let writing = null, gathered = null, length = 0, pieces = 0; // SHIELD
+  const write = (bytes) => { // SHIELD
+    writing = __request_stream_write(streamId, bytes).then(() => { // SHIELD
+      writing = null; // SHIELD
+      if (length === 0 || stopped) return; // SHIELD
+      const next = gathered.subarray(0, length); // SHIELD
+      length = pieces = 0; // SHIELD
+      write(next); // SHIELD
+    }, stop); // SHIELD
   }; // SHIELD
-  (async () => { // SHIELD
-    for (;;) { // SHIELD
-      let read; // SHIELD
-      try { // SHIELD
-        read = await reader.read(); // SHIELD
-      } catch (error) {
-        if (!stopped) await fail(error); // SHIELD
-        return; // SHIELD
+  const send = async (bytes) => { // SHIELD
+    let copied = false; // SHIELD
+    while (bytes.byteLength > 0 && !stopped) { // SHIELD
+      const room = writing === null ? __UPLOAD_PIECE // SHIELD
+        : pieces === __UPLOAD_GATHERED ? 0 : __UPLOAD_PIECE - length; // SHIELD
+      const piece = bytes.subarray(0, room); // SHIELD
+      if (writing === null) write(piece); // SHIELD
+      else if (room === 0) { // SHIELD
+        if (!copied) bytes = bytes.slice(); // SHIELD
+        copied = true; // SHIELD
+        await writing; // SHIELD
+      } else { // SHIELD
+        gathered ??= new Uint8Array(__UPLOAD_PIECE); // SHIELD
+        gathered.set(piece, length); // SHIELD
+        length += piece.byteLength; // SHIELD
+        pieces++; // SHIELD
       } // SHIELD
-      if (stopped) return; // SHIELD
-      if (read.done) { // SHIELD
-        try { await __response_stream_close(streamId, ""); } catch {} // SHIELD
-        return; // SHIELD
-      } // SHIELD
-      const value = read.value; // SHIELD
-      let bytes; // SHIELD
-      if (ArrayBuffer.isView(value)) // SHIELD
-        bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-      else if (value instanceof ArrayBuffer) bytes = new Uint8Array(value); // SHIELD
-      else { // SHIELD
-        await fail(new TypeError("This ReadableStream did not return bytes.")); // SHIELD
-        return; // SHIELD
-      } // SHIELD
-      for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
-        try {
-          await __request_stream_write( // SHIELD
-            streamId, bytes.subarray(offset, offset + 64 * 1024)); // SHIELD
-        } catch (error) {
-          stop(error); // SHIELD
-          return; // SHIELD
-        } // SHIELD
+      bytes = bytes.subarray(piece.byteLength); // SHIELD
+    } // SHIELD
+  }; // SHIELD
+  upload.sent = (async () => { // SHIELD
+    let failure = ""; // SHIELD
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (stopped) return; // SHIELD
+        if (done) break;
+        if (ArrayBuffer.isView(value)) // SHIELD
+          await send(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)); // SHIELD
+        else if (value instanceof ArrayBuffer) await send(new Uint8Array(value)); // SHIELD
+        else throw new TypeError("This ReadableStream did not return bytes."); // SHIELD
         if (stopped) return; // SHIELD
       } // SHIELD
+    } catch (error) {
+      if (stopped) return; // SHIELD
+      upload.sourceError = error; // SHIELD
+      failure = "the request body stream failed: " + (error?.message ?? String(error)); // SHIELD
+      try { reader.cancel(error).catch(() => {}); } catch {} // SHIELD
     } // SHIELD
+    while (writing !== null && !stopped) await writing; // SHIELD
+    if (stopped) return; // SHIELD
+    stopped = failure !== ""; // SHIELD
+    try { await __response_stream_close(streamId, failure); } catch {} // SHIELD
   })(); // SHIELD
   return upload; // SHIELD
 };
@@ -663,6 +754,11 @@ const __dataUrlResponse = (url) => {
   });
 };
 const __EGRESS_REFUSAL_MARKER = "CELLOBJECTS_EGRESS_REFUSED:"; // SHIELD
+const __networkError = (error) => { // SHIELD
+  const words = String(error?.message ?? error); // SHIELD
+  return words.startsWith(__EGRESS_REFUSAL_MARKER) // SHIELD
+    ? new TypeError(words.slice(__EGRESS_REFUSAL_MARKER.length)) : error; // SHIELD
+};
 globalThis.fetch = async (input, init) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
@@ -672,45 +768,38 @@ globalThis.fetch = async (input, init) => {
   if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
     return await __fetchWebSocketUpgrade(req);
   }
+  if (!__cell.fetchesByFetcher) return await __fetchOnce(req); // SHIELD
+  const replay = __lazyRedirectState(req);
+  return await __followThrough(await __fetchOnce(req), req, replay, // SHIELD
+    (url, next) => __fetchOnce(new Request(url, next))); // SHIELD
+};
+const __fetchOnce = async (req) => { // SHIELD
   const signal = req._signalForSubrequests;
   if (signal?.aborted) throw signal.reason;
-  const upload = await __subrequestBody( // SHIELD
-    req, ["GET", "HEAD"].includes(req.method), true); // SHIELD
+  const upload = __BODILESS_METHODS.has(req.method) // SHIELD
+    ? { body: undefined, streamId: undefined } : __streamedBody(req); // SHIELD
   const { body, streamId } = upload; // SHIELD
-  let raw;
-  try {
-    const dispatch = __op_fetch(
+  let raw, dispatch; // SHIELD
+  try { // SHIELD
+    dispatch = __op_fetch(
       req.method, req.url, body,
       JSON.stringify(req.headers.__cellobjectsHeaderList), req.redirect,
-      streamId, signal != null, upload.expectedLength, // SHIELD
-    );
-    if (signal) {
-      dispatch.then((late) => {
-        if (!signal.aborted) return;
-        const abandoned = JSON.parse(late).streamId;
-        if (abandoned !== undefined) __http_stream_cancel(abandoned);
-      }, () => {}).catch(() => {});
-    }
+      streamId, signal != null, upload.expectedLength, __cfJson(req), // SHIELD
+    ); // SHIELD
     raw = await (signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch);
   } catch (error) {
     upload.cancel?.(error); // SHIELD
     if (signal?.aborted && error === signal.reason) throw error;
     if (upload.sourceError !== undefined) throw upload.sourceError; // SHIELD
-    const refusal = error?.message ?? String(error); // SHIELD
-    if (typeof refusal === "string" && refusal.startsWith(__EGRESS_REFUSAL_MARKER)) { // SHIELD
-      throw new TypeError(refusal.slice(__EGRESS_REFUSAL_MARKER.length)); // SHIELD
-    } // SHIELD
+    const failure = __networkError(error); // SHIELD
     if (req.redirect === "error") {
-      throw new TypeError(error?.message ?? String(error));
-    }
-    throw error;
+      throw new TypeError(failure?.message ?? String(failure)); // SHIELD
+    } // SHIELD
+    throw failure;
   }
   const r = JSON.parse(raw);
-  const responseBody = r.streamId !== undefined
-    ? new CellObjectsHttpBodyStream(r.streamId)
-    : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
   const response = new Response(
-    responseBody,
+    __answerBody(r, signal, dispatch, upload), // SHIELD
     { status: r.status, headers: r.headers },
   );
   response.url = req.url;
@@ -721,6 +810,7 @@ const __fetchWebSocketUpgrade = __cellobjects.__fetchWebSocketUpgrade =
   const scope = __dialScope(); // SHIELD
   const id = __ws_alloc();
   const socket = __makeSocket(id);
+  if (scope) __setSocketScope(socket, scope); // SHIELD
   socket._outbound = true;
   socket._polled = !scope;
   socket.url = req.url;
@@ -736,15 +826,12 @@ const __fetchWebSocketUpgrade = __cellobjects.__fetchWebSocketUpgrade =
     ));
   } catch (error) {
     __sockets.delete(id);
-    throw error;
+    throw __networkError(error); // SHIELD
   }
   if (!raw.upgraded) {
     __sockets.delete(id);
     const r = JSON.parse(raw.response); // SHIELD
-    const responseBody = r.streamId !== undefined
-      ? new CellObjectsHttpBodyStream(r.streamId)
-      : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
-    const response = new Response(responseBody, { status: r.status, headers: r.headers });
+    const response = new Response(__answerBody(r), { status: r.status, headers: r.headers }); // SHIELD
     response.url = req.url;
     return response;
   }
@@ -754,10 +841,9 @@ const __fetchWebSocketUpgrade = __cellobjects.__fetchWebSocketUpgrade =
   response.url = req.url;
   return response;
 };
-__cellobjects.__makeAssetsBinding = (script) => {
+__cellobjects.__makeAssetsBinding = () => {
   const sendOnce = async (req) => {
     const r = __hostAnswer(await __asset_fetch( // SHIELD
-      script,
       req.method,
       req.url,
       JSON.stringify(req.headers.__cellobjectsHeaderList),
@@ -765,10 +851,7 @@ __cellobjects.__makeAssetsBinding = (script) => {
     const bodiless = req.method === "HEAD" || // SHIELD
       r.status === 204 || r.status === 205 || r.status === 304; // SHIELD
     if (bodiless && r.streamId !== undefined) __http_stream_cancel(r.streamId); // SHIELD
-    const responseBody = bodiless ? null // SHIELD
-      : r.streamId !== undefined ? new CellObjectsHttpBodyStream(r.streamId) // SHIELD
-      : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
-    return new __Response(responseBody, { status: r.status, headers: r.headers }); // SHIELD
+    return new __Response(bodiless ? null : __answerBody(r), { status: r.status, headers: r.headers }); // SHIELD
   }; // SHIELD
   return { // SHIELD
     async fetch(input, init) {
@@ -1218,23 +1301,26 @@ const __clearTimer = (id) => {
 };
 globalThis.setTimeout = (cb, ms, ...a) => {
   const id = __timer_alloc();
+  const rings = __op_timer(id, ms | 0); // SHIELD
   __timers.set(id, id);
-  __op_timer(id, ms | 0).then(() => {
+  rings.then(() => { // SHIELD
     if (!__timers.delete(id)) return;
     cb(...a);
-  });
+  }, () => __timers.delete(id)); // SHIELD
   return id;
 };
 globalThis.setInterval = (cb, ms, ...a) => {
   const id = __timer_alloc();
   const delay = ms | 0;
   const arm = (armed) => {
+    __timers.delete(id);
+    const rings = __op_timer(armed, delay); // SHIELD
     __timers.set(id, armed);
-    __op_timer(armed, delay).then(() => {
+    rings.then(() => { // SHIELD
       if (__timers.get(id) !== armed) return;
       arm(__timer_alloc());
       cb(...a);
-    });
+    }, () => { if (__timers.get(id) === armed) __timers.delete(id); }); // SHIELD
   };
   arm(id);
   return id;
@@ -1310,10 +1396,6 @@ class SqlCursor {
       const result = this.next();
       if (result.done) return rows;
       rows.push(result.value);
-      if (__heap_limit_excessively_exceeded())
-        throw new Error(
-          "the isolate is over its V8 heap limit, so it stopped " +
-          "materializing a result set (see CELLOBJECTS_V8_HEAP_LIMIT_MB)");
     }
   }
   one() {
@@ -1339,6 +1421,7 @@ class SqlCursor {
   [Symbol.iterator]() { return this; }
 }
 let __stateScope, __storageScope, __sqlScope; // SHIELD
+let __stateFacets, __releaseFacets; // SHIELD
 const __OWN = {}; // SHIELD
 const __constructible = (key) => { // SHIELD
   if (key !== __OWN) throw new TypeError("Illegal constructor"); // SHIELD
@@ -1556,15 +1639,8 @@ class DurableObjectStorage {
       );
     if (status) throw new Error("Cannot " + operation + "() on " + status + " transaction");
   }
-  _flushPendingPuts() {
-    if (this._transactionStatus()) return false;
-    __storage_flush_pending_puts(this.#scope); // SHIELD
-    return true;
-  }
   async get(k) {
     this._assertTransactionActive("get");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!this._flushPendingPuts()) return;
     const key = Array.isArray(k) ? JSON.stringify(k) : String(k);
     return __readStoredValue(this.#scope, key, () => { // SHIELD
       if (Array.isArray(k))
@@ -1580,11 +1656,11 @@ class DurableObjectStorage {
       try {
         __storage_queue_put(this.#scope, k, val); // SHIELD
       } catch (error) {
-        __storage_queue_put_serialized(this.#scope, k, // SHIELD
-                                       __storedBytes(val, error));
-      }
+        __storage_queue_put_many( // SHIELD
+          this.#scope, [[k, __storedBytes(val, error)]], true); // SHIELD
+      } // SHIELD
       await Promise.resolve();
-      this._flushPendingPuts();
+      __storage_flush_pending_puts(this.#scope); // SHIELD
       return;
     }
     const source = k instanceof Map ? Array.from(k) : Object.entries(k);
@@ -1601,61 +1677,52 @@ class DurableObjectStorage {
           return [key, __storedBytes(value, error_)];
         }
       });
-      for (const [key, bytes] of encoded)
-        __storage_queue_put_serialized(this.#scope, key, bytes); // SHIELD
-    }
+      __storage_queue_put_many(this.#scope, encoded, true); // SHIELD
+    } // SHIELD
     await Promise.resolve();
-    this._flushPendingPuts();
+    __storage_flush_pending_puts(this.#scope); // SHIELD
   }
   async delete(k) {
     this._assertTransactionActive("delete");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!this._flushPendingPuts()) return;
-    if (Array.isArray(k)) {
-      if (k.length === 0) return 0;
-      return __storage_delete_many(this.#scope, k); // SHIELD
+    const many = Array.isArray(k); // SHIELD
+    const deleted = __storage_queue_delete(this.#scope, many ? k : [k]); // SHIELD
+    if (deleted > 0) { // SHIELD
+      await Promise.resolve();
+      __storage_flush_pending_puts(this.#scope); // SHIELD
     } // SHIELD
-    return __storage_delete(this.#scope, k); // SHIELD
+    return many ? deleted : deleted > 0; // SHIELD
   }
   async list(options = {}) {
     this._assertTransactionActive("list");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!this._flushPendingPuts()) return new Map();
     return __unwrapStoredMap(__storage_list(
       this.#scope, __storageListOptionsJson(options), __storedSentinel)); // SHIELD
   }
   async deleteAll() {
     this._assertTransactionActive("deleteAll");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!this._flushPendingPuts()) return;
+    __storage_flush_pending_puts(this.#scope); // SHIELD
     __storage_delete_all(this.#scope, __cell.deleteAllDeletesAlarm); // SHIELD
   }
   async sync() {
     this._assertTransactionActive("sync");
+    __storage_flush_pending_puts(this.#scope); // SHIELD
     await Promise.resolve();
-    const status = this._transactionStatus();
-    if (status === null) this._flushPendingPuts(); // SHIELD
     await __storage_sync(this.#scope); // SHIELD
   }
   async setAlarm(t) {
     this._assertTransactionActive("setAlarm");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!this._flushPendingPuts()) return;
+    __storage_flush_pending_puts(this.#scope); // SHIELD
     if (this._state?._facetDepth > 0)
       throw new Error("Facets currently cannot set alarms.");
     __alarm_set(this.#scope, t instanceof Date ? t.getTime() : Number(t)); // SHIELD
   }
   async getAlarm() {
     this._assertTransactionActive("getAlarm");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!this._flushPendingPuts()) return null;
     const v = __alarm_get(this.#scope); // SHIELD
     return v === null ? null : v;
   }
   async deleteAlarm() {
     this._assertTransactionActive("deleteAlarm");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!this._flushPendingPuts()) return;
+    __storage_flush_pending_puts(this.#scope); // SHIELD
     __alarm_delete(this.#scope); // SHIELD
   } // SHIELD
   _assertNotReset() { // SHIELD
@@ -1872,7 +1939,6 @@ globalThis.DurableObjectRoutingError = class DurableObjectRoutingError
     this.code = "owner_unreachable";
     this.retryable = true;
     if (typeof detail.scope === "string") this.scope = detail.scope;
-    if (typeof detail.owner === "string") this.owner = detail.owner;
   }
 };
 const __durableObjectRoutingError = (error) => {
@@ -1926,8 +1992,7 @@ const __blockLeave = (scope, block, event) => {
   if (block.events.size === 0 && __cellBlocks.get(scope) === block)
     __cellBlocks.delete(scope);
 };
-const __durableClassMeta = new WeakMap();
-let __nextFacetOwner = 1;
+const __durableClassMeta = new __PrivateTable(); // SHIELD
 const __makeDurableObjectClass = (loadPromise, name, propsSc) => {
   const value = {};
   __durableClassMeta.set(value, {
@@ -1957,85 +2022,160 @@ const __makeLoopbackDurableObjectClass = (name) => {
   });
   return specialize;
 };
+const __withoutResetMark = (error) => { // SHIELD
+  const mark = "__CELLOBJECTS_ACTOR_ABORT__:"; // SHIELD
+  const message = String(error?.message); // SHIELD
+  const at = message.indexOf(mark); // SHIELD
+  if (at < 0) return error; // SHIELD
+  const reset = new Error(message.slice(at + mark.length)); // SHIELD
+  reset.durableObjectReset = true; // SHIELD
+  return reset; // SHIELD
+}; // SHIELD
+const __facetsCalled = new Map(); // SHIELD
+const __facetCaller = (record) => { // SHIELD
+  const event = __facet_caller(); // SHIELD
+  let caller = record.callers.get(event); // SHIELD
+  if (caller !== undefined) return caller; // SHIELD
+  caller = { start: undefined, calls: new Set() }; // SHIELD
+  if (event !== "") { // SHIELD
+    record.callers.set(event, caller); // SHIELD
+    if (!__facetsCalled.has(event)) __facetsCalled.set(event, new Set()); // SHIELD
+    __facetsCalled.get(event).add(record); // SHIELD
+  } // SHIELD
+  return caller; // SHIELD
+}; // SHIELD
+__cellobjects.__facetCallerEnded = (event) => { // SHIELD
+  for (const record of __facetsCalled.get(event) ?? []) record.callers.delete(event); // SHIELD
+  __facetsCalled.delete(event); // SHIELD
+  let disposes = false; // SHIELD
+  for (const call of __waitingOf.get(event) ?? []) // SHIELD
+    disposes = __callIsOver(call, true) || disposes; // SHIELD
+  return disposes; // SHIELD
+}; // SHIELD
+const __facetName = (name) => { // SHIELD
+  name = String(name);
+  if (new TextEncoder().encode(name).length > 256)
+    throw new TypeError("Facet name is too long (max 256 characters).");
+  return name;
+};
 class DurableObjectFacets {
-  constructor(state) {
-    this._state = state;
-    this._owner = String(__nextFacetOwner++);
-    this._next = 1;
-    this._running = new Map();
-    this._barriers = new Map();
-  }
-  _validName(name) {
-    name = String(name);
-    if (new TextEncoder().encode(name).length > 256)
-      throw new TypeError("Facet name is too long (max 256 characters).");
-    return name;
-  }
+  #state;
+  #running = new Map(); // SHIELD
+  constructor(key, state) { // SHIELD
+    __constructible(key); // SHIELD
+    this.#state = state; // SHIELD
+  } // SHIELD
+  #assertOwn(running = __codeScope()) { // SHIELD
+    if (running === __stateScope(this.#state)) return; // SHIELD
+    const error = running === "" ? __ctxError : __objectCtxError; // SHIELD
+    throw error("FacetManager"); // SHIELD
+  } // SHIELD
   get(name, getStartupOptions) {
-    name = this._validName(name);
-    if (this._state._facetDepth >= 3)
+    this.#assertOwn(); // SHIELD
+    name = __facetName(name); // SHIELD
+    if (this.#state._facetDepth >= 3) // SHIELD
       throw new Error(
         "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
     if (typeof getStartupOptions !== "function")
       throw new TypeError("The facet startup callback must be a function.");
-    let record = this._running.get(name);
-    if (record !== undefined) return record.stub;
+    let record = this.#running.get(name); // SHIELD
+    if (record !== undefined) { // SHIELD
+      if (record.started === undefined) record.startup = getStartupOptions; // SHIELD
+      return record.stub;
+    }
     record = {
       aborted: false,
       error: undefined,
-      owner: this._owner + ":" + this._next++,
-      started: null,
-      stub: null,
-    };
-    const barrier = this._barriers.get(name);
-    const start = () => record.started ??= Promise.resolve(barrier)
-      .then(getStartupOptions)
+      startup: getStartupOptions, // SHIELD
+      started: undefined, // SHIELD
+      stub: null, // SHIELD
+      callers: new Map(), // SHIELD
+    }; // SHIELD
+    const options = () => Promise.resolve() // SHIELD
+      .then(record.startup) // SHIELD
       .then(async (options) => {
         const meta = __durableClassMeta.get(options?.class);
         if (meta === undefined)
           throw new TypeError(
             "FacetStartupOptions.class must be a DurableObjectClass.");
         const { id: loader } = await meta.loadPromise;
-        const id = options.id === undefined ? this._state.id : options.id;
+        const id = options.id === undefined ? this.#state.id : options.id; // SHIELD
         const idSc = __sc_encode(id instanceof DurableObjectId
           ? [id._className, id.toString(), id.name] : String(id));
         return [loader, meta.name, idSc, meta.propsSc, meta];
       });
-    const invoke = async (operation) => {
+    const start = (caller) => { // SHIELD
+      if (caller.start !== undefined) return caller.start; // SHIELD
+      if (record.started !== undefined) return Promise.resolve(record.started); // SHIELD
+      return caller.start = options().then((found) => { // SHIELD
+        caller.start = undefined; // SHIELD
+        return record.started ??= found; // SHIELD
+      }, (error) => {
+        caller.start = undefined; // SHIELD
+        throw error; // SHIELD
+      }); // SHIELD
+    }; // SHIELD
+    const stillRuns = () => { // SHIELD
       if (record.aborted) throw record.error;
-      return operation(await start());
-    };
+      this.#assertNotReset(); // SHIELD
+    }; // SHIELD
+    const invoke = (operation) => new Promise((resolve, reject) => { // SHIELD
+      if (record.aborted) return reject(record.error); // SHIELD
+      const caller = __facetCaller(record); // SHIELD
+      caller.calls.add(reject); // SHIELD
+      const over = (settle) => (value) => { // SHIELD
+        caller.calls.delete(reject); // SHIELD
+        settle(value); // SHIELD
+      }; // SHIELD
+      start(caller).then((started) => { // SHIELD
+        stillRuns(); // SHIELD
+        return operation(started); // SHIELD
+      }).then(over(resolve), over((error) => reject(__withoutResetMark(error)))); // SHIELD
+    }); // SHIELD
     const target = {};
     const session = {
       get: () => Promise.reject(new Error(
         "Awaitable properties on facets are not supported yet.")),
-      call: (path, args) => invoke(async ([loader, className, id, propsSc]) => {
+      call: async (path, args) => { // SHIELD
+        this.#assertOwn(__running_object()); // SHIELD
         if (path.length !== 1)
           throw new Error(
             "Pipelined property paths on facets are not supported yet.");
-        return __rpcDes(await __facet_rpc(
-          loader, className, __stateScope(this._state), record.owner, name, id, // SHIELD
-          propsSc, path[0], __rpcOut(args, false)));
-      }),
-    };
-    const manager = this;
-    const sendOnce = (req) =>
-      invoke(async ([loader, className, id, propsSc]) => {
+        const given = __facetArgs(args, record.started?.[0]); // SHIELD
+        const section = __sectionHere(__stateScope(this.#state)); // SHIELD
+        try { // SHIELD
+          return await invoke(async ([loader, className, id, propsSc]) => // SHIELD
+            __rpcDes(await __facet_rpc( // SHIELD
+              loader, className, __stateScope(this.#state), name, id, propsSc, // SHIELD
+              section, path[0], given.take(loader)), // SHIELD
+              loader === 0)); // SHIELD
+        } finally { // SHIELD
+          given.over(); // SHIELD
+        } // SHIELD
+      }, // SHIELD
+    }; // SHIELD
+    const sendOnce = (req) => { // SHIELD
+      this.#assertOwn(__running_object()); // SHIELD
+      const section = __sectionHere(__stateScope(this.#state)); // SHIELD
+      return invoke(async ([loader, className, id, propsSc]) => { // SHIELD
+        const upload = __streamedBody(req), { body, streamId } = upload; // SHIELD
+        const signal = upload.cancel && req._signalForSubrequests; // SHIELD
+        __sayEmptyBody(req, body, streamId); // SHIELD
         const headers = JSON.stringify(req.headers.__cellobjectsHeaderList);
-        const { body, streamId } = await __subrequestBody(req);
-        const response = __hostAnswer(await __facet_fetch( // SHIELD
-          loader, className, __stateScope(manager._state), record.owner, name, id, // SHIELD
-          propsSc, req.url, req.method, body, headers, streamId));
-        const responseBody = response.streamId !== undefined
-          ? new CellObjectsHttpBodyStream(response.streamId)
-          : response.body !== undefined ? response.body
-          : Uint8Array.from(response.bodyBytes || []);
+        const response = __hostAnswer(await __withUpload(upload, () => { // SHIELD
+          if (signal?.aborted) throw signal.reason;
+          const call = __facet_fetch( // SHIELD
+            loader, className, __stateScope(this.#state), name, id, propsSc, // SHIELD
+            section, req.url, req.method, body, headers, streamId); // SHIELD
+          return signal ? __raceCallerAbort(call, signal, () => {}) : call; // SHIELD
+        })); // SHIELD
         return __wrapServiceResponse(__setResponseTarget( // SHIELD
-          new __Response(responseBody, { // SHIELD
+          new __Response(__answerBody(response, undefined, undefined, upload), { // SHIELD
             status: response.status,
             headers: response.headers,
           }), response.wsTarget), req.url); // SHIELD
-      });
+      }); // SHIELD
+    }; // SHIELD
     target.fetch = async function(input, init) {
       const req = new Request(input, init);
       const replay = __lazyRedirectState(req);
@@ -2050,48 +2190,54 @@ class DurableObjectFacets {
         return __makeNode(session, [prop], null);
       },
     });
-    this._running.set(name, record);
+    this.#running.set(name, record); // SHIELD
     return record.stub;
   }
-  _abort(name, reason) {
-    name = this._validName(name);
-    const record = this._running.get(name);
-    if (record === undefined) return Promise.resolve();
+  #assertNotReset() { // SHIELD
+    if (this.#state._aborted) // SHIELD
+      throw new Error("the Durable Object was reset; this event's storage is closed");
+  }
+  #end(name, reason) { // SHIELD
+    const record = this.#running.get(name); // SHIELD
+    if (record === undefined) return false; // SHIELD
     record.aborted = true;
     record.error = reason;
-    this._running.delete(name);
-    const barrier = record.started === null ? Promise.resolve() : record.started
-      .then(([loader, className]) =>
-        __facet_abort(
-          loader, className, __stateScope(this._state), record.owner, name), () => {}); // SHIELD
-    this._barriers.set(name, barrier);
-    const clear = () => {
-      if (this._barriers.get(name) === barrier) this._barriers.delete(name);
-    };
-    barrier.then(clear, clear);
-    return barrier;
-  }
+    for (const [event, { calls }] of record.callers) { // SHIELD
+      for (const reject of calls) reject(reason); // SHIELD
+      __facetsCalled.get(event)?.delete(record); // SHIELD
+    } // SHIELD
+    record.callers.clear(); // SHIELD
+    return this.#running.delete(name); // SHIELD
+  } // SHIELD
   abort(name, reason) {
-    this._abort(name, reason);
-  }
+    this.#assertOwn(); // SHIELD
+    name = __facetName(name); // SHIELD
+    if (this.#state._aborted || !this.#end(name, reason)) return; // SHIELD
+    __facet_abort(__stateScope(this.#state), name, __describeFailure(reason)); // SHIELD
+  } // SHIELD
   delete(name) {
-    name = this._validName(name);
-    const barrier = this._abort(name, new Error("Facet was deleted.")).then(() =>
-      __facet_delete(__stateScope(this._state), name)); // SHIELD
-    this._barriers.set(name, barrier);
-    const clear = () => {
-      if (this._barriers.get(name) === barrier) this._barriers.delete(name);
-    };
-    barrier.then(clear, () => {});
-  }
-  _release() {
-    const reason = new Error("The parent Durable Object was released.");
-    for (const record of this._running.values()) {
+    this.#assertOwn(); // SHIELD
+    name = __facetName(name); // SHIELD
+    this.#assertNotReset(); // SHIELD
+    __facet_delete(__stateScope(this.#state), name); // SHIELD
+    this.#end(name, new Error("Facet was deleted.")); // SHIELD
+  } // SHIELD
+  static { // SHIELD
+    __releaseFacets = (state, reason) => __stateFacets(state).#release(reason); // SHIELD
+    __cellobjects.__allFacetsDeleted = (scope) => { // SHIELD
+      const state = __cell.instances[scope]?.__cellobjectsState; // SHIELD
+      if (state === undefined) return; // SHIELD
+      const facets = __stateFacets(state); // SHIELD
+      for (const name of [...facets.#running.keys()]) // SHIELD
+        facets.#end(name, new Error("Facet was deleted.")); // SHIELD
+    }; // SHIELD
+  } // SHIELD
+  #release(reason = new Error("The parent Durable Object was released.")) { // SHIELD
+    for (const record of this.#running.values()) { // SHIELD
       record.aborted = true;
       record.error = reason;
     }
-    this._running.clear();
-    this._barriers.clear();
+    this.#running.clear(); // SHIELD
   }
 }
 function __describeFailure(error) {
@@ -2377,16 +2523,21 @@ class Container {
 }
 class DurableObjectState {
   #scope;
-  static { __stateScope = (state) => state.#scope; } // SHIELD
+  #facets;
+  static {
+    __stateScope = (state) => state.#scope; // SHIELD
+    __stateFacets = (state) => state.#facets; // SHIELD
+  } // SHIELD
   constructor(key, scope) { // SHIELD
     __constructible(key); // SHIELD
     this.#scope = scope; // SHIELD
     this._aborted = false;
     this._instance = __instance_open(scope); // SHIELD
     this.storage = new DurableObjectStorage(__OWN, scope, this); // SHIELD
-    this.facets = new DurableObjectFacets(this);
+    this.facets = this.#facets = new DurableObjectFacets(__OWN, this); // SHIELD
     this._gate = Promise.resolve();
     this._blockDepth = 0;
+    this._blocks = 0; // SHIELD
     const facet = __cell.facetConfigs[scope];
     this._facetDepth = facet?.depth ?? 0;
     const separator = scope.indexOf(":");
@@ -2432,6 +2583,8 @@ class DurableObjectState {
     if (owner === "") return acquired;
     const event = Number(eventText);
     const { block, record } = __blockEnter(this.#scope, event, owner, this._instance); // SHIELD
+    const later = inside || __cell.instances[this.#scope]?.__cellobjectsState === this; // SHIELD
+    const limit = { off() {} }; // SHIELD
     const next = (async () => {
       try {
         await acquired;
@@ -2444,7 +2597,7 @@ class DurableObjectState {
         const outermost = __gate_outermost(this.#scope, event); // SHIELD
         let failure = null;
         try {
-          return await this._runConcurrencyBlock(f, transaction ? event : 0); // SHIELD
+          return await this._runConcurrencyBlock(f, transaction ? event : 0, limit); // SHIELD
         } catch (error) {
           failure = __describeFailure(error);
           throw error;
@@ -2468,6 +2621,7 @@ class DurableObjectState {
               if (nestedFailure !== null && failure === null) failure = nestedFailure;
             }
           }
+          if (later) limit.off(); // SHIELD
           if (outermost) this._nestedBlocks = undefined; // SHIELD
         } // SHIELD
       } finally { // SHIELD
@@ -2477,18 +2631,18 @@ class DurableObjectState {
     const ended = next.then(() => null, __describeFailure); // SHIELD
     (this._sections ||= new Map()).set(event, ended); // SHIELD
     ended.then(() => this._sections.delete(event)); // SHIELD
-    if (inside) { // SHIELD
-      next.catch(() => {}); // SHIELD
+    if (later) { // SHIELD
       next.then(record.settleReady, record.settleReady); // SHIELD
       return next; // SHIELD
     } // SHIELD
-    this._gate = Promise.all([this._gate, record.ready]).then(() => undefined);
+    this._gate = Promise.all([this._gate, record.ready]).then(() => limit.off()); // SHIELD
     this._gate.catch(() => {});
     next.then(record.settleReady, record.rejectReady);
     return next;
   }
-  _runConcurrencyBlock(f, transaction = 0) { // SHIELD
+  _runConcurrencyBlock(f, transaction = 0, limit = null) { // SHIELD
     this._blockDepth++;
+    let seen = ++this._blocks; // SHIELD
     let result;
     try {
       result = f();
@@ -2497,38 +2651,44 @@ class DurableObjectState {
       this._resetAfterConcurrencyFailure(error);
       throw error;
     }
-    const timerId = __timer_alloc();
-    let settled = false;
-    const timeout = __op_timer(
-      timerId,
-      30_000,
-    ).then(() => {
-      if (!settled) {
-        const waitsForOthers = transaction !== 0 && // SHIELD
-          __gate_waits_for_others(this.#scope, transaction); // SHIELD
-        throw new Error(
-          "A call to blockConcurrencyWhile() in a Durable Object waited for " +
-          "too long. The call was canceled and the Durable Object was reset." + // SHIELD
-          (waitsForOthers // SHIELD
-            ? " The call was a storage.transaction(): it waited for work that " + // SHIELD
-              "started outside it, and such work is held back while a " + // SHIELD
-              "transaction is open." // SHIELD
-            : ""), // SHIELD
-        );
-      }
+    let timerId, over = false, settled = false; // SHIELD
+    const wait = () => __op_timer(timerId = __timer_alloc(), 30_000, true).then(() => { // SHIELD
+      if (settled) return;
+      if (over && this._blockDepth > 0 && seen !== this._blocks) { // SHIELD
+        seen = this._blocks; // SHIELD
+        return wait(); // SHIELD
+      } // SHIELD
+      const waitsForOthers = transaction !== 0 && // SHIELD
+        __gate_waits_for_others(this.#scope, transaction); // SHIELD
+      const error = new Error(
+        "A call to blockConcurrencyWhile() in a Durable Object waited for " +
+        "too long. The call was canceled and the Durable Object was reset." + // SHIELD
+        (waitsForOthers // SHIELD
+          ? " The call was a storage.transaction(): it waited for work that " + // SHIELD
+            "started outside it, and such work is held back while a " + // SHIELD
+            "transaction is open." // SHIELD
+          : ""), // SHIELD
+      ); // SHIELD
+      this._resetAfterConcurrencyFailure(error);
+      throw error;
     });
+    const timeout = wait(); // SHIELD
+    const off = () => { // SHIELD
+      settled = true;
+      __timer_cancel(timerId);
+    };
     return Promise.race([Promise.resolve(result), timeout]).then(
       (value) => {
-        settled = true;
-        __timer_cancel(timerId);
         this._blockDepth--;
+        over = true;
+        if (limit === null) off(); // SHIELD
+        else limit.off = off; // SHIELD
         return value;
       },
       (error) => {
-        settled = true;
-        __timer_cancel(timerId);
         this._blockDepth--;
         this._resetAfterConcurrencyFailure(error);
+        off();
         throw error;
       },
     );
@@ -2558,6 +2718,7 @@ class DurableObjectState {
   }
   _ready() { return this._gate; }
   getWebSockets(tag) {
+    if (this._aborted) return []; // SHIELD
     return __socketsOf(this.#scope, tag); // SHIELD
   } // SHIELD
   getTags(ws) {
@@ -2574,11 +2735,7 @@ class DurableObjectState {
       throw new Error("only hibernatable websockets can have tags."); // SHIELD
     return Array.from(ws._tags);
   }
-  acceptWebSocket(ws, tags) {
-    if (__heap_over_admission_share())
-      throw new Error(
-        "the isolate is near its V8 heap limit, so it refused a " +
-        "WebSocket (see CELLOBJECTS_V8_HEAP_LIMIT_MB)");
+  acceptWebSocket(ws, tags) { // SHIELD
     if (!__isSocket(ws)) // SHIELD
       throw new TypeError(
         "Failed to execute 'acceptWebSocket' on 'DurableObjectState': " + // SHIELD
@@ -2673,12 +2830,13 @@ function _instance(scope) {
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(__OWN, scope); // SHIELD
     try { // SHIELD
-      inst = new cls(state, __cell.env);
+      inst = __asObject(scope, () => new cls(state, __cell.env)); // SHIELD
     } catch (error) {
       state._aborted = true; // SHIELD
       __storage_cancel_pending_puts(scope);
-      throw error;
-    }
+      __endHandles(scope, error); // SHIELD
+      throw error; // SHIELD
+    } // SHIELD
     Object.defineProperty(inst, "__cellobjectsState", { value: state });
     state._rpcOk = __cell.compat.jsRpc ||
       __cell.doExports[className] === true;
@@ -2720,12 +2878,26 @@ const __endActorEventsForContext = (context) => {
   }
 };
 const __incomingRequestSignals = new Map();
+const __followersOf = new __PrivateTable(); // SHIELD
+const __sourcesOf = new __PrivateTable(); // SHIELD
 const __abortSignal = (signal, reason) => {
   if (signal.aborted) return;
-  signal.aborted = true;
-  signal.reason = reason;
-  signal.dispatchEvent(new Event("abort"));
-};
+  const followers = (__followersOf.get(signal) ?? []).filter((one) => !one.aborted); // SHIELD
+  __followersOf.delete(signal); // SHIELD
+  const ended = [signal, ...followers]; // SHIELD
+  for (const one of ended) { // SHIELD
+    one.aborted = true; // SHIELD
+    one.reason = reason; // SHIELD
+  } // SHIELD
+  for (const one of ended) { // SHIELD
+    __endBodies(one); // SHIELD
+    one.dispatchEvent(new Event("abort")); // SHIELD
+  } // SHIELD
+}; // SHIELD
+const __listened = (signal) => (signal._listeners?.get("abort")?.length ?? 0) > 0 || // SHIELD
+  typeof signal.onabort === "function"; // SHIELD
+const __signalWatched = (signal) => !signal.aborted && // SHIELD
+  [signal, ...(__followersOf.get(signal) ?? [])].some(__listened); // SHIELD
 const __abortIncomingRequest = __cellobjects.__abortIncomingRequest = (requestId) => {
   const signal = __incomingRequestSignals.get(String(requestId));
   if (signal && !signal.aborted) {
@@ -2736,9 +2908,7 @@ const __abortIncomingRequest = __cellobjects.__abortIncomingRequest = (requestId
 };
 __cellobjects.__requestSignalWatched = (requestId) => { // SHIELD
   const signal = __incomingRequestSignals.get(String(requestId));
-  if (!signal || signal.aborted) return false; // SHIELD
-  return (signal._listeners?.get("abort")?.length ?? 0) > 0 || // SHIELD
-    typeof signal.onabort === "function"; // SHIELD
+  return signal !== undefined && __signalWatched(signal); // SHIELD
 };
 __cellobjects.__registerIncomingRequest = (requestId, request) => {
   __incomingRequestSignals.set(String(requestId), request.signal);
@@ -2752,9 +2922,14 @@ const __endInstance = __cellobjects.__endInstance = (scope, id, reason, mark) =>
   if (state !== undefined && state._instance === id) { // SHIELD
     state._aborted = true; // SHIELD
     __storage_cancel_pending_puts(scope);
-    state.facets?._release(); // SHIELD
+    const error = state._resetError ?? new Error(reason); // SHIELD
+    __releaseFacets(state, error); // SHIELD
     delete __cell.instances[scope];
-    __breakHandles(scope, state._resetError ?? new Error(reason)); // SHIELD
+    for (const [id, ws] of __sockets) // SHIELD
+      if (__isSocket(ws) && __socketScope(ws) === scope && !ws._hibernatable) __sockets.delete(id); // SHIELD
+    __endHandles(scope, error); // SHIELD
+  } else if (instance === undefined) { // SHIELD
+    __endHandles(scope, new Error(reason)); // SHIELD
   } // SHIELD
   __brokenActors.delete(scope);
   const block = __cellBlocks.get(scope);
@@ -2837,8 +3012,13 @@ const __awaitCancellableDoCall = (operation, signal) => {
     __do_call_cancel(operation.__cellobjectsCancelId);
     return Promise.reject(signal.reason);
   }
-  return __raceCallerAbort(operation, signal,
-    () => __do_call_cancel(operation.__cellobjectsCancelId));
+  return __raceCallerAbort(operation, signal, () => { // SHIELD
+    __do_call_cancel(operation.__cellobjectsCancelId);
+    operation.then((late) => { // SHIELD
+      const { streamId } = __jsonParse(late); // SHIELD
+      if (streamId !== undefined) __http_stream_cancel(streamId); // SHIELD
+    }).catch(() => {});
+  });
 };
 const __STATUS_TEXT = {
   100: "Continue", 101: "Switching Protocols", 102: "Processing",
@@ -2942,6 +3122,8 @@ const __lazyRedirectState = (req) => {
     return state;
   };
 };
+const __ONE_SITES_HEADERS = ["authorization", "cookie", "cookie2", // SHIELD
+  "proxy-authorization", "www-authenticate", "host"]; // SHIELD
 const __followThrough = async (first, req, replay, send) => {
   let response = first;
   const urls = [__withoutFragment(req.url)];
@@ -2953,7 +3135,7 @@ const __followThrough = async (first, req, replay, send) => {
   for (;;) {
     if (!__SERVICE_REDIRECT_STATUSES.has(response.status)) break;
     const location = response.headers.get("location");
-    if (location === null) break;
+    if (location === null && req.redirect !== "error") break; // SHIELD
     if (state === null) {
       state = typeof replay === "function" ? replay() : replay;
       method = state.method;
@@ -2977,13 +3159,14 @@ const __followThrough = async (first, req, replay, send) => {
     if (response.status !== 303 && body === null)
       throw new TypeError(__ONE_TIME_BODY_REDIRECT);
     if ((response.status === 301 || response.status === 302) && method === "POST" ||
-        response.status === 303 && method !== "GET" && method !== "HEAD") {
-      method = "GET";
+        response.status === 303) { // SHIELD
+      if (method !== "HEAD") method = "GET"; // SHIELD
       body = undefined;
       headers.delete("content-length");
       headers.delete("transfer-encoding");
     }
-    if (new URL(current).origin !== next.origin) headers.delete("authorization");
+    if (new URL(current).origin !== next.origin)
+      for (const name of __ONE_SITES_HEADERS) headers.delete(name); // SHIELD
     const url = __withoutFragment(next.href);
     urls.push(url);
     const init = { method, headers: new Headers(headers), redirect: "manual" };
@@ -2996,318 +3179,36 @@ const __followThrough = async (first, req, replay, send) => {
   if (urls.length > 1) response.redirected = true;
   return response;
 };
-const __outboundMeta = new WeakMap();
-const __loaderServiceMarker = "__cellobjects$loaderSvc";
-__cellobjects.__makeLoader = () => {
-  const byName = new Map();
-  const loaderOptions = (method, options, supportsLimits) => {
-    if (options === null || options === undefined) return undefined;
-    if (typeof options !== "object")
-      throw new TypeError(method + "() options must be an object.");
-    const extra = Object.keys(options).filter(
-      (key) => key !== "props" && !(supportsLimits && key === "limits"));
-    if (extra.length !== 0)
-      throw new TypeError(
-        method + '() does not support the option "' + extra.join('", "') +
-        '".');
-    return options;
-  };
-  const loaderPropsSc = (method, options) => {
-    const props = loaderOptions(method, options, false)?.props;
-    if (props === undefined) return undefined;
-    return __rpcOut(props, false);
-  };
-  const loaderEntrypointOptions = (options) => {
-    options = loaderOptions("getEntrypoint", options, true);
-    const props = options?.props;
-    return {
-      propsSc: props === undefined ? undefined : __rpcOut(props, false),
-      limitsJson: JSON.stringify(options?.limits ?? null),
-    };
-  };
-  const makeEntrypoint = (loadPromise, entrypoint, propsSc, limitsJson) => {
-    const sendOnce = async (req) => {
-        const { id, tails } = await loadPromise;
-        const signal = req._signalForSubrequests;
-        if (signal?.aborted) throw signal.reason;
-        const headers = JSON.stringify(req.headers.__cellobjectsHeaderList);
-        const { body, streamId } = await __subrequestBody(req);
-        const loaded = __loader_fetch(
-          id, req.url, req.method, body, headers, streamId, entrypoint,
-          propsSc === undefined ? new Uint8Array() : propsSc,
-          limitsJson, tails.length !== 0, signal != null);
-        const dispatch = tails.length === 0 ? loaded : loaded[0];
-        const response = signal
-          ? __awaitCancellableDoCall(dispatch, signal)
-          : dispatch;
-        if (tails.length !== 0) {
-          const delivery = loaded[1]
-            .then((report) => JSON.parse(report))
-            .then((events) => Promise.allSettled(
-              tails.map((tail) => tail.tail(events))))
-            .then((results) => {
-              for (const result of results) {
-                if (result.status === "rejected")
-                  console.error("Tail Worker failed:", result.reason);
-              }
-            })
-            .catch((error) => console.error("Tail delivery failed:", error));
-          __registerWaitUntil(delivery);
-        }
-        const r = JSON.parse(await response);
-        const responseBody = r.streamId !== undefined
-          ? new CellObjectsHttpBodyStream(r.streamId)
-          : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
-        return __wrapServiceResponse(
-          new Response(responseBody, { status: r.status, headers: r.headers }),
-          req.url);
-    };
-    const target = {
-      async fetch(input, init) {
-        const req = new Request(input, init);
-        const replay = __lazyRedirectState(req);
-        return __followThrough(await sendOnce(req), req, replay,
-          (url, next) => sendOnce(new Request(url, next)));
-      },
-    };
-    const session = {
-      get: () => Promise.reject(new Error(
-        "Awaitable properties on loaded workers are not supported yet.")),
-      call: (path, args) => (async () => {
-        if (path.length !== 1)
-          throw new Error(
-            "Pipelined property paths on loaded workers are not supported " +
-            "yet.");
-        const { id } = await loadPromise;
-        return __rpcDes(
-          await __loader_rpc(id, entrypoint, path[0], __rpcOut(args, false),
-            propsSc, limitsJson));
-      })(),
-    };
-    return new Proxy(target, {
-      get: (base, prop) => {
-        if (prop === "then") return undefined;
-        if (Reflect.has(base, prop)) return Reflect.get(base, prop);
-        if (typeof prop !== "string") return undefined;
-        return __makeNode(session, [prop], null);
-      },
-    });
-  };
-  const finalizer = new FinalizationRegistry(({ id, name, ref }) => {
-    if (ref !== undefined && byName.get(name) === ref) byName.delete(name);
-    if (id !== undefined) __loader_drop(id);
-  });
-  const track = (loadPromise, name, ref) => {
-    const held = { id: undefined, name, ref };
-    finalizer.register(loadPromise, held, loadPromise);
-    loadPromise.then(({ id }) => { held.id = id; }, () => {});
-    return loadPromise;
-  };
-  const makeStub = (loadPromise, name, ref) => {
-    const drop = () => {
-      if (ref !== undefined && byName.get(name) === ref) byName.delete(name);
-      finalizer.unregister(loadPromise);
-      loadPromise.then(({ id }) => __loader_drop(id), () => {});
-    };
-    const stub = {
-      getEntrypoint(name = null, options = {}) {
-        const { propsSc, limitsJson } = loaderEntrypointOptions(options);
-        return makeEntrypoint(
-          loadPromise, name === null ? "default" : String(name),
-          propsSc, limitsJson);
-      },
-      getDurableObjectClass(name = null, options = {}) {
-        return __makeDurableObjectClass(
-          loadPromise, name, loaderPropsSc("getDurableObjectClass", options));
-      },
-      dispose: drop,
-    };
-    if (typeof Symbol.dispose === "symbol") stub[Symbol.dispose] = drop;
-    return stub;
-  };
-  const toBytes = (v) => v instanceof ArrayBuffer ? new Uint8Array(v)
-    : ArrayBuffer.isView(v)
-      ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null;
-  const moduleKinds = [
-    "js", "cjs", "py", "text", "data", "json", "wasm",
-  ];
-  const encodeLoaderEnv = (value) => {
-    if (value === undefined || value === null)
-      return { env: undefined, envRoutes: [] };
-    const envRoutes = [];
-    const seen = new Map();
-    const project = (v) => {
-      if (v === null ||
-          (typeof v !== "object" && typeof v !== "function")) return v;
-      const cached = seen.get(v);
-      if (cached !== undefined) return cached;
-      const route = __outboundMeta.get(v);
-      if (route !== undefined) {
-        const marker = { [__loaderServiceMarker]: envRoutes.length };
-        seen.set(v, marker);
-        envRoutes.push([
-          route.script,
-          route.entrypoint,
-          route.propsSc ?? (route.props === undefined
-            ? new Uint8Array() : __rpcOut(route.props, false)),
-        ]);
-        return marker;
-      }
-      if (Object.prototype.hasOwnProperty.call(v, __loaderServiceMarker))
-        throw new DOMException(
-          `Worker Loader env contains the reserved key ` +
-          `${JSON.stringify(__loaderServiceMarker)}.`,
-          "DataCloneError");
-      if (typeof v === "function" || v instanceof __cf.RpcTarget ||
-          __stubMeta.has(v) || __doStubMeta.has(v))
-        throw new DOMException(
-          "Worker Loader env supports only Service Binding capabilities.",
-          "DataCloneError");
-      if (v instanceof Map) {
-        const out = new Map();
-        seen.set(v, out);
-        for (const [key, item] of v) out.set(project(key), project(item));
-        return out;
-      }
-      if (v instanceof Set) {
-        const out = new Set();
-        seen.set(v, out);
-        for (const item of v) out.add(project(item));
-        return out;
-      }
-      const proto = Object.getPrototypeOf(v);
-      if (!Array.isArray(v) && proto !== Object.prototype && proto !== null)
-        return v;
-      const out = Array.isArray(v) ? [] : {};
-      seen.set(v, out);
-      for (const key of Object.keys(v)) out[key] = project(v[key]);
-      return out;
-    };
-    return { env: __sc_encode(project(value)), envRoutes };
-  };
-  const encodeModules = (c) => {
-    if (c === null || typeof c !== "object" || c.modules === null
-        || typeof c.modules !== "object")
-      return { config: c, wasm: [], outbound: undefined, tails: [] };
-    if (typeof c.compatibilityDate !== "string")
-      throw new Error(`Invalid compatibility date: ${c.compatibilityDate}`);
-    const modules = {};
-    const wasm = [];
-    for (const [name, value] of Object.entries(c.modules)) {
-      const wrapped = value !== null && typeof value === "object" ? value : {};
-      const explicitKinds = moduleKinds.filter((kind) =>
-        Object.prototype.hasOwnProperty.call(wrapped, kind)
-      );
-      if (value !== null && typeof value === "object" &&
-          !(value instanceof WebAssembly.Module) && explicitKinds.length !== 1)
-        throw new TypeError(
-          "Each module must contain exactly one of 'js', 'cjs', 'text', " +
-          `'data', 'json', 'py', or 'wasm'. Module '${name}' contained ` +
-          `${explicitKinds.length} properties.`);
-      const kind = explicitKinds[0];
-      if (kind === "js") {
-        const source = wrapped[kind];
-        if (typeof source !== "string")
-          throw new TypeError(
-            `Worker Loader module ${JSON.stringify(name)} field ` +
-            `${JSON.stringify(kind)} must be a string.`);
-        modules[name] = source;
-        continue;
-      }
-      const bytes = kind === "wasm" ? toBytes(wrapped.wasm) : null;
-      if (bytes !== null) wasm.push([name, bytes]);
-      else modules[name] = value;
-    }
-    let outbound;
-    let outboundProps;
-    if (Object.prototype.hasOwnProperty.call(c, "globalOutbound")) {
-      if (c.globalOutbound === undefined) {
-        outbound = undefined;
-      } else if (c.globalOutbound === null) {
-        outbound = null;
-      } else {
-        const meta = __outboundMeta.get(c.globalOutbound);
-        if (meta === undefined)
-          throw new TypeError("globalOutbound must be a Fetcher or null.");
-        outboundProps = meta.propsSc ?? (meta.props === undefined
-          ? new Uint8Array()
-          : __rpcOut(meta.props, false));
-        outbound = JSON.stringify({
-          script: meta.script,
-          entrypoint: meta.entrypoint,
-        });
-      }
-    }
-    const { env, envRoutes } = encodeLoaderEnv(c.env);
-    let tails = [];
-    if (Object.prototype.hasOwnProperty.call(c, "tails")) {
-      if (!Array.isArray(c.tails))
-        throw new TypeError("tails must be an array of Fetchers.");
-      tails = c.tails.map((tail) => {
-        if (!__outboundMeta.has(tail))
-          throw new TypeError("tails must be an array of Fetchers.");
-        return tail;
-      });
-    }
-    const {
-      globalOutbound: _globalOutbound,
-      env: _env,
-      tails: _tails,
-      ...rest
-    } = c;
-    return {
-      config: { ...rest, modules }, wasm, outbound, outboundProps,
-      env, envRoutes, tails,
-    };
-  };
-  const loadFrom = (getCode) =>
-    Promise.resolve().then(getCode)
-      .then((c) => {
-        const {
-          config, wasm, outbound, outboundProps, env, envRoutes, tails,
-        } = encodeModules(c);
-        const id = __loader_load(
-          JSON.stringify(config), wasm, outbound, outboundProps, env,
-          envRoutes, tails.length !== 0);
-        return { id, tails };
-      });
-  return {
-    load(code) { return makeStub(track(loadFrom(() => code))); },
-    get(name, getCode) {
-      let ref = byName.get(name);
-      let loadPromise = ref?.deref();
-      if (loadPromise === undefined) {
-        loadPromise = loadFrom(getCode);
-        ref = new WeakRef(loadPromise);
-        byName.set(name, ref);
-        track(loadPromise, name, ref);
-      }
-      return makeStub(loadPromise, name, ref);
-    },
-  };
-};
+const { outboundMeta: __outboundMeta } = __loaderService(); // SHIELD
 
-const __bindingProps = (propsSc) => // SHIELD
-  propsSc?.length ? __sc_decode(propsSc) : undefined; // SHIELD
 const __parseBindingProps = JSON.parse; // SHIELD
-__cellobjects.__makeConfiguredServiceBinding = (script, entrypoint, json) => // SHIELD
-  __makeServiceBinding(script, entrypoint, // SHIELD
-    json === "" ? undefined : __sc_encode(__parseBindingProps(json))); // SHIELD
+const __bindingProps = (props) => // SHIELD
+  typeof props === "string" ? __parseBindingProps(props) // SHIELD
+    : props?.length ? __sc_decode(props) : undefined; // SHIELD
+__cellobjects.__makeConfiguredServiceBinding = // SHIELD
+  (binding, script, entrypoint, json) => // SHIELD
+    __makeServiceBinding(binding, script, entrypoint, // SHIELD
+      json === "" ? undefined : __sc_encode(__parseBindingProps(json))); // SHIELD
+
+const __cfJson = (req) => JSON.stringify(req.cf) ?? ""; // SHIELD
+const __cfOf = (json) => json === "" ? undefined : JSON.parse(json); // SHIELD
 
 const __makeServiceBinding = __cellobjects.__makeServiceBinding =
-  (script, entrypoint = null, propsSc = undefined) => {
+  (binding, script, entrypoint = null, propsSc = undefined) => { // SHIELD
+  const exportName = entrypoint ?? "default"; // SHIELD
+  if (entrypoint === "default") entrypoint = null; // SHIELD
   const sendOnce = async (req) => {
     const signal = req._signalForSubrequests;
     if (signal?.aborted) throw signal.reason;
-    if (script === __cell.script && entrypoint !== null) {
+    if (script === __cell.script && entrypoint !== null) { // SHIELD
       const requestController = new AbortController();
-      const dispatch = __dispatchEntrypointFetch(
-        entrypoint,
-        new Request(req, {
-          signal: requestController.signal,
-          __cellobjectsIncomingSignal: true,
-          redirect: "manual",
-        }), propsSc); // SHIELD
+      const received = new Request(req, { // SHIELD
+        signal: requestController.signal,
+        __cellobjectsIncomingSignal: true,
+        redirect: "manual",
+      });
+      const dispatch = __callInside( // SHIELD
+        () => __dispatchEntrypointFetch(entrypoint, received, propsSc)); // SHIELD
       const response = signal
         ? await __raceCallerAbort(dispatch, signal, () =>
             requestController.abort(
@@ -3319,40 +3220,23 @@ const __makeServiceBinding = __cellobjects.__makeServiceBinding =
     }
     if (script === __cell.script && entrypoint === null &&
         typeof __cell.selfFetch === "function") {
-      if (__cell.svcDepth >= 8)
-        throw new Error(
-          "Service binding recursion limit exceeded (8)");
-      __cell.svcDepth = (__cell.svcDepth || 0) + 1;
-      const ctx = __beginEvent(__bindingProps(propsSc)); // SHIELD
-      try {
-        const received = new Request(req, { redirect: "manual" });
-        return __wrapServiceResponse(
-          await __ctxRun(undefined,
-            () => __cell.selfFetch(received, __cell.env, ctx)),
-          req.url);
-      } finally {
-        __cell.svcDepth--;
-        __endEvent();
-      }
+      const received = new Request(req, { redirect: "manual" });
+      const response = await __callInside(() => __handleInside( // SHIELD
+        __bindingProps(propsSc), // SHIELD
+        (ctx) => __cell.selfFetch(received, __cell.env, ctx))); // SHIELD
+      return __wrapServiceResponse(response, req.url);
     }
+    const upload = __streamedBody(req), { body, streamId } = upload; // SHIELD
+    __sayEmptyBody(req, body, streamId); // SHIELD
     const headers = JSON.stringify(req.headers.__cellobjectsHeaderList);
-    const { body, streamId } = await __subrequestBody(req);
-    const r = __hostAnswer(await (signal // SHIELD
-      ? __awaitCancellableDoCall(
-        __svc_call_cancellable(
-          script, req.url, req.method, body, headers, streamId, entrypoint,
-          propsSc),
-        signal)
-      : __svc_call(
-        script, req.url, req.method, body, headers, streamId, entrypoint,
-        propsSc)));
-    const responseBody = r.streamId !== undefined
-      ? new CellObjectsHttpBodyStream(r.streamId)
-      : r.body !== undefined
-        ? r.body
-        : Uint8Array.from(r.bodyBytes || []);
+    let call;
+    const r = __hostAnswer(await __withUpload(upload, () => { // SHIELD
+      call = (signal ? __svc_call_cancellable : __svc_call)( // SHIELD
+        binding, req.url, req.method, body, headers, streamId, exportName, propsSc, __cfJson(req)); // SHIELD
+      return signal ? __awaitCancellableDoCall(call, signal) : call; // SHIELD
+    })); // SHIELD
     return __wrapServiceResponse(
-      __setResponseTarget(new __Response(responseBody, { // SHIELD
+      __setResponseTarget(new __Response(__answerBody(r, signal, call, upload), { // SHIELD
         status: r.status, headers: r.headers,
       }), r.wsTarget), // SHIELD
       req.url);
@@ -3387,20 +3271,22 @@ const __makeServiceBinding = __cellobjects.__makeServiceBinding =
       cron: options.cron === undefined ? "" : String(options.cron),
       noRetry() { noRetry = true; },
     };
-    const ctx = __beginEvent(__bindingProps(propsSc)); // SHIELD
-    try {
-      await __cell.selfScheduled(ctrl, __cell.env, ctx);
-      return { outcome: "ok", noRetry };
-    } finally {
-      const drain = __endEvent();
-      if (drain !== null) await drain;
-    }
+    return __callInside(async () => { // SHIELD
+      const ctx = __beginEvent(__bindingProps(propsSc)); // SHIELD
+      try { // SHIELD
+        await __ctxRun(undefined,
+          () => __cell.selfScheduled(ctrl, __cell.env, ctx)); // SHIELD
+        return { outcome: "ok", noRetry };
+      } finally {
+        const drain = __endEvent();
+        if (drain !== null) await drain;
+      }
+    });
   },
   };
-  const rpcEntrypoint = entrypoint === null ? "default" : entrypoint;
   const session = __entrypointSession(
-    rpcEntrypoint, script === __cell.script, script, undefined, propsSc);
-  const binding = new Proxy(target, {
+    exportName, script === __cell.script, binding, undefined, propsSc); // SHIELD
+  const fetcher = new Proxy(target, { // SHIELD
     getPrototypeOf: () => __cf.ServiceStub.prototype,
     get: (base, prop) => {
     if (prop === "then") return undefined;
@@ -3410,47 +3296,10 @@ const __makeServiceBinding = __cellobjects.__makeServiceBinding =
       return (name) => __makeNode(session, [String(name)], null);
     return __makeNode(session, [prop], null);
   }});
-  __outboundMeta.set(binding, { script, entrypoint, propsSc });
-  return binding;
+  __outboundMeta.set(fetcher, { binding, exportName, propsSc }); // SHIELD
+  return fetcher; // SHIELD
 };
 
-__cellobjects.__installLoaderEnv = (bytes, routes) => {
-  const env = __sc_decode(bytes);
-  const seen = new Set();
-  const revive = (v) => {
-    if (v === null || typeof v !== "object") return v;
-    const routeIndex = Object.prototype.hasOwnProperty.call(
-        v, __loaderServiceMarker) ? v[__loaderServiceMarker] : undefined;
-    if (Number.isSafeInteger(routeIndex) && routeIndex >= 0) {
-      const routeOffset = routeIndex * 3;
-      if (!Number.isSafeInteger(routeOffset) || routeOffset + 2 >= routes.length)
-        throw new DOMException(
-          "Worker Loader env contains an invalid capability.",
-          "DataCloneError");
-      return __makeServiceBinding(
-        routes[routeOffset], routes[routeOffset + 1], routes[routeOffset + 2]);
-    }
-    if (seen.has(v)) return v;
-    seen.add(v);
-    if (v instanceof Map) {
-      const entries = [...v];
-      v.clear();
-      for (const [key, item] of entries) v.set(revive(key), revive(item));
-      return v;
-    }
-    if (v instanceof Set) {
-      const items = [...v];
-      v.clear();
-      for (const item of items) v.add(revive(item));
-      return v;
-    }
-    if (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype ||
-        Object.getPrototypeOf(v) === null)
-      for (const key of Object.keys(v)) v[key] = revive(v[key]);
-    return v;
-  };
-  Object.assign(__cell.env, revive(env));
-};
 const __dataCloneError = (error) => new DOMException(
   String(error && error.message || error), "DataCloneError");
 const __rpcUnsupportedType = (value) => new DOMException(
@@ -3458,12 +3307,12 @@ const __rpcUnsupportedType = (value) => new DOMException(
   (__util_constructor_name(value) || "Object") +
   '". This type does not support serialization.',
   "DataCloneError");
+const __setOwn = (target, key, value) => Object.defineProperty(target, key, { // SHIELD
+  value, enumerable: true, configurable: true, writable: true,
+});
 const __rpcProject = (value) => {
   const seen = new Map();
-  const originals = new WeakMap();
-  const set = (target, key, value) => Object.defineProperty(target, key, {
-    value, enumerable: true, configurable: true, writable: true,
-  });
+  const originals = new __PrivateTable(); // SHIELD
   const project = (v) => {
     if (v === null || (typeof v !== "object" && typeof v !== "function"))
       return v;
@@ -3500,7 +3349,7 @@ const __rpcProject = (value) => {
       const out = new Array(v.length);
       seen.set(v, out);
       originals.set(out, v);
-      for (const key of Object.keys(v)) set(out, key, project(v[key]));
+      for (const key of Object.keys(v)) __setOwn(out, key, project(v[key])); // SHIELD
       return out;
     }
     if (Object.getPrototypeOf(v) !== Object.prototype)
@@ -3508,7 +3357,7 @@ const __rpcProject = (value) => {
     const out = {};
     seen.set(v, out);
     originals.set(out, v);
-    for (const key of Object.keys(v)) set(out, key, project(v[key]));
+    for (const key of Object.keys(v)) __setOwn(out, key, project(v[key])); // SHIELD
     return out;
   };
   return { tree: project(value), originals };
@@ -3521,20 +3370,80 @@ const __tagged = (tag, sc) => {
 };
 let __nextCtxId = 1;
 const __ctxKey = Symbol("cellobjects.ctx");
+const __objectCtxs = new Map(); // SHIELD
+let __nextObjectCtxId = -1; // SHIELD
 const __ctxNow = () => {
+  const framed = __als_get()?.get(__ctxKey); // SHIELD
+  if (framed > 0) return framed; // SHIELD
+  const running = __running_object(); // SHIELD
+  return running === "" ? framed : __objectCtxs.get(running); // SHIELD
+}; // SHIELD
+const __scopeKey = Symbol("cellobjects.scope"); // SHIELD
+const __codeScope = () => // SHIELD
+  __running_object() || (__als_get()?.get(__scopeKey) ?? ""); // SHIELD
+const __roomKey = Symbol("cellobjects.room"); // SHIELD
+let __hadFacets = false; // SHIELD
+const __roomOf = (scope) => { // SHIELD
+  const facet = __cell.facetConfigs[scope];
+  if (facet !== undefined || !__hadFacets) return facet?.room; // SHIELD
   const frame = __als_get();
-  return frame === undefined ? undefined : frame.get(__ctxKey);
-};
-const __ctxRun = (id, fn) => {
+  return frame?.get(__scopeKey) === scope ? frame.get(__roomKey) : undefined; // SHIELD
+}; // SHIELD
+const __callerScope = () => // SHIELD
+  __hadFacets ? __running_object(__codeScope()) : __dialScope(); // SHIELD
+const __ctxRun = (id, fn, scope) => { // SHIELD
   const prior = __als_get();
   const frame = new Map(prior);
   frame.set(__ctxKey, id ?? __nextCtxId++);
+  if (scope !== undefined) { // SHIELD
+    const room = __cell.facetConfigs[scope]?.room; // SHIELD
+    __hadFacets ||= room !== undefined; // SHIELD
+    frame.set(__scopeKey, scope); // SHIELD
+    if (__hadFacets) frame.set(__roomKey, room); // SHIELD
+  } // SHIELD
   __als_set(frame);
   try {
     return fn();
   } finally {
     __als_set(prior);
   }
+};
+const __asObject = (scope, fn) => { // SHIELD
+  let id = __objectCtxs.get(scope); // SHIELD
+  if (id === undefined) __objectCtxs.set(scope, id = __nextObjectCtxId--); // SHIELD
+  return __ctxRun(id, fn, scope); // SHIELD
+}; // SHIELD
+__cellobjects.__frameHere = (kept) => { // SHIELD
+  const now = __als_get(), ours = [__ctxKey, __scopeKey, __roomKey]; // SHIELD
+  if (ours.every((key) => kept?.get(key) === now?.get(key))) return kept; // SHIELD
+  const frame = new Map(kept); // SHIELD
+  for (const key of ours) frame.set(key, now?.get(key)); // SHIELD
+  return frame; // SHIELD
+}; // SHIELD
+const __chainKey = Symbol("cellobjects.chain"); // SHIELD
+let __callsInside = 0; // SHIELD
+const __lettingOthersIn = (answer) => ++__callsInside <= 100 ? answer // SHIELD
+  : Promise.resolve(answer).finally(async () => { // SHIELD
+    try { await __op_timer(__timer_alloc(), 0); } catch {   } // SHIELD
+  }); // SHIELD
+const __callInside = async (call) => { // SHIELD
+  const frame = __als_get();
+  const { depth, beneath } = // SHIELD
+    frame?.get(__chainKey) ?? { depth: 0, beneath: { calls: 0, since: __dateNow() } }; // SHIELD
+  if (depth === 32) // SHIELD
+    throw new Error("Subrequest depth limit exceeded. This request " + // SHIELD
+      "recursed through Workers too many times."); // SHIELD
+  if (depth > 0) { // SHIELD
+    const now = __dateNow(); // SHIELD
+    if (now - beneath.since >= 60000) { beneath.since = now; beneath.calls = 0; } // SHIELD
+    if (++beneath.calls > 1000) // SHIELD
+      throw new Error("Too many calls to other Workers beneath one call (limit 1000 a minute)."); // SHIELD
+  } // SHIELD
+  __charge_subrequest(); // SHIELD
+  const deeper = new Map(frame); // SHIELD
+  deeper.set(__chainKey, { depth: depth + 1, beneath }); // SHIELD
+  __als_set(deeper); // SHIELD
+  try { return __lettingOthersIn(call()); } finally { __als_set(frame); } // SHIELD
 };
 const __ctxError = (kind) => new Error(
   "Cannot perform I/O on behalf of a different request. I/O " +
@@ -3550,6 +3459,8 @@ const __objectCtxError = (kind) => new Error( // SHIELD
   "from a different Durable Object in the same isolate. This is a " + // SHIELD
   "limitation of Cloudflare Workers which allows us to improve " +
   "overall performance. (I/O type: " + kind + ")");
+const __foreignCtxError = (kind) => // SHIELD
+  (__ctxNow() < 0 ? __objectCtxError : __ctxError)(kind); // SHIELD
 const __abortedCtxs = new Map();
 class __ActorAbort { constructor(reason) { this.reason = reason; } }
 const __postAbortError = (aborted) => aborted instanceof __ActorAbort
@@ -3579,11 +3490,11 @@ const __ctxUnregister = (meta) => {
   set.delete(meta);
   if (set.size === 0) __ctxStubs.delete(meta.ctx);
 };
-const __ctxEnd = (id) => {
+const __ctxEnd = (id, collected = false) => { // SHIELD
   const set = __ctxStubs.get(id);
   if (set === undefined) return;
   __ctxStubs.delete(id);
-  for (const meta of set) __disposeStub(meta);
+  for (const meta of set) __disposeStub(meta, collected); // SHIELD
 };
 const __ctxAbort = (id, reason) => {
   if (id === undefined || __abortedCtxs.has(id)) return;
@@ -3592,31 +3503,46 @@ const __ctxAbort = (id, reason) => {
     : reason;
   __abortedCtxs.set(id, stored);
   __ctxEnd(id);
+  __ctxRejectPending( // SHIELD
+    id, stored instanceof __ActorAbort ? stored.reason : stored); // SHIELD
+}; // SHIELD
+const __waitingJobs = new Set(); // SHIELD
+const __soon = (job) => { // SHIELD
+  const waiting = () => __waitingJobs.delete(waiting) ? job() : undefined; // SHIELD
+  __waitingJobs.add(waiting); // SHIELD
+  Promise.resolve().then(waiting); // SHIELD
+}; // SHIELD
+__cellobjects.__runWaitingJobs = () => { // SHIELD
+  for (const waiting of __waitingJobs) Promise.resolve().then(waiting); // SHIELD
+}; // SHIELD
+const __ctxRejectPending = (id, reason) => { // SHIELD
   const pending = __ctxPendingOps.get(id);
   if (pending === undefined) return;
   __ctxPendingOps.delete(id);
-  const live =
-    stored instanceof __ActorAbort ? stored.reason : stored;
-  for (const reject of pending) reject(live);
+  for (const reject of pending) __soon(() => reject(reason)); // SHIELD
 };
 const __ctxAbortCurrent =
   (reason) => __ctxAbort(__ctxNow(), reason);
 const __stubEntries = new Map();
 let __reentered = null; // SHIELD
-const __stubMeta = new WeakMap();
-const __doStubMeta = new WeakMap();
+const __stubMeta = new __PrivateTable(); // SHIELD
+const __doStubMeta = new __PrivateTable(); // SHIELD
 let __nextStubId = 1;
 const __stubIsolate = Math.random().toString(36).slice(2);
+const __sectionHere = (scope) => __gate_section(scope, // SHIELD
+  __reentered !== null && __reentered.cell === scope ? __reentered.section : null); // SHIELD
 const __newEntry = (target) => {
-  const scope = __dialScope() || undefined; // SHIELD
-  const entered = __reentered !== null && __reentered.cell === scope // SHIELD
-    ? __reentered.section : null; // SHIELD
+  const scope = __codeScope() || undefined; // SHIELD
   const entry = {
     id: __nextStubId++, target, refs: 1, ctx: __ctxNow(), scope,
-    section: scope === undefined ? null : __gate_section(scope, entered), // SHIELD
+    disposer: target?.[Symbol.dispose], // SHIELD
+    section: scope === undefined ? null : __sectionHere(scope), // SHIELD
     io: String(__io_context_id()), // SHIELD
     hold: 0, // SHIELD
+    asMaker: undefined, // SHIELD
   }; // SHIELD
+  if (entry.io === "" && __hadFacets && __roomOf(scope) !== undefined) // SHIELD
+    new Promise((go) => { entry.asMaker = go; }).then((run) => run()); // SHIELD
   entry.hold = __hold_origin(entry.io); // SHIELD
   __stubEntries.set(entry.id, entry);
   return entry;
@@ -3640,35 +3566,63 @@ const __liftUndo = (ledger) => { // SHIELD
     meta.disposed = false; // SHIELD
     __ctxRegister(meta);
   }
-};
+  for (const entry of ledger.copied) __dropReference(entry); // SHIELD
+}; // SHIELD
+const __liftDrop = ({ made, moved, copied }, collected) => { // SHIELD
+  for (const entry of [...made, ...copied]) __dropReference(entry, collected); // SHIELD
+  for (const { entry } of moved) __dropReference(entry, collected); // SHIELD
+}; // SHIELD
 const __stubFinalizer = new FinalizationRegistry( // SHIELD
   (meta) => __disposeStub(meta, true)); // SHIELD
 const __runDisposer = (entry, run, collected) => { // SHIELD
+  if (entry.ended !== undefined) return __dropOrigin(entry); // SHIELD
+  if (entry.asMaker !== undefined) return __soon(() => entry.asMaker(run)); // SHIELD
   const io = entry.io; // SHIELD
   const made = entry.hold !== 0; // SHIELD
-  Promise.resolve().then(() => { // SHIELD
+  __soon(() => { // SHIELD
     try { // SHIELD
       if (!made) return run(); // SHIELD
       if (!__origin_lives(io)) return; // SHIELD
       return __ctxRun(entry.ctx, // SHIELD
-        () => __with_origin_context(io, run, collected)); // SHIELD
+        () => __with_origin_context(io, run, collected), entry.scope); // SHIELD
     } finally { // SHIELD
       __dropOrigin(entry); // SHIELD
     } // SHIELD
   }); // SHIELD
 };
 const __brokenActors = new Map();
-const __breakHandles = (scope, reason) => { // SHIELD
-  for (const entry of __stubEntries.values())
-    if (entry.scope === scope) { // SHIELD
-      __ctxAbort(entry.ctx, new __ActorAbort(reason));
-      __dropOrigin(entry); // SHIELD
-    } // SHIELD
+const __endHandles = (scope, reason, released = false) => { // SHIELD
+  const held = __objectCtxs.get(scope); // SHIELD
+  __objectCtxs.delete(scope); // SHIELD
+  const ended = new __ActorAbort(reason); // SHIELD
+  const requests = new Set(); // SHIELD
+  for (const entry of __stubEntries.values()) {
+    if (entry.scope !== scope) continue;
+    entry.ended = ended; // SHIELD
+    if (released) { // SHIELD
+      entry.released = true;
+      __stubEntries.delete(entry.id);
+    }
+    __dropOrigin(entry); // SHIELD
+    if (entry.ctx > 0) requests.add(entry.ctx); // SHIELD
+  } // SHIELD
+  if (held !== undefined) { // SHIELD
+    __ctxEnd(held, true); // SHIELD
+    __ctxRejectPending(held, reason); // SHIELD
+  } // SHIELD
+  for (const ctx of requests) __ctxAbort(ctx, ended); // SHIELD
 }; // SHIELD
+const __endedError = (entry) => { // SHIELD
+  if (entry.released) return __releasedStubError(); // SHIELD
+  const ended = entry.ended ?? __abortedCtxs.get(entry.ctx); // SHIELD
+  return ended === undefined ? undefined : __postAbortError(ended); // SHIELD
+};
 const __cellRelease = (scope) => {
-  const released = __cell.instances[scope]; // SHIELD
-  if (released?.__cellobjectsState) released.__cellobjectsState._aborted = true; // SHIELD
-  released?.ctx?.facets?._release(); // SHIELD
+  const released = __cell.instances[scope]?.__cellobjectsState; // SHIELD
+  if (released !== undefined) { // SHIELD
+    released._aborted = true; // SHIELD
+    __releaseFacets(released); // SHIELD
+  } // SHIELD
   delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
@@ -3676,13 +3630,7 @@ const __cellRelease = (scope) => {
   __cellBlocks.delete(scope);
   for (const [id, ws] of __sockets) // SHIELD
     if (__isSocket(ws) && __socketScope(ws) === scope) __sockets.delete(id); // SHIELD
-  for (const entry of __stubEntries.values()) {
-    if (entry.scope !== scope) continue;
-    entry.released = true;
-    __stubEntries.delete(entry.id);
-    __dropOrigin(entry); // SHIELD
-    __ctxAbort(entry.ctx, new __ActorAbort(__releasedStubError()));
-  }
+  __endHandles(scope, __releasedStubError(), true); // SHIELD
 };
 const __releasedStubError = () => new Error(
   "The Durable Object that returned this RPC stub no longer runs on " +
@@ -3692,12 +3640,13 @@ const __disposeStub = (meta, collected = false) => { // SHIELD
   meta.disposed = true;
   __stubFinalizer.unregister(meta); // SHIELD
   __ctxUnregister(meta);
-  const entry = meta.entry;
+  __dropReference(meta.entry, collected); // SHIELD
+}; // SHIELD
+const __dropReference = (entry, collected) => { // SHIELD
   if (--entry.refs > 0) return;
   __stubEntries.delete(entry.id);
-  const disposer = entry.target?.[Symbol.dispose];
-  if (typeof disposer !== "function") return __dropOrigin(entry); // SHIELD
-  __runDisposer(entry, () => disposer.call(entry.target), collected); // SHIELD
+  if (typeof entry.disposer !== "function") return __dropOrigin(entry); // SHIELD
+  __runDisposer(entry, () => entry.disposer.call(entry.target), collected); // SHIELD
 };
 const __stubDisposedError = () =>
   new Error("RPC stub used after being disposed.");
@@ -3706,6 +3655,7 @@ const __rpcNoSuchMethod = (prop) => new TypeError(
   'The RPC receiver does not implement the method "' + prop + '".');
 const __rpcBindMethod = (value, receiver) =>
   Reflect.apply(Function.prototype.bind, value, [receiver]);
+__cellobjects.__bindHandler = __rpcBindMethod; // SHIELD
 const __stubResolve = (target, prop) => {
   if (target instanceof __cf.RpcTarget) {
     if (Object.hasOwn(target, prop) || !(prop in target) ||
@@ -3724,7 +3674,7 @@ const __wsDisconnect = () => new Error(
   "the remote execution context has endeded.");
 const __rsDisconnect = () => new Error(
   "ReadableStream received over RPC disconnected prematurely.");
-const __rpcStreamMeta = new WeakMap();
+const __rpcStreamMeta = new __PrivateTable(); // SHIELD
 const __readableBridge = (reader) => {
   const bridge = {
     done: false,
@@ -3785,7 +3735,7 @@ const __liftStream = (v) => {
     : __writableBridge(v.getWriter());
   return { [key]: __liftEntry(bridge).id, t: __stubIsolate }; // SHIELD
 };
-const __rpcSignalMeta = new WeakMap();
+const __rpcSignalMeta = new __PrivateTable(); // SHIELD
 const __rpcSignalReceivers = new Map();
 const __rpcSignalSourceFinalizer = new FinalizationRegistry(
   (id) => __rpc_signal_release(id));
@@ -3807,19 +3757,24 @@ const __rpcSignalReasonIn = (bytes) => {
     ? new DOMException(reason.m, reason.n)
     : reason.v;
 };
-const __rpcSignalSubscribe = (receiver) => {
+const __rpcSignalSubscribe = (receiver, held) => { // SHIELD
   const signal = receiver.signal.deref();
   if (signal === undefined) return false;
-  const pending = __rpc_signal_wait(receiver.id);
+  const pending = __rpc_signal_wait(receiver.id, receiver.owner); // SHIELD
   receiver.subscription = pending.__cellobjectsRpcSignalSubscription;
   pending.then((reason) => {
-    const target = receiver.signal.deref();
+    const target = held ?? receiver.signal.deref(); // SHIELD
     if (target !== undefined && reason.byteLength !== 0)
       __abortSignal(target, __rpcSignalReasonIn(reason));
   });
   __rpcSignalReceiverFinalizer.unregister(receiver);
   __rpcSignalReceiverFinalizer.register(signal, receiver, receiver);
   return true;
+};
+const __tellAbort = (id, reason) => { // SHIELD
+  const scope = __codeScope(); // SHIELD
+  if (__cell.facetConfigs[scope] === undefined && __roomOf(scope) !== undefined) return; // SHIELD
+  __rpc_signal_abort(id, __rpcSignalReasonOut(reason), scope); // SHIELD
 };
 const __liftSignal = (signal) => {
   let meta = __rpcSignalMeta.get(signal);
@@ -3829,12 +3784,10 @@ const __liftSignal = (signal) => {
     __rpcSignalMeta.set(signal, meta);
     __rpcSignalSourceFinalizer.register(signal, id);
     if (signal.aborted) {
-      __rpc_signal_abort(id, __rpcSignalReasonOut(signal.reason));
+      __tellAbort(id, signal.reason); // SHIELD
     } else {
-      signal.addEventListener("abort", (event) => {
-        __rpc_signal_abort(id,
-          __rpcSignalReasonOut(event.target.reason));
-      }, { once: true });
+      signal.addEventListener("abort",
+        (event) => __tellAbort(id, event.target.reason), { once: true }); // SHIELD
     }
   }
   const marker = { "__cellobjects$sig": meta.id, a: signal.aborted };
@@ -3843,59 +3796,85 @@ const __liftSignal = (signal) => {
 };
 const __rpcSignalRefresh = () => {
   for (const [id, receivers] of __rpcSignalReceivers) {
-    const state = __rpc_signal_poll(id);
     const live = new Set();
     for (const receiver of receivers) {
       const signal = receiver.signal.deref();
       if (signal === undefined) continue;
+      const state = __rpc_signal_poll(id, receiver.owner); // SHIELD
       if (state instanceof Uint8Array)
         __abortSignal(signal, __rpcSignalReasonIn(state));
       else if (state !== null && __rpcSignalSubscribe(receiver))
         live.add(receiver);
     }
-    if (live.size === 0 || state === null || state instanceof Uint8Array)
+    if (live.size === 0)
       __rpcSignalReceivers.delete(id);
     else
       __rpcSignalReceivers.set(id, live);
   }
 };
-const __stubLift = (value, allowCapabilities = true, originals) => {
+const __copyOfTarget = (v) => { // SHIELD
+  const copy = v.dup(); // SHIELD
+  if (typeof v === "function" // SHIELD
+    ? typeof copy === "function" && !(copy instanceof __cf.RpcProperty) && // SHIELD
+      !(copy instanceof __cf.RpcPromise) // SHIELD
+    : copy instanceof __cf.RpcTarget) return copy; // SHIELD
+  throw new DOMException(typeof v === "function" // SHIELD
+    ? "Couldn't create a stub for the function because it has a dup() method " + // SHIELD
+      "which did not return another function. Either remove the dup() method " + // SHIELD
+      "or make sure it returns a function." // SHIELD
+    : "Couldn't create a stub for the RcpTarget because it has a dup() method " + // SHIELD
+      "which did not return another RpcTarget. Either remove the dup() method " + // SHIELD
+      "or make sure it returns an RpcTarget.", "DataCloneError"); // SHIELD
+};
+const __stubLift = (value, allowCapabilities = true, originals, args = false) => { // SHIELD
+  const dup = args && __cell.compat.rpcParamsDupStubs; // SHIELD
   let lifted = false;
   let caps = false;
   const seen = new Map();
+  const markers = []; // SHIELD
+  const disposers = [];
+  const mark = (v, marker) => { // SHIELD
+    lifted = true;
+    seen.set(v, marker);
+    markers.push(marker); // SHIELD
+    return marker;
+  };
   const ctx = __ctxNow();
   const liftBody = (v) => {
     if (v._bodyBytes !== null) return v._bodyBytes;
-    caps = true;
-    return __liftStream(v.body);
+    lifted = caps = true; // SHIELD
+    const marker = __liftStream(v.body); // SHIELD
+    markers.push(marker); // SHIELD
+    return marker;
   };
   const lift = (v) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
-    const meta = __stubMeta.get(v);
+    let meta = __stubMeta.get(v); // SHIELD
     if (meta) {
       if (!allowCapabilities) return v;
-      lifted = true;
       caps = true;
       if (meta.disposed) throw __stubDisposedError();
-      if (meta.ctx !== ctx) throw __ctxError("Client");
-      meta.disposed = true;
-      __ctxUnregister(meta);
-      if (__liftLedger !== null) __liftLedger.moved.push(meta); // SHIELD
-      const marker = { "__cellobjects$stub": meta.entry.id,
-                       t: __stubIsolate, c: meta.callable };
-      seen.set(v, marker);
-      return marker;
+      if (meta.ctx !== ctx) throw __foreignCtxError("Client"); // SHIELD
+      if (dup) { // SHIELD
+        meta.entry.refs++; // SHIELD
+        ledger.copied.push(meta.entry); // SHIELD
+      } else { // SHIELD
+        meta.disposed = true;
+        __ctxUnregister(meta);
+        ledger.moved.push(meta); // SHIELD
+      } // SHIELD
+      return mark(v, { "__cellobjects$stub": meta.entry.id, // SHIELD
+                       t: __stubIsolate, c: meta.callable }); // SHIELD
     }
     const svc = __svcMeta.get(v);
     if (svc !== undefined) {
       if (!allowCapabilities) return v;
-      lifted = true;
       caps = true;
-      const marker = { "__cellobjects$svc": svc.name, t: __stubIsolate };
-      seen.set(v, marker);
+      const marker = // SHIELD
+        mark(v, { "__cellobjects$svc": svc.name, t: __stubIsolate }); // SHIELD
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
     }
@@ -3907,23 +3886,22 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         "DataCloneError");
     if (typeof v === "function" || v instanceof __cf.RpcTarget) {
       if (!allowCapabilities) return v;
-      lifted = true;
       caps = true;
-      const marker = { "__cellobjects$stub": __liftEntry(v).id, // SHIELD
+      let entry;
+      if (dup && typeof v.dup === "function") { // SHIELD
+        entry = __newEntry(__copyOfTarget(v)); // SHIELD
+        ledger.copied.push(entry); // SHIELD
+      } else entry = __liftEntry(v); // SHIELD
+      return mark(v, { "__cellobjects$stub": entry.id, // SHIELD
                        t: __stubIsolate,
-                       c: typeof v === "function" };
-      seen.set(v, marker);
-      return marker;
+                       c: typeof v === "function" }); // SHIELD
     }
     const doId = __doStubMeta.get(v);
     if (doId !== undefined) {
       if (!allowCapabilities) return v;
-      lifted = true;
       caps = true;
-      const marker = { "__cellobjects$do": doId._className,
-                       v: doId._value, n: v.name ?? null };
-      seen.set(v, marker);
-      return marker;
+      return mark(v, { "__cellobjects$do": doId._className, // SHIELD
+                       v: doId._value, n: v.name ?? null }); // SHIELD
     }
     let marker;
     if (v instanceof Headers) {
@@ -3940,7 +3918,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       if (!allowCapabilities) return v;
       marker = { "__cellobjects$req": v.url, m: v.method,
                  h: [...v.headers], r: v.redirect, c: v.cf,
-                 b: liftBody(v) };
+                 b: v.body === null ? null : liftBody(v) };
     } else if (__isResponse(v)) { // SHIELD
       if (!allowCapabilities) return v;
       marker = { "__cellobjects$res": v.status,
@@ -3957,11 +3935,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
     } else if (v instanceof AbortSignal) {
       marker = __liftSignal(v);
     }
-    if (marker !== undefined) {
-      lifted = true;
-      seen.set(v, marker);
-      return marker;
-    }
+    if (marker !== undefined) return mark(v, marker); // SHIELD
     const proto = Object.getPrototypeOf(v);
     if (!Array.isArray(v) &&
         proto !== Object.prototype && proto !== null) {
@@ -3975,19 +3949,19 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
     }
     const out = Array.isArray(v) ? [] : {};
     seen.set(v, out);
-    for (const key of Object.keys(v)) out[key] = lift(v[key]);
+    for (const key of Object.keys(v)) __setOwn(out, key, lift(v[key])); // SHIELD
     const disposerSource = originals?.get(v) ?? v;
     const disposer = disposerSource[Symbol.dispose];
-    if (allowCapabilities && !Array.isArray(v) &&
-        typeof disposer === "function") {
+    if (allowCapabilities && !args && !Array.isArray(v) && // SHIELD
+        typeof disposer === "function" && disposer !== __nothingToEnd) { // SHIELD
       lifted = true;
       caps = true;
-      out["__cellobjects$disp"] =
-        __liftEntry(__rpcBindMethod(disposer, disposerSource)).id; // SHIELD
-    }
-    return out;
-  };
-  const ledger = { made: [], moved: [] }; // SHIELD
+      disposers.push( // SHIELD
+        __liftEntry(__rpcBindMethod(disposer, disposerSource)).id); // SHIELD
+    } // SHIELD
+    return out; // SHIELD
+  }; // SHIELD
+  const ledger = { made: [], moved: [], copied: [] }; // SHIELD
   const outer = __liftLedger; // SHIELD
   __liftLedger = ledger; // SHIELD
   let tree; // SHIELD
@@ -3999,7 +3973,9 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
   } finally { // SHIELD
     __liftLedger = outer; // SHIELD
   } // SHIELD
-  return lifted ? { tree, caps, ledger } : null; // SHIELD
+  return lifted // SHIELD
+    ? { tree: [tree, markers, disposers, __stubIsolate], caps, ledger } // SHIELD
+    : null;
 };
 const __reviveBlob = (marker, bytes) => {
   const blob = marker.n !== undefined
@@ -4021,13 +3997,11 @@ const __adoptBody = (target, bytes) => {
   }
 };
 const __reviveRequest = (marker, url, revive) => {
-  if (!(marker.b instanceof Uint8Array))
-    return new Request(url, { method: marker.m,
-      headers: marker.h, redirect: marker.r, cf: marker.c,
-      body: revive(marker.b) });
+  const bytes = marker.b instanceof Uint8Array;
   const req = new Request(url, { method: marker.m,
-    headers: marker.h, redirect: marker.r, cf: marker.c });
-  __adoptBody(req, marker.b);
+    headers: marker.h, redirect: marker.r, cf: marker.c,
+    body: marker.b === null ? null : bytes ? "" : revive(marker.b) }); // SHIELD
+  if (bytes) __adoptBody(req, marker.b); // SHIELD
   return req;
 };
 const __reviveResponse = (marker, revive) => {
@@ -4091,76 +4065,80 @@ const __reviveSignal = (marker, id) => {
     receivers = new Set();
     __rpcSignalReceivers.set(id, receivers);
   }
-  const receiver = { id, signal: new WeakRef(signal), subscription: null };
+  const receiver =
+    { id, owner: __callerScope(), signal: new WeakRef(signal), subscription: null }; // SHIELD
   receivers.add(receiver);
-  __rpcSignalSubscribe(receiver);
+  __rpcSignalSubscribe(receiver, signal); // SHIELD
   return signal;
 };
-const __stubRevive = (value) => {
+const __markersFromOutside = new Set([ // SHIELD
+  "__cellobjects$sig", "__cellobjects$hdr", "__cellobjects$blob", // SHIELD
+  "__cellobjects$req", "__cellobjects$res", // SHIELD
+]); // SHIELD
+const __stubRevive = ([tree, markers, disposerIds, isolate], local) => { // SHIELD
   const handles = [];
-  const disposers = [];
+  const made = new Map(markers.map((marker) => [marker, undefined])); // SHIELD
   const seen = new Set();
+  const reviveMarker = (v) => { // SHIELD
+    const kind = Object.keys(v)[0]; // SHIELD
+    if (!local && !__markersFromOutside.has(kind)) // SHIELD
+      throw new DOMException(
+        "A value from another isolate holds a function, a stub, an object " + // SHIELD
+        "or a stream, which cannot be used here.", "DataCloneError"); // SHIELD
+    const id = v[kind]; // SHIELD
+    switch (kind) { // SHIELD
+      case "__cellobjects$stub": { // SHIELD
+        const entry = v.t === __stubIsolate
+          ? __stubEntries.get(id) : undefined;
+        if (entry === undefined) return __foreignStub(); // SHIELD
+        const stub = __makeStub(entry, v.c); // SHIELD
+        handles.push(__stubMeta.get(stub)); // SHIELD
+        return stub; // SHIELD
+      } // SHIELD
+      case "__cellobjects$svc": // SHIELD
+        return v.t === __stubIsolate
+          ? __entrypointStub(id, revive(v.p)) : __foreignStub(); // SHIELD
+      case "__cellobjects$do": return __reviveObjectStub(v); // SHIELD
+      case "__cellobjects$hdr": return new Headers(id); // SHIELD
+      case "__cellobjects$blob": return __reviveBlob(v, id); // SHIELD
+      case "__cellobjects$req": return __reviveRequest(v, id, revive); // SHIELD
+      case "__cellobjects$res": return __reviveResponse(v, revive); // SHIELD
+      case "__cellobjects$rs": return __reviveStream(v, id, true, handles); // SHIELD
+      case "__cellobjects$ws": return __reviveStream(v, id, false, handles); // SHIELD
+      case "__cellobjects$sig": return __reviveSignal(v, id); // SHIELD
+      default: throw new TypeError("unknown marker " + kind); // SHIELD
+    } // SHIELD
+  }; // SHIELD
   const revive = (v) => {
     if (v === null || typeof v !== "object") return v;
-    const stubId = v["__cellobjects$stub"];
-    if (stubId !== undefined) {
-      const entry = v.t === __stubIsolate
-        ? __stubEntries.get(stubId) : undefined;
-      const stub = entry === undefined
-        ? __foreignStub()
-        : __makeStub(entry, v.c);
-      const meta = __stubMeta.get(stub);
-      if (meta) handles.push(meta);
-      return stub;
+    if (made.has(v)) { // SHIELD
+      let value = made.get(v); // SHIELD
+      if (value === undefined) made.set(v, value = reviveMarker(v)); // SHIELD
+      return value;
     }
-    const svcName = v["__cellobjects$svc"];
-    if (svcName !== undefined)
-      return v.t === __stubIsolate
-        ? __entrypointStub(svcName, revive(v.p))
-        : __foreignStub();
-    const doClass = v["__cellobjects$do"];
-    if (doClass !== undefined) {
-      const namespace = __cell.makeNamespace(doClass);
-      return namespace.get(
-        new DurableObjectId(doClass, v.v, v.n ?? undefined));
-    }
-    const hdr = v["__cellobjects$hdr"];
-    if (hdr !== undefined) return new Headers(hdr);
-    const blobBytes = v["__cellobjects$blob"];
-    if (blobBytes !== undefined) return __reviveBlob(v, blobBytes);
-    const reqUrl = v["__cellobjects$req"];
-    if (reqUrl !== undefined)
-      return __reviveRequest(v, reqUrl, revive);
-    if (v["__cellobjects$res"] !== undefined)
-      return __reviveResponse(v, revive);
-    const rsId = v["__cellobjects$rs"];
-    if (rsId !== undefined)
-      return __reviveStream(v, rsId, true, handles);
-    const wsId = v["__cellobjects$ws"];
-    if (wsId !== undefined)
-      return __reviveStream(v, wsId, false, handles);
-    const sigId = v["__cellobjects$sig"];
-    if (sigId !== undefined) return __reviveSignal(v, sigId);
     if (seen.has(v)) return v;
     seen.add(v);
-    if (Array.isArray(v)) {
-      for (let i = 0; i < v.length; i++) v[i] = revive(v[i]);
-      return v;
-    }
     const proto = Object.getPrototypeOf(v);
-    if (proto !== Object.prototype && proto !== null) return v;
-    for (const key of Object.keys(v)) {
-      if (key === "__cellobjects$disp") {
-        const entry = __stubEntries.get(v[key]);
-        if (entry) disposers.push(entry);
-        delete v[key];
-        continue;
-      }
-      v[key] = revive(v[key]);
-    }
-    return v;
-  };
-  return { value: revive(value), handles, disposers };
+    if (!Array.isArray(v) && proto !== Object.prototype && proto !== null)
+      return v;
+    __reviveInside(v, revive); // SHIELD
+    return v; // SHIELD
+  }; // SHIELD
+  const value = revive(tree); // SHIELD
+  const disposers = !local || isolate !== __stubIsolate ? [] // SHIELD
+    : disposerIds.map((id) => __stubEntries.get(id)).filter(Boolean); // SHIELD
+  return { value, handles, disposers }; // SHIELD
+}; // SHIELD
+const __reviveInside = (parent, revive) => { // SHIELD
+  for (const key of Object.keys(parent)) { // SHIELD
+    const value = revive(parent[key]); // SHIELD
+    if (value !== parent[key]) __setOwn(parent, key, value); // SHIELD
+  } // SHIELD
+}; // SHIELD
+const __reviveObjectStub = (marker) => { // SHIELD
+  const name = marker["__cellobjects$do"]; // SHIELD
+  return __cell.makeNamespace(name).get( // SHIELD
+    new DurableObjectId(name, marker.v, marker.n ?? undefined)); // SHIELD
 };
 const __foreignStub = () => new Proxy(function () {}, {
   get: (_b, prop) => {
@@ -4171,12 +4149,12 @@ const __foreignStub = () => new Proxy(function () {}, {
   apply: () => Promise.reject(new Error(
     "RPC stubs cannot cross isolate boundaries yet.")),
 });
-const __entrypointReserved = new Set([
+const __instanceReserved = new Set([ // SHIELD
   "constructor", "fetch", "connect", "alarm", "scheduled",
   "webSocketMessage", "webSocketClose", "webSocketError", "dup",
 ]);
-const __entrypointResolve = (inst, prop) => {
-  if (__entrypointReserved.has(prop))
+const __instanceResolve = (inst, prop) => { // SHIELD
+  if (__instanceReserved.has(prop)) // SHIELD
     throw new TypeError("'" + prop +
       "' is a reserved method and cannot be called over RPC.");
   if (Object.hasOwn(inst, prop) || !(prop in inst) ||
@@ -4201,15 +4179,19 @@ const __rpcWalk = async (root, path, args, entrypointRoot) => {
     const meta = __stubMeta.get(value);
     if (meta) {
       if (meta.disposed) throw __stubDisposedError();
+      const ended = __endedError(meta.entry); // SHIELD
+      if (ended !== undefined) throw ended; // SHIELD
       const rest = path.slice(i);
+      if (__crossesFacet(meta.entry.scope)) return await __stubOp(meta, rest, args); // SHIELD
       return await __ctxRun(meta.entry.ctx,
-        () => __rpcWalk(meta.entry.target, rest, args, false));
+        () => __with_origin_context(meta.entry.io, // SHIELD
+          () => __rpcWalk(meta.entry.target, rest, args, false)), meta.entry.scope); // SHIELD
     }
     if (i > 0 && !__walkable(value))
       throw __rpcNoSuchMethod(path[i - 1]);
     const prop = path[i];
     const next = entrypointRoot && i === 0
-      ? __entrypointResolve(value, prop)
+      ? __instanceResolve(value, prop) // SHIELD
       : __stubResolve(value, prop);
     if (i === path.length - 1) {
       if (args === null) return next;
@@ -4228,70 +4210,131 @@ const __rpcWalk = async (root, path, args, entrypointRoot) => {
     throw new TypeError("The RPC stub is not callable.");
   return value(...args);
 };
-const __stubOp = (meta, path, args) => {
+const __crossesFacet = (cell) => { // SHIELD
+  if (!__hadFacets || cell === undefined) return false; // SHIELD
+  const caller = __callerScope(); // SHIELD
+  return __cell.facetConfigs[cell] === undefined // SHIELD
+    ? __roomOf(caller) === cell : caller !== cell; // SHIELD
+}; // SHIELD
+const __waitingCalls = new Map(); // SHIELD
+let __calls = 0; // SHIELD
+const __nextCall = () => __stubIsolate + ":" + ++__calls; // SHIELD
+const __waitingOf = new Map(); // SHIELD
+const __callWaits = (call, given, event, run) => { // SHIELD
+  __waitingCalls.set(call, { event, given, run }); // SHIELD
+  if (event === undefined) return; // SHIELD
+  if (!__waitingOf.has(event)) __waitingOf.set(event, new Set()); // SHIELD
+  __waitingOf.get(event).add(call); // SHIELD
+}; // SHIELD
+const __callArrives = (call) => { // SHIELD
+  const waiting = __waitingCalls.get(call); // SHIELD
+  if (waiting === undefined) throw __releasedStubError(); // SHIELD
+  __waitingCalls.delete(call); // SHIELD
+  const others = __waitingOf.get(waiting.event); // SHIELD
+  others?.delete(call); // SHIELD
+  if (others?.size === 0) __waitingOf.delete(waiting.event); // SHIELD
+  return waiting; // SHIELD
+}; // SHIELD
+const __callIsOver = (call, ended) => { // SHIELD
+  if (!__waitingCalls.has(call)) return false; // SHIELD
+  const { given } = __callArrives(call); // SHIELD
+  if (given !== null) __liftDrop(given, ended); // SHIELD
+  return given !== null; // SHIELD
+}; // SHIELD
+const __stubEvent = async (entry, from, section, sent, run) => { // SHIELD
+  const call = sent?.call ?? __nextCall(); // SHIELD
+  __callWaits(call, sent?.ledger ?? null, __facet_caller(), run); // SHIELD
+  try { // SHIELD
+    return await __stub_event( // SHIELD
+      entry.scope, call, entry.section, section, entry.io, from); // SHIELD
+  } catch (error) {
+    throw __withoutResetMark(error); // SHIELD
+  } finally { // SHIELD
+    __callIsOver(call, false); // SHIELD
+  } // SHIELD
+}; // SHIELD
+__cellobjects.__dispatchStub = async (scope, call) => { // SHIELD
+  const run = __waitingCalls.get(call)?.run; // SHIELD
+  if (run === undefined) throw __releasedStubError(); // SHIELD
+  const actorEvent = __beginActorEvent(scope);
+  try {
+    return await run(); // SHIELD
+  } finally {
+    __endActorEvent(actorEvent);
+  }
+};
+const __stubOp = (meta, path, args, taken) => { // SHIELD
   if (meta.disposed) return Promise.reject(__stubDisposedError());
   const entry = meta.entry;
-  if (entry.released) return Promise.reject(__releasedStubError());
-  if (__abortedCtxs.size !== 0) {
-    const aborted = __abortedCtxs.get(entry.ctx);
+  const over = __endedError(entry); // SHIELD
+  if (over !== undefined) return Promise.reject(over); // SHIELD
+  const assertLives = () => { // SHIELD
+    const ended = __endedError(entry); // SHIELD
+    if (ended !== undefined) throw ended; // SHIELD
+  }; // SHIELD
+  const assertAnswered = () => { // SHIELD
+    const aborted = entry.ended ?? __abortedCtxs.get(entry.ctx); // SHIELD
     if (aborted !== undefined)
-      return Promise.reject(__postAbortError(aborted));
-  }
-  const argsSc = args === null ? null : __rpcOut(args, true);
-  const dispatch = (async () => {
+      throw aborted instanceof __ActorAbort ? aborted.reason : aborted;
+  };
+  const crosses = __crossesFacet(entry.scope); // SHIELD
+  const sent = args === null ? null : taken ?? __argsOut(args, true); // SHIELD
+  const run = () => __rpcRun(async () => { // SHIELD
+    const decoded =
+      sent === null ? null : __rpcDesArgs(sent.bytes, true); // SHIELD
+    try {
+      return await __rpcWalk(entry.target, path,
+        decoded === null ? null : decoded.args, false);
+    } finally {
+      if (decoded !== null)
+        for (const handle of decoded.received)
+          __disposeStub(handle);
+    }
+  }, true);
+  const from = crosses ? __callerScope() : ""; // SHIELD
+  const section = from === "" ? null : __sectionHere(from); // SHIELD
+  const dispatch = __callWith(sent, async () => { // SHIELD
     await null;
     const cell = entry.scope;
+    if (crosses) { // SHIELD
+      const reply = await __stubEvent(entry, from, section, sent, () => { // SHIELD
+        assertLives(); // SHIELD
+        return __ctxRun(entry.ctx, run, entry.scope); // SHIELD
+      }); // SHIELD
+      assertAnswered(); // SHIELD
+      return __rpcDes(reply, true); // SHIELD
+    } // SHIELD
     if (cell !== undefined && __cellBlocks.get(cell) !== undefined) { // SHIELD
       let ended; // SHIELD
       while ((ended = __gate_wait(cell, entry.section)) !== null) await ended; // SHIELD
     } // SHIELD
-    if (entry.released) throw __releasedStubError(); // SHIELD
-    if (__abortedCtxs.size !== 0) {
-      const aborted = __abortedCtxs.get(entry.ctx);
-      if (aborted !== undefined) throw __postAbortError(aborted); // SHIELD
-    } // SHIELD
+    assertLives(); // SHIELD
     const outer = __reentered; // SHIELD
     __reentered = cell !== undefined && entry.section !== null // SHIELD
       ? { cell, section: entry.section } : null; // SHIELD
     let replied; // SHIELD
     try { // SHIELD
-      replied = __ctxRun(entry.ctx, () => __with_origin_context(entry.io, // SHIELD
-        () => __rpcRun(async () => {
-          const decoded =
-            argsSc === null ? null : __rpcDesArgs(argsSc);
-          try {
-            return await __rpcWalk(entry.target, path,
-              decoded === null ? null : decoded.args, false);
-          } finally {
-            if (decoded !== null)
-              for (const handle of decoded.received)
-                __disposeStub(handle);
-          }
-        }, true)));
-    } finally {
+      replied = __ctxRun( // SHIELD
+        entry.ctx, () => __with_origin_context(entry.io, run), entry.scope); // SHIELD
+    } finally { // SHIELD
       __reentered = outer; // SHIELD
     } // SHIELD
     const reply = await replied; // SHIELD
-    if (__abortedCtxs.size !== 0) {
-      const aborted = __abortedCtxs.get(entry.ctx);
-      if (aborted !== undefined)
-        throw aborted instanceof __ActorAbort
-          ? aborted.reason : aborted;
-    }
-    return __rpcDes(reply);
-  })();
-  if (entry.ctx === undefined) return dispatch;
-  return new Promise((resolve, reject) => {
+    assertAnswered(); // SHIELD
+    return __rpcDes(reply, true); // SHIELD
+  }); // SHIELD
+  if (entry.ctx === undefined) return __lettingOthersIn(dispatch); // SHIELD
+  return __lettingOthersIn(new Promise((resolve, reject) => { // SHIELD
     const untrack = __opTrack(entry.ctx, reject);
     dispatch.then(
       (value) => { untrack(); resolve(value); },
       (error) => { untrack(); reject(error); });
-  });
+  }));
 };
-const __walkLocal = (parent, path, args) => {
+const __walkLocal = (parent, path, args, taken) => { // SHIELD
   for (let i = 0; i < path.length; i++) {
     const meta = __stubMeta.get(parent);
-    if (meta) return __stubOp(meta, path.slice(i), args);
+    if (meta) return __stubOp(meta, path.slice(i), args, taken); // SHIELD
     const prop = path[i];
     const member = parent == null ? undefined : parent[prop];
     if (i < path.length - 1) {
@@ -4303,49 +4346,63 @@ const __walkLocal = (parent, path, args) => {
       if (member === undefined) throw __rpcNoSuchMethod(prop);
       throw new TypeError('"' + prop + '" is not a function.');
     }
-    return Reflect.apply(member, parent, args);
+    return __callTaken(args, taken, (own) => Reflect.apply(member, parent, own)); // SHIELD
   }
   if (args === null) return parent;
   const meta = __stubMeta.get(parent);
-  if (meta) return __stubOp(meta, [], args);
+  if (meta) return __stubOp(meta, [], args, taken); // SHIELD
   if (typeof parent !== "function")
     throw new TypeError("The RPC value is not callable.");
-  return parent(...args);
-};
+  return __callTaken(args, taken, (own) => parent(...own)); // SHIELD
+}; // SHIELD
+const __callTaken = async (args, taken, call) => { // SHIELD
+  if (taken === undefined) return call(args); // SHIELD
+  const { args: own, received } = __rpcDesArgs(taken.bytes, true); // SHIELD
+  try { // SHIELD
+    return await call(own); // SHIELD
+  } finally { // SHIELD
+    for (const handle of received) __disposeStub(handle); // SHIELD
+  } // SHIELD
+}; // SHIELD
+const __takenFinalizer = new FinalizationRegistry((call) => __callIsOver(call, true)); // SHIELD
 const __valueSession = (promise) => ({
   root: () => promise,
   get: (path) => promise.then((v) => __walkLocal(v, path, null)),
-  call: (path, args) =>
-    promise.then((v) => __walkLocal(v, path, args)),
+  call: async (path, args) => { // SHIELD
+    const taken = __argsOut(args, true); // SHIELD
+    if (taken.call !== undefined) __takenFinalizer.register(taken, taken.call); // SHIELD
+    return await __callWith(taken, // SHIELD
+      () => promise.then((v) => __walkLocal(v, path, args, taken))); // SHIELD
+  }, // SHIELD
 });
 const __stubSession = (meta) => ({
   get: (path) => __stubOp(meta, path, null),
   call: (path, args) => __stubOp(meta, path, args),
 });
-const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
+const __entrypointSession = (name, local, binding, makeInst, propsSc) => ({ // SHIELD
   get: (path) => local
     ? (async () => __rpcDes(
-        await __entrypointOp(
-          name, path, null, true, makeInst, __bindingProps(propsSc))))() // SHIELD
+        await __callInside(() => __entrypointOp( // SHIELD
+          name, path, null, true, makeInst, __bindingProps(propsSc))), // SHIELD
+        true))() // SHIELD
     : (async () => __rpcDes(
         await __svc_rpc(
-          script, name, JSON.stringify(path), null, propsSc)))(),
-  call: (path, args) => (async () => {
-    const argsSc = __rpcOut(args, local);
-    if (local)
-      return __rpcDes(await __entrypointOp(
-        name, path, argsSc, true, makeInst, __bindingProps(propsSc))); // SHIELD
-    return __rpcDes(
-      await __svc_rpc(
-        script, name, JSON.stringify(path), argsSc, propsSc));
-  })(),
+          binding, name, JSON.stringify(path), null, propsSc), false))(), // SHIELD
+  call: async (path, args) => { // SHIELD
+    const sent = __argsOut(args, local); // SHIELD
+    return __rpcDes(await __callWith(sent, () => local // SHIELD
+      ? __callInside(() => __entrypointOp( // SHIELD
+        name, path, sent.bytes, true, makeInst, __bindingProps(propsSc))) // SHIELD
+      : __svc_rpc( // SHIELD
+        binding, name, JSON.stringify(path), sent.bytes, propsSc)), local); // SHIELD
+  }, // SHIELD
 });
 const __makeNode = (session, path, ctx) => {
   let promise;
   const value = () => promise ??= (() => {
     if (path.length === 0) return session.root();
     if (ctx !== null && ctx !== __ctxNow())
-      return Promise.reject(__ctxError("Pipeline"));
+      return Promise.reject(__foreignCtxError("Pipeline")); // SHIELD
     return session.get(path);
   })();
   const brand =
@@ -4367,7 +4424,7 @@ const __makeNode = (session, path, ctx) => {
     apply: (_b, _this, args) => {
       let call;
       if (ctx !== null && ctx !== __ctxNow()) {
-        call = Promise.reject(__ctxError("JsRpcPromise"));
+        call = Promise.reject(__foreignCtxError("JsRpcPromise")); // SHIELD
         call.catch(() => {});
       } else {
         call = session.call(path, args);
@@ -4378,8 +4435,7 @@ const __makeNode = (session, path, ctx) => {
   });
 };
 const __makeStub = (entry, callable) => {
-  const meta =
-    { entry, callable, disposed: false, ctx: __ctxNow() };
+  const meta = { entry, callable, disposed: false, ctx: __ctxNow() };
   __ctxRegister(meta);
   const stub = new Proxy(function () {}, {
     getPrototypeOf: () => __cf.RpcStub.prototype,
@@ -4401,7 +4457,7 @@ const __makeStub = (entry, callable) => {
   __stubFinalizer.register(stub, meta, meta); // SHIELD
   return stub;
 };
-const __svcMeta = new WeakMap();
+const __svcMeta = new __PrivateTable(); // SHIELD
 const __copyLoopbackProps = (props) => { // SHIELD
   const projected = __rpcProject(props); // SHIELD
   try {
@@ -4475,7 +4531,7 @@ const __entrypointStub = (name, props) => {
         return (n) => __makeNode(session, [String(n)], null);
       if (prop === "fetch")
         return (input, init) => __makeServiceBinding(
-          __cell.script, name === "default" ? null : name,
+          null, __cell.script, name, // SHIELD
           props === undefined ? undefined : propsSc ?? __rpcOut(props, false), // SHIELD
         ).fetch(input, init);
       return __makeNode(session, [prop], null);
@@ -4484,17 +4540,18 @@ const __entrypointStub = (name, props) => {
       __entrypointStub(name, args[0]?.props),
   });
   __svcMeta.set(stub, { name, props: own }); // SHIELD
-  __outboundMeta.set(stub, {
-    script: __cell.script,
-    entrypoint: name,
-    props: own,
-  });
+  __outboundMeta.set(stub, { binding: null, exportName: name, props: own }); // SHIELD
   return stub;
 };
 const __storedSentinel = {};
 const __storedLift = (value) => {
-  let lifted = false;
+  const markers = []; // SHIELD
   const seen = new Map();
+  const mark = (v, marker) => { // SHIELD
+    seen.set(v, marker);
+    markers.push(marker); // SHIELD
+    return marker;
+  };
   const lift = (v) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
@@ -4509,9 +4566,7 @@ const __storedLift = (value) => {
         "DataCloneError");
     const svc = __svcMeta.get(v);
     if (svc !== undefined) {
-      lifted = true;
-      const marker = { "__cellobjects$svc": svc.name };
-      seen.set(v, marker);
+      const marker = mark(v, { "__cellobjects$svc": svc.name }); // SHIELD
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
     }
@@ -4524,13 +4579,9 @@ const __storedLift = (value) => {
         "DataCloneError");
     if (typeof v === "function") return v;
     const doId = __doStubMeta.get(v);
-    if (doId !== undefined) {
-      lifted = true;
-      const marker = { "__cellobjects$do": doId._className,
-                       v: doId._value, n: v.name ?? null };
-      seen.set(v, marker);
-      return marker;
-    }
+    if (doId !== undefined)
+      return mark(v, { "__cellobjects$do": doId._className, // SHIELD
+                       v: doId._value, n: v.name ?? null });
     if (Array.isArray(v)) {
       const out = [];
       seen.set(v, out);
@@ -4542,40 +4593,35 @@ const __storedLift = (value) => {
       return v;
     const out = {};
     seen.set(v, out);
-    for (const key of Object.keys(v)) out[key] = lift(v[key]);
+    for (const key of Object.keys(v)) __setOwn(out, key, lift(v[key])); // SHIELD
     return out;
   };
   const tree = lift(value);
-  return lifted ? tree : null;
+  return markers.length > 0 ? [tree, markers] : null; // SHIELD
 };
 const __storedBytes = (value, error) => {
-  const tree = __storedLift(value);
-  if (tree === null) throw error;
-  return __tagged(1, __sc_encode(tree));
-};
-const __storedRevive = (value) => {
+  const lifted = __storedLift(value); // SHIELD
+  if (lifted === null) throw error; // SHIELD
+  return __tagged(2, __sc_encode(lifted)); // SHIELD
+}; // SHIELD
+const __storedRevive = ([tree, markers]) => { // SHIELD
+  const real = new Set(markers); // SHIELD
   const seen = new Set();
   const revive = (v) => {
     if (v === null || typeof v !== "object") return v;
-    const svcName = v["__cellobjects$svc"];
-    if (svcName !== undefined)
-      return __entrypointStub(svcName, revive(v.p));
-    const doClass = v["__cellobjects$do"];
-    if (doClass !== undefined)
-      return __cell.makeNamespace(doClass).get(
-        new DurableObjectId(doClass, v.v, v.n ?? undefined));
+    if (real.has(v)) { // SHIELD
+      const service = v["__cellobjects$svc"]; // SHIELD
+      return service !== undefined // SHIELD
+        ? __entrypointStub(service, revive(v.p)) : __reviveObjectStub(v); // SHIELD
+    }
     if (seen.has(v)) return v;
     seen.add(v);
-    if (Array.isArray(v)) {
-      for (let i = 0; i < v.length; i++) v[i] = revive(v[i]);
-      return v;
-    }
     const proto = Object.getPrototypeOf(v);
-    if (proto !== Object.prototype && proto !== null) return v;
-    for (const key of Object.keys(v)) v[key] = revive(v[key]);
-    return v;
-  };
-  return revive(value);
+    if (Array.isArray(v) || proto === Object.prototype || proto === null) // SHIELD
+      __reviveInside(v, revive); // SHIELD
+    return v; // SHIELD
+  }; // SHIELD
+  return revive(tree); // SHIELD
 };
 const __unwrapStored = (v) =>
   Array.isArray(v) && v[0] === __storedSentinel
@@ -4594,29 +4640,79 @@ const __ctxExports = () => __ctxExportsCache ??= (() => {
     out[name] = __entrypointStub(name, undefined);
   for (const name of Object.keys(__cell.objectEntrypoints))
     out[name] = __entrypointStub(name, undefined);
-  for (const name of Object.keys(__cell.doExports)) {
-    if (__runtimeClasses.has(name)) continue;
+  for (const name of Object.keys(__cell.classes)) { // SHIELD
+    if (!__cell.classes[name] || __runtimeClasses.has(__cell.classes[name])) continue; // SHIELD
     out[name] = Object.hasOwn(__cell.namespaceKeys, name)
-      ? __cell.makeNamespace(name)
+      ? __makeLoopbackDurableObjectNamespace(name) // SHIELD
       : __makeLoopbackDurableObjectClass(name);
   }
+  for (const [workflow, className] of Object.entries(__cell.workflows)) // SHIELD
+    out[className] = __cellobjects.__makeWorkflow(workflow); // SHIELD
   return out;
 })();
-const __rpcOut = (value, lift) => {
-  const projected = __rpcProject(value);
-  try {
-    return __sc_encode(projected.tree);
+const __rpcOut = (value, lift) =>
+  __rpcWrite(__rpcProject(value), lift, false).bytes; // SHIELD
+const __argsOut = (args, lift) => __rpcWrite(__rpcProject(args), lift, true); // SHIELD
+const __callWith = async (sent, call) => { // SHIELD
+  if (sent?.call === undefined) return call(); // SHIELD
+  __callWaits(sent.call, sent.ledger); // SHIELD
+  try { // SHIELD
+    return await call(); // SHIELD
+  } finally { // SHIELD
+    __callIsOver(sent.call, false); // SHIELD
+  } // SHIELD
+}; // SHIELD
+const __rpcWrite = (projected, lift, args) => { // SHIELD
+  try { // SHIELD
+    return { bytes: __sc_encode(projected.tree), ledger: null }; // SHIELD
   } catch (error) {
-    const lifted = __stubLift(projected.tree, lift, projected.originals);
+    const lifted = __stubLift(projected.tree, lift, projected.originals, args); // SHIELD
     if (lifted === null) throw __dataCloneError(error);
     try {
-      return __tagged(
-        lifted.caps ? 1 : 2, __sc_encode(lifted.tree));
+      const { tree, ledger } = lifted; // SHIELD
+      const { made, moved, copied } = ledger; // SHIELD
+      const call = args && made.length + moved.length + copied.length > 0 // SHIELD
+        ? __nextCall() : undefined; // SHIELD
+      if (call !== undefined) tree.push(call); // SHIELD
+      return { bytes: __tagged(lifted.caps ? 1 : 2, __sc_encode(tree)), ledger, call }; // SHIELD
     } catch (error_) {
       __liftUndo(lifted.ledger); // SHIELD
       throw __dataCloneError(error_);
     }
   }
+};
+const __facetArgs = (args, loader) => { // SHIELD
+  const projected = __rpcProject(args); // SHIELD
+  const write = (lift) => { // SHIELD
+    try { // SHIELD
+      return __rpcWrite(projected, lift, true); // SHIELD
+    } catch (error) {
+      return { error, ledger: null }; // SHIELD
+    } // SHIELD
+  }; // SHIELD
+  let here, there; // SHIELD
+  if (loader === undefined || loader === 0) here = write(true); // SHIELD
+  if (loader !== 0) // SHIELD
+    there = here?.bytes !== undefined && here.ledger === null // SHIELD
+      ? here : write(false); // SHIELD
+  return { // SHIELD
+    take(loader) { // SHIELD
+      const taken = loader === 0 ? here : there; // SHIELD
+      if (taken.error !== undefined) throw taken.error; // SHIELD
+      if (taken.call !== undefined) // SHIELD
+        __callWaits(taken.call, taken.ledger, __facet_caller()); // SHIELD
+      taken.ledger = null; // SHIELD
+      return taken.bytes; // SHIELD
+    }, // SHIELD
+    over() { // SHIELD
+      for (const written of [here, there]) // SHIELD
+        if (written !== undefined && written.ledger !== null) { // SHIELD
+          __liftUndo(written.ledger); // SHIELD
+          written.ledger = null; // SHIELD
+        } // SHIELD
+      __callIsOver(here?.call, false); // SHIELD
+    }, // SHIELD
+  }; // SHIELD
 };
 const __rpcErrOut = (error) => {
   const props = error instanceof Error
@@ -4637,32 +4733,36 @@ const __rpcRun = async (body, lift) => {
     return __rpcErrOut(error);
   }
 };
-const __rpcDesArgs = (bytes) => {
+const __rpcDesArgs = (bytes, local) => { // SHIELD
   if (bytes[0] === 0xff)
     return { args: __sc_decode(bytes), received: [] };
-  const revived = __stubRevive(__sc_decode(bytes.subarray(1)));
+  const tree = __sc_decode(bytes.subarray(1)); // SHIELD
+  const [, , , isolate, call] = tree; // SHIELD
+  if (local && isolate === __stubIsolate && call !== undefined) __callArrives(call); // SHIELD
+  const revived = __stubRevive(tree, local); // SHIELD
   return { args: revived.value, received: revived.handles };
 };
-const __rpcDes = (bytes) => {
-  if (bytes[0] === 0xff) return __sc_decode(bytes);
+const __nothingToEnd = () => {}; // SHIELD
+const __disposable = (value, dispose) => // SHIELD
+  value === null || typeof value !== "object" ? value // SHIELD
+    : Object.defineProperty(value, Symbol.dispose, // SHIELD
+      { configurable: true, value: dispose }); // SHIELD
+const __rpcDes = (bytes, local) => { // SHIELD
+  if (bytes[0] === 0xff)
+    return __disposable(__sc_decode(bytes), __nothingToEnd); // SHIELD
   if (bytes[0] === 1 || bytes[0] === 2) {
     const { value, handles, disposers } =
-      __stubRevive(__sc_decode(bytes.subarray(1)));
-    if (value !== null && typeof value === "object" &&
-        !__stubMeta.has(value) &&
-        (handles.length > 0 || disposers.length > 0)) {
-      Object.defineProperty(value, Symbol.dispose, {
-        configurable: true,
-        value: () => {
-          for (const handle of handles) __disposeStub(handle);
-          for (const entry of disposers) {
-            __stubEntries.delete(entry.id);
-            __runDisposer(entry, () => entry.target(), false); // SHIELD
-          }
-        },
-      });
-    }
-    return value;
+      __stubRevive(__sc_decode(bytes.subarray(1)), local); // SHIELD
+    if (__stubMeta.has(value)) return value; // SHIELD
+    if (handles.length === 0 && disposers.length === 0) // SHIELD
+      return __disposable(value, __nothingToEnd); // SHIELD
+    return __disposable(value, () => { // SHIELD
+      for (const handle of handles) __disposeStub(handle);
+      for (const entry of disposers) {
+        __stubEntries.delete(entry.id);
+        __runDisposer(entry, () => entry.target(), false); // SHIELD
+      } // SHIELD
+    }); // SHIELD
   }
   const [error, props] = __sc_decode(bytes.subarray(1));
   if (error instanceof Error) {
@@ -4712,6 +4812,12 @@ function makeNamespace(className) {
     throw new Error("no Durable Object namespace key for " + className);
   return new DurableObjectNamespace(className, namespaceKey);
 }
+const __makeLoopbackDurableObjectNamespace = (className) => { // SHIELD
+  const both = __makeLoopbackDurableObjectClass(className); // SHIELD
+  const namespace = __cell.makeNamespace(className); // SHIELD
+  Object.defineProperties(both, Object.getOwnPropertyDescriptors(namespace)); // SHIELD
+  return Object.setPrototypeOf(both, LoopbackDurableObjectNamespace.prototype); // SHIELD
+}; // SHIELD
 class DurableObjectNamespace {
   constructor(className, namespaceKey) {
     Object.defineProperty(this, "_className", { value: className });
@@ -4784,24 +4890,14 @@ class DurableObjectNamespace {
     const fetchOnce = async (req) => {
         const signal = req._signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
-        const bodyStreamId =
-          req._bodyBytes === null && req.body && req.body.__cellobjectsStreamId !== undefined
-            ? req.body.__cellobjectsStreamId
-            : undefined;
-        const body_ = bodyStreamId !== undefined
-          ? new Uint8Array()
-          : req._bodyBytes === null
-            ? await req._consume()
-            : req._bodyBytes;
-        if (bodyStreamId !== undefined) {
-          req.bodyUsed = true;
-          req.body.getReader();
-        }
+        const upload = __streamedBody(req); // SHIELD
+        const { body: body_, streamId: bodyStreamId } = upload; // SHIELD
+        __sayEmptyBody(req, body_, bodyStreamId); // SHIELD
         const headersJson = req._headersJson !== undefined
           ? req._headersJson
           : JSON.stringify(req.headers.__cellobjectsHeaderList);
         let call;
-        const r = __hostAnswer(await invoke(() => { // SHIELD
+        const calling = () => { // SHIELD
           if (!signal) return __do_call(
             scope, dispatchName ?? null, req.url, req.method, body_,
             headersJson, bodyStreamId,
@@ -4811,15 +4907,9 @@ class DurableObjectNamespace {
             headersJson, bodyStreamId,
           );
           return __awaitCancellableDoCall(call, signal); // SHIELD
-        }));
-        const body = r.streamId !== undefined
-          ? new CellObjectsHttpBodyStream(r.streamId, signal && { // SHIELD
-            signal, withdraw: () => __do_call_cancel(call.__cellobjectsCancelId), // SHIELD
-          }) // SHIELD
-          : r.body !== undefined
-            ? r.body
-            : Uint8Array.from(r.bodyBytes || []);
-        return __setResponseTarget(new __Response(body, { // SHIELD
+        }; // SHIELD
+        const r = __hostAnswer(await __withUpload(upload, () => invoke(calling))); // SHIELD
+        return __setResponseTarget(new __Response(__answerBody(r, signal, call, upload), { // SHIELD
           status: r.status,
           headers: r.headers,
           webSocket: r.status === 101 && r.wsTarget
@@ -4841,16 +4931,17 @@ class DurableObjectNamespace {
       if (__cell.compat.fetcherGetPutDelete &&
           (prop === "get" || prop === "put" || prop === "delete"))
         return __fetcherHelper(doFetch, prop);
-      return async (...args) => invoke(
-        async () => __rpcDes(await __rpc_call(
-          scope, dispatchName ?? null, prop, __rpcOut(args, true),
-        )),
-      );
+      return async (...args) => invoke(async () => { // SHIELD
+        const sent = __argsOut(args, true); // SHIELD
+        return __rpcDes(await __callWith(sent, () => __rpc_call( // SHIELD
+          scope, dispatchName ?? null, prop, sent.bytes)), true); // SHIELD
+      }); // SHIELD
     }});
     __doStubMeta.set(stub, id);
     return stub;
   }
 }
+class LoopbackDurableObjectNamespace extends DurableObjectNamespace {} // SHIELD
 const __attachResponseRequestCancellation = (
   response,
   requestController,
@@ -4902,11 +4993,11 @@ const __incomingBodyStream = (streamId, headersJson) => { // SHIELD
   return stream;
 };
 __cellobjects.__makeIncomingRequest = (
-  url, method, body, headersJson, streamId,
+  url, method, body, headersJson, streamId, cfJson, // SHIELD
 ) => __makeRequest(
   url, method,
   streamId === undefined ? body : __incomingBodyStream(streamId, headersJson), // SHIELD
-  headersJson, undefined, true);
+  headersJson, undefined, true, cfJson); // SHIELD
 const __dispatchTo = __cellobjects.__dispatchTo = async (
   scope, url, method, body, headersJson, requestId = null, bodyStreamId = null,
 ) => {
@@ -4918,9 +5009,9 @@ const __dispatchTo = __cellobjects.__dispatchTo = async (
       String(requestId), requestController.signal);
   const actorEvent = __beginActorEvent(scope);
   try {
-    const dispatch = (async () => {
+    const dispatch = __asObject(scope, async () => { // SHIELD
       const inst = await _readyInstance(scope);
-      return await __ctxRun(undefined, () => inst.fetch(
+      return await inst.fetch(
         __makeRequest(
           url,
           method,
@@ -4928,8 +5019,8 @@ const __dispatchTo = __cellobjects.__dispatchTo = async (
           headersJson,
           requestController.signal,
           true,
-        )));
-    })();
+        ));
+    });
     const response = await dispatch;
     __attachResponseRequestCancellation(response, requestController, false);
     if (__isResponse(response) && response.status === 101 && // SHIELD
@@ -4958,6 +5049,14 @@ const __dispatchTo = __cellobjects.__dispatchTo = async (
     __endActorEvent(actorEvent);
   }
 };
+const __objectEvent = async (scope, run) => { // SHIELD
+  const actorEvent = __beginActorEvent(scope);
+  try {
+    return await __asObject(scope, run); // SHIELD
+  } finally {
+    __endActorEvent(actorEvent);
+  }
+};
 const __rpcTargetMethod = async (scope, method) => {
   const inst = await _readyInstance(scope);
   if (!inst.__cellobjectsState._rpcOk)
@@ -4967,38 +5066,32 @@ const __rpcTargetMethod = async (scope, method) => {
       "order to enable RPC, make sure your class extends the " +
       "special class `DurableObject`, which can be imported from " +
       "the module \"cloudflare:workers\".");
-  const fn = inst[method];
+  const fn = __instanceResolve(inst, method); // SHIELD
   if (typeof fn !== "function")
     throw new TypeError(method + " is not a function");
-  return [inst, fn];
+  return fn;
 };
-__cellobjects.__dispatchRpc = async (scope, method, args) => {
-  const actorEvent = __beginActorEvent(scope);
-  try {
+__cellobjects.__dispatchRpc = (scope, method, args) => // SHIELD
+  __objectEvent(scope, async () => { // SHIELD
     if (typeof args === "string") {
-      const [inst, fn] = await __rpcTargetMethod(scope, method);
-      const result = await fn.apply(inst, JSON.parse(args));
+      const fn = await __rpcTargetMethod(scope, method); // SHIELD
+      const result = await fn(...JSON.parse(args)); // SHIELD
       return JSON.stringify(result) ?? "null";
     }
-    return await __ctxRun(undefined, () => (async () => {
-      const decoded = __rpcDesArgs(args);
-      try {
-        return await __rpcRun(async () => {
-          if (__brokenActors.size !== 0) {
-            const broken = __brokenActors.get(scope);
-            if (broken !== undefined) throw broken;
-          }
-          const [inst, fn] = await __rpcTargetMethod(scope, method);
-          return fn.apply(inst, decoded.args);
-        }, true);
-      } finally {
-        for (const handle of decoded.received) __disposeStub(handle);
-      }
-    })());
-  } finally {
-    __endActorEvent(actorEvent);
-  }
-};
+    const decoded = __rpcDesArgs(args, true); // SHIELD
+    try {
+      return await __rpcRun(async () => {
+        if (__brokenActors.size !== 0) {
+          const broken = __brokenActors.get(scope);
+          if (broken !== undefined) throw broken;
+        }
+        const fn = await __rpcTargetMethod(scope, method); // SHIELD
+        return fn(...decoded.args); // SHIELD
+      }, true);
+    } finally {
+      for (const handle of decoded.received) __disposeStub(handle);
+    }
+  });
 const __entrypointClass = (name) => {
   const cls = __cell.entrypoints[name];
   if (typeof cls !== "function") {
@@ -5013,40 +5106,52 @@ const __entrypointClass = (name) => {
   }
   return cls;
 };
+const __endEventInside = () => { // SHIELD
+  const work = __endEvent(); // SHIELD
+  if (work !== null) __wait_until(work); // SHIELD
+  return work; // SHIELD
+}; // SHIELD
+const __handleInside = (props, handler) => { // SHIELD
+  const ctx = __beginEvent(props);
+  try {
+    return __ctxRun(undefined, () => handler(ctx)); // SHIELD
+  } finally { // SHIELD
+    __endEventInside(); // SHIELD
+  } // SHIELD
+};
 const __constructEntrypoint = (cls, props) => {
   const ctx = __beginEvent(props);
   try {
     return new cls(ctx, __cell.env);
   } finally {
-    const drain = __endEvent();
-    if (drain !== null) __wait_until(drain);
+    __endEventInside(); // SHIELD
   }
 };
 const __newEntrypointInstance = (name, props) =>
   __constructEntrypoint(__entrypointClass(name), props);
-const __noHandler = (name, method) =>
-  method === "fetch" && name === "default"
+const __noHandler = (name, method) => { // SHIELD
+  const error = method === "fetch" && name === "default" // SHIELD
     ? new Error("Handler does not export a fetch() function.")
     : new TypeError(
       `Entrypoint ${JSON.stringify(name)} has no ${method} handler`);
+  error.stack = String(error); // SHIELD
+  return error;
+};
 
 const __dispatchEntrypointMethod = async (name, method, arg, props) => {
   const handler = __cell.objectEntrypoints[name];
   if (handler !== undefined) {
     if (typeof handler[method] !== "function")
       throw __noHandler(name, method);
-    const ctx = __beginEvent(props);
-    try {
-      return await __ctxRun(undefined,
-        () => handler[method](arg, __cell.env, ctx));
-    } finally {
-      __endEvent();
-    }
+    return await __handleInside(props, // SHIELD
+      (ctx) => handler[method](arg, __cell.env, ctx)); // SHIELD
   }
-  const inst = __newEntrypointInstance(name, props);
-  if (typeof inst[method] !== "function")
-    throw __noHandler(name, method);
-  return await __ctxRun(undefined, () => inst[method](arg));
+  return await __ctxRun(undefined, () => { // SHIELD
+    const inst = __newEntrypointInstance(name, props);
+    if (typeof inst[method] !== "function")
+      throw __noHandler(name, method);
+    return inst[method](arg); // SHIELD
+  }); // SHIELD
 };
 const __dispatchEntrypointMethodInCurrentEvent = async (name, method, arg) => {
   const handler = __cell.objectEntrypoints[name];
@@ -5200,10 +5305,17 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
   __pendingEvents.set(pendingId, cancel);
   __pending_event_begin(pendingId);
   const running = (async () => {
-  const decoded = argsSc === null ? null : __rpcDesArgs(argsSc);
-  let drain = null;
+  const decoded = argsSc === null ? null : __rpcDesArgs(argsSc, local); // SHIELD
+  const taken = __wait_until_active(); // SHIELD
+  let work = null; // SHIELD
+  let reply; // SHIELD
+  const over = () => { // SHIELD
+    if (reply !== undefined && reply[0] !== 1) __ctxEnd(id); // SHIELD
+    if (decoded !== null)
+      for (const handle of decoded.received) __disposeStub(handle);
+  };
   try {
-    const reply = await __rpcRun(async () => {
+    reply = await __rpcRun(async () => {
       __beginEvent();
       let result;
       try {
@@ -5220,20 +5332,19 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
             decoded === null ? null : decoded.args, true);
         }
       } finally {
-        drain = __endEvent();
+        work = __endEventInside(); // SHIELD
       }
       return await result;
     }, local);
-    if (reply[0] !== 1 && drain !== null) await drain;
+    if (!taken && work !== null && reply[0] !== 1) await work; // SHIELD
     if (__abortedCtxs.size !== 0) {
       const reason = __abortedCtxs.get(id);
       if (reason !== undefined) throw reason;
     }
-    if (reply[0] !== 1) __ctxEnd(id);
     return reply;
   } finally {
-    if (decoded !== null)
-      for (const handle of decoded.received) __disposeStub(handle);
+    if (work === null) over(); // SHIELD
+    else work.then(over); // SHIELD
   }
   })();
   return Promise.race([running, cancellation]).finally(() => {
@@ -5243,9 +5354,9 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
   });
 };
 __cellobjects.__dispatchEntrypointRpc =
-  (name, path, argsSc, local = false, propsSc = null) => __entrypointOp(
+  (name, path, argsSc, local = false, props = undefined) => __entrypointOp( // SHIELD
     name, typeof path === "string" ? [path] : path, argsSc, local,
-    undefined, __bindingProps(propsSc)); // SHIELD
+    undefined, __bindingProps(props)); // SHIELD
 const __wsStub = __cellobjects.__wsStub = (wsId) => ({
   _hibernatable: true,
   send: (data) => {
@@ -5259,35 +5370,26 @@ const __wsStub = __cellobjects.__wsStub = (wsId) => ({
   },
   close: (code = 1000, reason = "") => __ws_close(wsId, code, reason),
 });
-__cellobjects.__wsOpen = async (scope, wsId, protocol) => {
-  const actorEvent = __beginActorEvent(scope);
-  try {
-    const inst = await _readyInstance(scope);
+__cellobjects.__wsOpen = (scope, wsId, protocol) => // SHIELD
+  __objectEvent(scope, async () => { // SHIELD
+    await _readyInstance(scope); // SHIELD
     const socket = __socketForEvent(scope, wsId); // SHIELD
     if (socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
     socket.protocol = protocol;
     socket.readyState = WebSocket.READY_STATE_OPEN;
     socket.dispatchEvent(new Event("open"));
-  } finally {
-    __endActorEvent(actorEvent);
-  }
-};
-__cellobjects.__wsMessage = async (scope, wsId, msg) => {
-  const actorEvent = __beginActorEvent(scope);
-  try {
+  });
+__cellobjects.__wsMessage = (scope, wsId, msg) => // SHIELD
+  __objectEvent(scope, async () => { // SHIELD
     const inst = await _readyInstance(scope);
     const socket = __socketForEvent(scope, wsId); // SHIELD
     if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
       socket._dispatchMessage(msg);
     else if (typeof inst.webSocketMessage === "function")
       await inst.webSocketMessage(socket, msg);
-  } finally {
-    __endActorEvent(actorEvent);
-  }
-};
-__cellobjects.__wsBinary = async (scope, wsId, data) => {
-  const actorEvent = __beginActorEvent(scope);
-  try {
+  });
+__cellobjects.__wsBinary = (scope, wsId, data) => // SHIELD
+  __objectEvent(scope, async () => { // SHIELD
     const inst = await _readyInstance(scope);
     const socket = __socketForEvent(scope, wsId); // SHIELD
     const bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
@@ -5295,13 +5397,10 @@ __cellobjects.__wsBinary = async (scope, wsId, data) => {
       socket._dispatchMessage(bytes);
     else if (typeof inst.webSocketMessage === "function")
       await inst.webSocketMessage(socket, bytes);
-  } finally {
-    __endActorEvent(actorEvent);
-  }
-};
-__cellobjects.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
-  const actorEvent = __beginActorEvent(scope);
-  let socket;
+  });
+__cellobjects.__wsClosed = (scope, wsId, code, reason, wasClean) => // SHIELD
+  __objectEvent(scope, async () => { // SHIELD
+  let socket; // SHIELD
   try {
     const inst = await _readyInstance(scope);
     socket = __socketForEvent(scope, wsId); // SHIELD
@@ -5327,19 +5426,14 @@ __cellobjects.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
     if (__isSocket(socket)) socket.readyState = WebSocket.READY_STATE_CLOSED; // SHIELD
     if (socket !== undefined && __sockets.get(wsId) === socket) // SHIELD
       __sockets.delete(wsId); // SHIELD
-    __endActorEvent(actorEvent);
-  }
-};
-__cellobjects.__fireAlarm = async (scope, scheduledTime, retryCount) => {
-  const actorEvent = __beginActorEvent(scope);
-  try {
+  } // SHIELD
+  }); // SHIELD
+__cellobjects.__fireAlarm = (scope, scheduledTime, retryCount) => // SHIELD
+  __objectEvent(scope, async () => { // SHIELD
     const inst = await _readyInstance(scope);
     if (typeof inst.alarm !== "function") return;
     await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
-  } finally {
-    __endActorEvent(actorEvent);
-  }
-};
+  });
 class CellObjectsCronSchedule {
   constructor(state) {
     this._state = state;
@@ -5382,11 +5476,13 @@ class CellObjectsCronSchedule {
         if (typeof __cell.selfScheduled !== "function")
           throw new Error(
             "a cron trigger needs the Worker to export a `scheduled` handler");
-        await __cell.selfScheduled(controller, __cell.env, ctx);
+        await __ctxRun(undefined,
+          () => __cell.selfScheduled(controller, __cell.env, ctx)); // SHIELD
       } catch (error) {
         console.error(
           `scheduled handler for cron ${JSON.stringify(crons[index])} failed:`,
           error);
+        __invocation_failed(); // SHIELD
         if (!noRetry) failed.push(index);
       } finally {
         const drain = __endEvent();
@@ -5407,10 +5503,10 @@ class CellObjectsCronSchedule {
   }
 }
 const __cell = __cellobjects.__cell = {
-  entrypoints: {},
-  objectEntrypoints: {},
-  doExports: {},
-  classes: { ".cron": CellObjectsCronSchedule },
+  entrypoints: { __proto__: null }, // SHIELD
+  objectEntrypoints: { __proto__: null }, // SHIELD
+  doExports: { __proto__: null }, // SHIELD
+  classes: { __proto__: null, ".cron": CellObjectsCronSchedule }, // SHIELD
   crons: [],
   workflows: {},
   containers: {},
@@ -5421,15 +5517,17 @@ const __cell = __cellobjects.__cell = {
   namespaceKeys: {},
   node: "",
   deleteAllDeletesAlarm: false,
-  compat: { jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false },
+  fetchesByFetcher: false, // SHIELD
+  compat: { jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false, // SHIELD
+    rpcParamsDupStubs: false }, // SHIELD
   makeNamespace,
   release: __cellRelease,
 };
-const __runtimeClasses = new Set();
+const __runtimeClasses = new Set([CellObjectsCronSchedule]); // SHIELD
 const __runtimeClass = (name, cls) => {
   __cell.classes[name] = cls;
   __cell.doExports[name] = true;
-  __runtimeClasses.add(name);
+  __runtimeClasses.add(cls); // SHIELD
 };
 const {
   KvNamespaceCell: __KvNamespaceCell,
@@ -5901,7 +5999,8 @@ class __QueueCell {
     const concurrency = consumer
       ? consumer.maxConcurrency ?? __queueLimits().maxConcurrency
       : 0;
-    const hasCapacity = !paused && consumer !== undefined && __queuePolicy({
+    const delivers = !paused && consumer !== undefined; // SHIELD
+    const hasCapacity = delivers && __queuePolicy({ // SHIELD
       op: "capacity",
       active,
       maximum: concurrency,
@@ -5949,15 +6048,17 @@ class __QueueCell {
         now,
       ).toArray()[0]?.visible_at ?? null
       : null;
-    const earliestLeaseExpiry = paused
-      ? null
-      : sql.exec(
+    const endedBefore = hasCapacity && ready.length === 0 ? 0 : now; // SHIELD
+    const earliestLeaseExpiry = delivers // SHIELD
+      ? sql.exec( // SHIELD
         `SELECT leased_until
            FROM ${__QUEUE_MESSAGES} INDEXED BY ${__QUEUE_MESSAGES}_lease
-          WHERE lease_id IS NOT NULL
+          WHERE lease_id IS NOT NULL AND leased_until > ?
           ORDER BY leased_until
-          LIMIT 1`,
-      ).toArray()[0]?.leased_until ?? null;
+          LIMIT 1`, // SHIELD for lines 6056
+        endedBefore, // SHIELD
+      ).toArray()[0]?.leased_until ?? null
+      : null;
     const nextSweep = sql.exec(
       `SELECT enqueued_at + ? AS next_sweep
          FROM ${__QUEUE_MESSAGES} INDEXED BY ${__QUEUE_MESSAGES}_retained
@@ -5978,6 +6079,10 @@ class __QueueCell {
         ORDER BY expires_at, transfer_id
         LIMIT 1`,
     ).toArray()[0]?.next_sweep ?? null;
+    const lookAgain = consumer === undefined && nextSweep !== null // SHIELD
+      ? now + Math.min(Math.max(Math.ceil( // SHIELD
+        (now - (nextSweep - __queueLimits().retentionMs)) / 8), 1_000), 600_000) // SHIELD
+      : null; // SHIELD
     const held = (deadline) => deadline === null || this._heldUntil <= now // SHIELD
       ? deadline // SHIELD
       : Math.max(deadline, this._heldUntil); // SHIELD
@@ -5991,7 +6096,7 @@ class __QueueCell {
     if (dlqPending) {
       batchDeadline = batchDeadline === null ? now : Math.min(batchDeadline, now);
     }
-    const sweepDeadlines = [nextSweep, receiptSweep]
+    const sweepDeadlines = [nextSweep, receiptSweep, lookAgain] // SHIELD
       .filter((deadline) => deadline !== null && deadline !== undefined);
     const armAt = __queuePolicy({
       op: "rearm",
@@ -6459,6 +6564,23 @@ class __QueueCell {
   }
 
   async alarm() {
+    const stop = new AbortController(); // SHIELD
+    const request = __host_request_token(); // SHIELD
+    __incomingRequestSignals.set(request, stop.signal); // SHIELD
+    try { // SHIELD
+      await this._handOut(stop.signal); // SHIELD
+    } finally { // SHIELD
+      __incomingRequestSignals.delete(request); // SHIELD
+    } // SHIELD
+  } // SHIELD
+
+  async _handOut(stop) { // SHIELD
+    const batches = [];
+    stop.addEventListener("abort", () => { // SHIELD
+      this._giveBack([], batches.splice(0)).catch((error) => { // SHIELD
+        console.error("Queue batches wait for the end of their leases:", error); // SHIELD
+      }); // SHIELD
+    }); // SHIELD
     const now = Date.now();
     try {
       await this._driveDlq();
@@ -6469,8 +6591,7 @@ class __QueueCell {
     const consumer = this._paused()
       ? undefined
       : __cell.queueConsumers?.[this.queue];
-    const batches = [];
-    if (consumer !== undefined && this._heldUntil <= now) { // SHIELD
+    if (consumer !== undefined && !stop.aborted && this._heldUntil <= now) { // SHIELD
       while (true) {
         const batch = await this._leaseBatch(now, consumer);
         if (batch === null) break;
@@ -6487,10 +6608,18 @@ class __QueueCell {
       await this.ctx.storage.setAlarm(now + 1);
       return;
     }
-    for (const [index, batch] of batches.entries()) { // SHIELD
+    if (batches.length === 0) return; // SHIELD
+    try { // SHIELD
+      await this.ctx.storage.sync(); // SHIELD
+    } catch { // SHIELD
+      await this._giveBack(batches.splice(0, 1), batches.splice(0)); // SHIELD
+      return; // SHIELD
+    } // SHIELD
+    while (batches.length > 0) { // SHIELD
+      const batch = batches.shift(); // SHIELD
       let refusal; // SHIELD
       try { // SHIELD
-        refusal = await __queue_dispatch( // SHIELD
+        refusal = __queue_dispatch( // SHIELD
           consumer.script,
           this.queue,
           JSON.stringify(batch),
@@ -6498,8 +6627,8 @@ class __QueueCell {
       } catch (error) {
         refusal = String(error?.message ?? error) || "not sent"; // SHIELD
       } // SHIELD
-      if (refusal !== "") { // SHIELD
-        await this._giveBack([batch], batches.slice(index + 1)); // SHIELD
+      if (await refusal !== "") { // SHIELD
+        await this._giveBack([batch], batches.splice(0)); // SHIELD
         return; // SHIELD
       } // SHIELD
     } // SHIELD
@@ -6529,7 +6658,7 @@ class __QueueCell {
             `UPDATE ${__QUEUE_MESSAGES}
                 SET lease_id = NULL, leased_until = NULL,
                     visible_at = MAX(visible_at, ?)
-              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`, // SHIELD for lines 6530-6531
+              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`, // SHIELD for lines 6659-6660
             refused.includes(batch) ? now : 0, // SHIELD
             row.seq, // SHIELD
             batch.leaseId, // SHIELD
@@ -6539,7 +6668,7 @@ class __QueueCell {
       }
     });
     if (!found) return false; // SHIELD
-    if (this._heldUntil <= now) { // SHIELD
+    if (refused.length > 0 && this._heldUntil <= now) { // SHIELD
       this._refusals += 1; // SHIELD
       this._heldUntil = now + __queuePolicy({ op: "refusal-pause", refusals: this._refusals }); // SHIELD
     } // SHIELD
@@ -6583,7 +6712,6 @@ class __QueueCell {
     this._refusals = 0; // SHIELD
     this._heldUntil = 0; // SHIELD
     const consumer = __cell.queueConsumers?.[this.queue];
-    if (consumer === undefined) return false;
     const explicitAcks = new Set(body.explicitAcks ?? []);
     const retryMessages = new Map(
       (body.retryMessages ?? []).map((retry) => [retry.msgId, retry.delaySeconds]),
@@ -6598,12 +6726,13 @@ class __QueueCell {
       );
       return { row, retry };
     });
-    const retrying = decisions.filter((decision) =>
+    const retrying = consumer === undefined ? [] : decisions.filter((decision) => // SHIELD
       decision.retry && decision.row.purge_on_settle === 0
     );
+    const now = Date.now();
     const retryPolicy = __queuePolicy({
       op: "retries",
-      now: Date.now(),
+      now,
       entries: retrying.map(({ row }) => ({
         attempt: row.attempts + 1,
         maxRetries: consumer.maxRetries,
@@ -6628,10 +6757,21 @@ class __QueueCell {
       for (const { row, retry } of decisions) {
         const policy = retryById.get(row.id);
         if (row.purge_on_settle !== 0 || !retry ||
-            (policy.exhausted && consumer.deadLetterQueue === undefined)) {
+            (policy?.exhausted && consumer.deadLetterQueue === undefined)) { // SHIELD
           sql.exec(
             `DELETE FROM ${__QUEUE_MESSAGES}
               WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+            row.seq,
+            body.leaseId,
+            row.lease_generation,
+          );
+          continue;
+        }
+        if (policy === undefined) { // SHIELD
+          sql.exec( // SHIELD
+            `UPDATE ${__QUEUE_MESSAGES} SET leased_until = ?
+              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`, // SHIELD for lines 6772
+            now,
             row.seq,
             body.leaseId,
             row.lease_generation,
@@ -7256,1374 +7396,10 @@ class D1DatabaseOpener { // SHIELD
   } // SHIELD
 } // SHIELD
 __cellobjects.__makeD1Opener = (binding) => Object.freeze(new D1DatabaseOpener(binding)); // SHIELD
-
-const __WF_VALUE_CAP = 1 << 20;
-const __WF_NAME_RE = /^[a-zA-Z0-9_][a-zA-Z0-9-_]*$/;
-const __wfError = (message) => new Error("WORKFLOW_ERROR: " + message);
-const __wfNever = new Promise(() => {});
-const __wfTerminal = (status) =>
-  status === "complete" || status === "errored" || status === "terminated";
-const __WF_RETRY_LIMIT_CAP = 10000;
-const __WF_STEP_NAME_LIMIT = 256;
-const __WF_MAX_WAIT_MS = 365 * 86400000;
-const __WF_MIN_EVENT_TIMEOUT_MS = 1000;
-const __WF_RETENTION_MAX_MS = 30 * 86400000;
-const __WF_LOCATION_HINTS = new Set([
-  "wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se",
-  "oc", "afr", "me",
-]);
-const __WF_STALL_GRACE_MS = 60000;
-const __WF_UNITS = {
-  second: 1000,
-  minute: 60000,
-  hour: 3600000,
-  day: 86400000,
-  week: 604800000,
-  month: 30 * 86400000,
-  year: 365 * 86400000,
-};
-const __wfDuration = (value, what) => {
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
-  if (typeof value !== "string") {
-    throw __wfError(
-      `invalid duration for ${what}: ${JSON.stringify(value)}; use milliseconds ` +
-        'or "<n> <second|minute|hour|day|week|month|year>[s]"',
-    );
-  }
-  const match = /^\s*(\d+(?:\.\d+)?)\s+(second|minute|hour|day|week|month|year)s?\s*$/
-    .exec(value);
-  if (!match) {
-    throw __wfError(
-      `invalid duration for ${what}: ${JSON.stringify(value)}; use milliseconds ` +
-        'or "<n> <second|minute|hour|day|week|month|year>[s]"',
-    );
-  }
-  return Number(match[1]) * __WF_UNITS[match[2]];
-};
-const __wfRetentionDuration = (value, what) => {
-  const durationMs = __wfDuration(value, what);
-  if (durationMs > __WF_RETENTION_MAX_MS) {
-    throw __wfError(
-      `${what} is ${durationMs} ms, above cellobjects's 30-day retention limit`,
-    );
-  }
-  return durationMs;
-};
-const __wfOwnObject = (value) =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
-const __wfUnknownKey = (value, allowed) =>
-  Object.keys(value).find((key) => !allowed.includes(key));
-const __wfStepName = (name) => {
-  if (
-    typeof name !== "string" || name.length > __WF_STEP_NAME_LIMIT ||
-    /[\x00-\x1f]/.test(name)
-  ) {
-    throw __wfError(
-      `invalid step name ${JSON.stringify(name)}: use at most ` +
-        `${__WF_STEP_NAME_LIMIT} characters and no control characters`,
-    );
-  }
-};
-const __wfEventType = (type) => {
-  if (typeof type !== "string" || type.length > 100 || !__WF_NAME_RE.test(type)) {
-    throw __wfError(
-      `invalid event type ${JSON.stringify(type)}: use at most 100 letters, ` +
-        "digits, hyphens, or underscores",
-    );
-  }
-};
-const __wfSleepDuration = (duration, name) => {
-  const durationMs = __wfDuration(
-    duration,
-    `the duration of sleep ${JSON.stringify(name)}`,
-  );
-  if (durationMs > __WF_MAX_WAIT_MS) {
-    throw __wfError(
-      `sleep ${JSON.stringify(name)} is ${durationMs} ms, above the upstream ` +
-        "limit of 365 days",
-    );
-  }
-  return durationMs;
-};
-const __wfSleepUntil = (timestamp, name) => {
-  const at = timestamp instanceof Date ? timestamp.getTime() : timestamp;
-  if (typeof at !== "number" || !Number.isFinite(at)) {
-    throw __wfError(
-      `invalid sleepUntil timestamp for ${JSON.stringify(name)}: use a Date ` +
-        "or a UNIX timestamp in milliseconds",
-    );
-  }
-  const delay = at - Date.now();
-  if (delay > __WF_MAX_WAIT_MS) {
-    throw __wfError(
-      `sleepUntil ${JSON.stringify(name)} is ${delay} ms away, above the ` +
-        "upstream limit of 365 days",
-    );
-  }
-  return at;
-};
-const __wfWaitOptions = (options, name) => {
-  if (!__wfOwnObject(options)) {
-    throw __wfError(`invalid waitForEvent options for ${JSON.stringify(name)}`);
-  }
-  __wfEventType(options.type);
-  const timeout = options.timeout ?? "24 hours";
-  const timeoutMs = __wfDuration(
-    timeout,
-    `the timeout of waitForEvent ${JSON.stringify(name)}`,
-  );
-  if (timeoutMs < __WF_MIN_EVENT_TIMEOUT_MS || timeoutMs > __WF_MAX_WAIT_MS) {
-    throw __wfError(
-      `the timeout of waitForEvent ${JSON.stringify(name)} is ${timeoutMs} ms; ` +
-        "upstream allows 1 second to 365 days",
-    );
-  }
-  return { type: options.type, timeout, timeoutMs };
-};
-const __wfEventOptions = (options) => {
-  if (!__wfOwnObject(options)) {
-    throw __wfError("sendEvent() needs an event object");
-  }
-  __wfEventType(options.type);
-  if (options.payload !== undefined) __wfCheckValue(options.payload, "the event payload");
-  return { type: options.type, payload: options.payload };
-};
-const __wfRetentionOptions = (retention, what) => {
-  if (retention === undefined) {
-    return {
-      successMs: __WF_RETENTION_MAX_MS,
-      errorMs: __WF_RETENTION_MAX_MS,
-    };
-  }
-  if (!__wfOwnObject(retention)) {
-    throw __wfError(`${what} option retention must be an object`);
-  }
-  const unknown = __wfUnknownKey(retention, ["successRetention", "errorRetention"]);
-  if (unknown !== undefined) {
-    throw __wfError(
-      `${what} option retention has an unknown field ${JSON.stringify(unknown)}`,
-    );
-  }
-  return {
-    successMs: retention.successRetention === undefined
-      ? __WF_RETENTION_MAX_MS
-      : __wfRetentionDuration(
-        retention.successRetention,
-        `${what} successRetention`,
-      ),
-    errorMs: retention.errorRetention === undefined
-      ? __WF_RETENTION_MAX_MS
-      : __wfRetentionDuration(retention.errorRetention, `${what} errorRetention`),
-  };
-};
-const __wfLocationHint = (hint, what) => {
-  if (hint !== undefined && !__WF_LOCATION_HINTS.has(hint)) {
-    throw __wfError(
-      `${what} has invalid locationHint ${JSON.stringify(hint)}`,
-    );
-  }
-  return hint;
-};
-const __wfRestartOptions = (options) => {
-  if (options === undefined) return {};
-  if (!__wfOwnObject(options)) {
-    throw __wfError("restart() options must be an object");
-  }
-  const unknown = __wfUnknownKey(options, ["from"]);
-  if (unknown !== undefined) {
-    throw __wfError(`restart() has an unknown option ${JSON.stringify(unknown)}`);
-  }
-  if (options.from === undefined) return {};
-  const from = options.from;
-  if (!__wfOwnObject(from)) {
-    throw __wfError("restart() option from must be an object");
-  }
-  const fromUnknown = __wfUnknownKey(from, ["name", "count", "type"]);
-  if (fromUnknown !== undefined) {
-    throw __wfError(
-      `restart() option from has an unknown field ${JSON.stringify(fromUnknown)}`,
-    );
-  }
-  __wfStepName(from.name);
-  const count = from.count ?? 1;
-  if (!Number.isInteger(count) || count < 1) {
-    throw __wfError("restart() option from.count must be a positive integer");
-  }
-  const type = from.type ?? "do";
-  if (!["do", "sleep", "waitForEvent"].includes(type)) {
-    throw __wfError(
-      'restart() option from.type must be "do", "sleep", or "waitForEvent"',
-    );
-  }
-  return { from: { name: from.name, count, type } };
-};
-const __wfStepConfig = (config, name) => {
-  if (!__wfOwnObject(config)) {
-    throw __wfError(`invalid config for step ${JSON.stringify(name)}: use an object`);
-  }
-  let unknown = __wfUnknownKey(config, ["retries", "timeout", "sensitive"]);
-  if (unknown !== undefined) {
-    throw __wfError(
-      `invalid config for step ${JSON.stringify(name)}: unknown option ` +
-        JSON.stringify(unknown),
-    );
-  }
-  const retries = config.retries;
-  if (retries !== undefined) {
-    if (!__wfOwnObject(retries)) {
-      throw __wfError(`invalid retries config for step ${JSON.stringify(name)}`);
-    }
-    unknown = __wfUnknownKey(retries, ["limit", "delay", "backoff"]);
-    if (unknown !== undefined) {
-      throw __wfError(
-        `invalid retries config for step ${JSON.stringify(name)}: unknown option ` +
-          JSON.stringify(unknown),
-      );
-    }
-    if (
-      typeof retries.limit !== "number" || !Number.isFinite(retries.limit) ||
-      retries.limit < 0
-    ) {
-      throw __wfError(
-        `invalid retries config for step ${JSON.stringify(name)}: ` +
-          "limit must be a non-negative number",
-      );
-    }
-    if (retries.limit > __WF_RETRY_LIMIT_CAP) {
-      throw __wfError(
-        `invalid retries config for step ${JSON.stringify(name)}: limit is above ` +
-          String(__WF_RETRY_LIMIT_CAP),
-      );
-    }
-    if (typeof retries.delay !== "function") {
-      __wfDuration(retries.delay, `the retries config delay of step ${JSON.stringify(name)}`);
-    }
-    if (
-      retries.backoff !== undefined &&
-      !["constant", "linear", "exponential"].includes(retries.backoff)
-    ) {
-      throw __wfError(
-        `invalid retries config for step ${JSON.stringify(name)}: ` +
-          "backoff must be constant, linear, or exponential",
-      );
-    }
-  }
-  if (config.timeout !== undefined) {
-    const timeout = __wfDuration(
-      config.timeout,
-      `the config timeout of step ${JSON.stringify(name)}`,
-    );
-    if (timeout === 0) {
-      throw __wfError(
-        `invalid config timeout for step ${JSON.stringify(name)}: use a value above zero`,
-      );
-    }
-  }
-  if (config.sensitive !== undefined && config.sensitive !== "output") {
-    throw __wfError(
-      `invalid config sensitive value for step ${JSON.stringify(name)}: use "output"`,
-    );
-  }
-  return {
-    ...config,
-    ...(retries === undefined ? {} : { retries: { ...retries } }),
-  };
-};
-const __wfEncodeValue = (value, what) => {
-  try {
-    return __sc_encode(value);
-  } catch (error) {
-    const failure = __wfError(
-      `${what} is not serializable: ${String(error && error.message || error)}. ` +
-        "It must survive structured clone; a ReadableStream return is not implemented in cellobjects.",
-    );
-    failure.__wfPermanent = true;
-    throw failure;
-  }
-};
-const __wfCheckEncodedValue = (bytes, what) => {
-  if (bytes.byteLength > __WF_VALUE_CAP) {
-    const failure = __wfError(
-      `${what} is ${bytes.byteLength} bytes, above the 1 MiB limit; ` +
-        "store large output externally and return a reference",
-    );
-    failure.__wfPermanent = true;
-    throw failure;
-  }
-};
-const __wfCheckValue = (value, what) =>
-  __wfCheckEncodedValue(__wfEncodeValue(value, what), what);
-const __wfErrorRecord = (error) => ({
-  name: String(error && error.name || "Error"),
-  message: String(error && error.message || error),
-});
-const __wfReviveError = (record) => {
-  const error = new Error(record.message);
-  error.name = record.name;
-  return error;
-};
-const __wfLedgerPrefix = (generation) => `__wf.${generation}.`;
-const __wfEventPrefix = (generation) =>
-  __wfLedgerPrefix(generation) + "event.";
-const __wfEventKey = (generation, sequence) =>
-  __wfEventPrefix(generation) + String(sequence).padStart(9, "0");
-const __wfRetentionMs = (meta, status) =>
-  status === "complete"
-    ? (meta.retention?.successMs ?? __WF_RETENTION_MAX_MS)
-    : (meta.retention?.errorMs ?? __WF_RETENTION_MAX_MS);
-const __wfFinishRetention = (meta, transaction) => {
-  meta.endedMs = Date.now();
-  meta.expiresMs = meta.endedMs + __wfRetentionMs(meta, meta.status);
-  transaction.setAlarm(meta.expiresMs);
-};
-const __wfKindCheck = (record, kind, name) => {
-  if (record === undefined || record.kind === kind) return record;
-  const failure = __wfError(
-    `step ${JSON.stringify(name)} replays as ${kind} but its ledger record ` +
-      `was written by ${record.kind}; a step keeps one kind across replays`,
-  );
-  failure.__wfPermanent = true;
-  throw failure;
-};
-const __wfStepKey = Symbol("cellobjects.wfStep");
-const __wfEnclosingStep = () => {
-  const frame = __als_get();
-  return frame === undefined ? undefined : frame.get(__wfStepKey);
-};
-const __wfEnterStep = (name, fn) => {
-  const prior = __als_get();
-  const frame = new Map(prior);
-  frame.set(__wfStepKey, name);
-  __als_set(frame);
-  try {
-    return fn();
-  } finally {
-    __als_set(prior);
-  }
-};
-
-const __wfTimeout = (promise, ms, name, attempt) =>
-  new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () =>
-        reject(new Error(
-          `step ${JSON.stringify(name)} timed out after ${ms} ms (attempt ${attempt})`,
-        )),
-      ms,
-    );
-    promise.then(
-      (value) => { clearTimeout(timer); resolve(value); },
-      (error) => { clearTimeout(timer); reject(error); },
-    );
-  });
-
-const __wfTrackStorageFailures = (storage, driver) => {
-  const tracked = Object.create(storage);
-  for (const name of ["delete", "list", "deleteAll", "sync", "setAlarm", // SHIELD
-    "getAlarm", "deleteAlarm", "transaction"]) { // SHIELD
-    Object.defineProperty(tracked, name, {
-      value: (...args) => storage[name](...args), // SHIELD
-    }); // SHIELD
-  } // SHIELD
-  for (const name of ["get", "put", "transactionSync"]) {
-    Object.defineProperty(tracked, name, {
-      value(...args) {
-        try {
-          const result = storage[name](...args);
-          if (result !== null && typeof result === "object" &&
-            typeof result.then === "function") {
-            return result.catch((error) => {
-              driver.storageFailure ??= error;
-              throw error;
-            });
-          }
-          return result;
-        } catch (error) {
-          driver.storageFailure ??= error;
-          throw error;
-        }
-      },
-    });
-  }
-  return tracked;
-};
-
-const __wfMakeStep = (driver) => {
-  const storage = driver.storage;
-  const frame = (name, body) => {
-    if (driver.finished) return __wfNever;
-    const enclosing = __wfEnclosingStep();
-    if (enclosing !== undefined) {
-      const failure = __wfError(
-        `step ${JSON.stringify(name)} cannot start inside the callback of ` +
-          `step ${JSON.stringify(enclosing)}; a step callback must not use ` +
-          "the step API",
-      );
-      failure.__wfPermanent = true;
-      return Promise.reject(failure);
-    }
-    const count = (driver.counts.get(name) ?? 0) + 1;
-    driver.counts.set(name, count);
-    const ordinal = ++driver.ordinal;
-    const key = driver.ledgerPrefix + `step.${count}.${name}`;
-    driver.clearStall();
-    driver.running += 1;
-    return new Promise((resolve, reject) => {
-      (async () => {
-        const meta = await storage.get("__wf.meta");
-        if (
-          meta === undefined || meta.generation !== driver.generation ||
-          __wfTerminal(meta.status) || meta.status === "paused" ||
-          meta.status === "waitingForPause"
-        ) {
-          return { pause: true };
-        }
-        return await body(key, count, ordinal);
-      })().then(
-        (result) => {
-          driver.running -= 1;
-          driver.clearStall();
-          if (result.pause === true) {
-            driver.pauseRequested = true;
-            driver.check();
-            return;
-          }
-          if (result.block !== undefined) {
-            if (!driver.finished) {
-              driver.blocked.push({ at: result.block, kind: result.kind });
-            }
-            driver.check();
-            return;
-          }
-          driver.check();
-          resolve(result.value);
-        },
-        (error) => {
-          driver.running -= 1;
-          driver.clearStall();
-          driver.check();
-          reject(error);
-        },
-      );
-    });
-  };
-  const doStep = (name, configOrCallback, callbackOrRollback, maybeRollback) => {
-    const hasConfig = typeof configOrCallback !== "function";
-    let config = hasConfig ? (configOrCallback ?? {}) : {};
-    const callback = hasConfig ? callbackOrRollback : configOrCallback;
-    const rollback = hasConfig ? maybeRollback : callbackOrRollback;
-    try {
-      __wfStepName(name);
-      config = __wfStepConfig(config, name);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    if (rollback !== undefined) {
-      return Promise.reject(__wfError(
-        "step rollbackOptions are not implemented in cellobjects; remove the rollback handler",
-      ));
-    }
-    if (config.sensitive !== undefined) {
-      return Promise.reject(__wfError(
-        "sensitive step output is not implemented in cellobjects; remove `sensitive`",
-      ));
-    }
-    if (typeof callback !== "function") {
-      return Promise.reject(__wfError("step.do needs a callback function"));
-    }
-    return frame(name, async (key, count, ordinal) => {
-      const record = __wfKindCheck(await storage.get(key), "do", name);
-      if (record !== undefined && record.status === "completed") {
-        return { value: record.value };
-      }
-      if (record !== undefined && record.status === "failed") {
-        throw __wfReviveError(record.error);
-      }
-      if (record !== undefined && record.nextAt > Date.now()) {
-        return { block: record.nextAt, kind: "retry" };
-      }
-      const attempt = (record === undefined ? 0 : record.attempt) + 1;
-      const historyOrdinal = record?.ordinal ?? ordinal;
-      const retries = config.retries ??
-        { limit: 5, delay: 10000, backoff: "exponential" };
-      const timeout = config.timeout ?? "10 minutes";
-      const timeoutMs = __wfDuration(
-        timeout,
-        `the timeout of step ${JSON.stringify(name)}`,
-      );
-      const contextRetries = typeof retries.delay === "function"
-        ? { limit: retries.limit, ...(retries.backoff === undefined
-          ? {}
-          : { backoff: retries.backoff }) }
-        : retries;
-      const context = {
-        step: { name, count },
-        attempt,
-        config: { retries: contextRetries, timeout },
-      };
-      try {
-        await storage.put(key, {
-          kind: "do",
-          status: "running",
-          attempt: attempt - 1,
-          ordinal: historyOrdinal,
-        });
-        const value = await __wfTimeout(
-          __wfEnterStep(name, async () => callback(context)),
-          timeoutMs,
-          name,
-          attempt,
-        );
-        if (value !== undefined) {
-          __wfCheckValue(value, `the return value of step ${JSON.stringify(name)}`);
-        }
-        await storage.put(key, {
-          kind: "do",
-          status: "completed",
-          value,
-          ordinal: historyOrdinal,
-        });
-        return { value };
-      } catch (error) {
-        const permanent = error instanceof NonRetryableError ||
-          (error !== null && typeof error === "object" &&
-            (error.name === "NonRetryableError" || error.__wfPermanent === true)) ||
-          attempt > retries.limit;
-        if (permanent) {
-          await storage.put(key, {
-            kind: "do",
-            status: "failed",
-            error: __wfErrorRecord(error),
-            ordinal: historyOrdinal,
-          });
-          throw error;
-        }
-        const dynamic = typeof retries.delay === "function";
-        const delay = dynamic
-          ? await __wfEnterStep(name, () => retries.delay({ ctx: context, error }))
-          : retries.delay;
-        const base = __wfDuration(
-          delay,
-          `the retry delay of step ${JSON.stringify(name)}`,
-        );
-        const factor = retries.backoff === "exponential"
-          ? 2 ** (attempt - 1)
-          : retries.backoff === "linear"
-          ? attempt
-          : 1;
-        const nextAt = Date.now() + base * factor;
-        await storage.put(key, {
-          kind: "do",
-          status: "retrying",
-          attempt,
-          nextAt,
-          ordinal: historyOrdinal,
-        });
-        return { block: nextAt, kind: "retry" };
-      }
-    });
-  };
-  const sleepUntilDeadline = (name, key, ordinal, deadline) => (async () => {
-    const record = __wfKindCheck(await storage.get(key), "sleep", name);
-    if (record !== undefined && record.status === "completed") {
-      return { value: undefined };
-    }
-    const historyOrdinal = record?.ordinal ?? ordinal;
-    let at = record === undefined ? undefined : record.deadline;
-    if (at === undefined) {
-      at = deadline();
-      if (at - Date.now() > __WF_MAX_WAIT_MS) {
-        throw __wfError(
-          `sleep ${JSON.stringify(name)} ends ${at - Date.now()} ms from now, ` +
-            "above the upstream limit of 365 days",
-        );
-      }
-      await storage.put(key, {
-        kind: "sleep",
-        status: "sleeping",
-        deadline: at,
-        ordinal: historyOrdinal,
-      });
-    }
-    if (at <= Date.now()) {
-      await storage.put(key, {
-        kind: "sleep",
-        status: "completed",
-        ordinal: historyOrdinal,
-      });
-      return { value: undefined };
-    }
-    return { block: at, kind: "sleep" };
-  })();
-  return {
-    do: doStep,
-    sleep: (name, duration) => {
-      let durationMs;
-      try {
-        __wfStepName(name);
-        durationMs = __wfSleepDuration(duration, name);
-      } catch (error) {
-        return Promise.reject(error);
-      }
-      return frame(name, (key, _count, ordinal) =>
-        sleepUntilDeadline(
-          name,
-          key,
-          ordinal,
-          () => Date.now() + durationMs,
-        ));
-    },
-    sleepUntil: (name, timestamp) => {
-      let at;
-      try {
-        __wfStepName(name);
-        at = __wfSleepUntil(timestamp, name);
-      } catch (error) {
-        return Promise.reject(error);
-      }
-      return frame(name, (key, _count, ordinal) =>
-        sleepUntilDeadline(name, key, ordinal, () => {
-          if (at - Date.now() < 0) {
-            throw __wfError(
-              `sleepUntil ${JSON.stringify(name)} needs a future timestamp`,
-            );
-          }
-          return at;
-        }));
-    },
-    waitForEvent: (name, options) => {
-      let checked;
-      try {
-        __wfStepName(name);
-        checked = __wfWaitOptions(options, name);
-      } catch (error) {
-        return Promise.reject(error);
-      }
-      return frame(name, async (key, _count, ordinal) => {
-        let record = __wfKindCheck(await storage.get(key), "event", name);
-        if (record !== undefined && record.status === "completed") {
-          return { value: record.value };
-        }
-        if (record !== undefined && record.status === "failed") {
-          throw __wfReviveError(record.error);
-        }
-        if (record === undefined) {
-          record = {
-            kind: "event",
-            status: "waiting",
-            type: checked.type,
-            deadline: Date.now() + checked.timeoutMs,
-            ordinal,
-          };
-          await storage.put(key, record);
-        }
-        if (record.deadline <= Date.now()) {
-          const error = new Error(
-            `waitForEvent ${JSON.stringify(name)} timed out waiting for an event ` +
-              `of type ${JSON.stringify(record.type)}`,
-          );
-          await storage.put(key, {
-            kind: "event",
-            status: "failed",
-            error: __wfErrorRecord(error),
-            ordinal: record.ordinal,
-          });
-          throw error;
-        }
-        const consumed = storage.transactionSync(() => {
-          const current = __wfKindCheck(storage.kv.get(key), "event", name);
-          if (current !== undefined && current.status === "completed") {
-            return { value: current.value };
-          }
-          if (current !== undefined && current.status === "failed") {
-            throw __wfReviveError(current.error);
-          }
-          for (const [eventKey, event] of storage.kv.list({
-            prefix: __wfEventPrefix(driver.generation),
-          })) {
-            if (event.type !== current.type) continue;
-            const value = {
-              payload: event.payload,
-              timestamp: new Date(event.timestampMs),
-              type: event.type,
-            };
-            storage.kv.delete(eventKey);
-            storage.kv.put(key, {
-              kind: "event",
-              status: "completed",
-              value,
-              ordinal: current.ordinal,
-            });
-            return { value };
-          }
-        });
-        if (consumed !== undefined) return consumed;
-        return { block: record.deadline, kind: "event" };
-      });
-    },
-  };
-};
-
-const __WorkflowCell = (() => {
-  class StorageTransaction {
-    constructor(storage) {
-      this.kv = storage.kv;
-      this._scope = __storageScope(storage); // SHIELD
-    }
-    setAlarm(t) {
-      __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t));
-    }
-    deleteAlarm() {
-      __alarm_delete(this._scope);
-    }
-  }
-  const transactionSync = (storage, callback) =>
-    storage.transactionSync(() => callback(new StorageTransaction(storage)));
-  const clearInstance = (transaction) => {
-    for (const [key] of transaction.kv.list({ prefix: "__wf." })) {
-      transaction.kv.delete(key);
-    }
-    transaction.deleteAlarm();
-  };
-  const expireTerminal = (transaction, meta, now) => {
-    if (!__wfTerminal(meta.status)) return false;
-    if (meta.expiresMs === undefined) {
-      meta.endedMs = now;
-      meta.expiresMs = now + __wfRetentionMs(meta, meta.status);
-      transaction.kv.put("__wf.meta", meta);
-    }
-    if (meta.expiresMs > now) return false;
-    clearInstance(transaction);
-    return true;
-  };
-
-  return class __WorkflowCell {
-  constructor(state) {
-    this._state = state;
-  }
-  async __wfCreate({
-    workflowName,
-    instanceId,
-    params,
-    retention,
-    locationHint,
-    skipExisting = false,
-  }) {
-    const storage = this._state.storage;
-    if (params !== undefined) __wfCheckValue(params, "the workflow params");
-    const result = transactionSync(storage, (transaction) => {
-      let meta = transaction.kv.get("__wf.meta");
-      if (meta !== undefined && expireTerminal(transaction, meta, Date.now())) {
-        meta = undefined;
-      }
-      if (meta !== undefined && skipExisting) return { id: instanceId, created: false };
-      if (meta !== undefined) {
-        throw __wfError(
-          `instance ${JSON.stringify(instanceId)} already exists with status ` +
-            JSON.stringify(meta.status),
-        );
-      }
-      const generation = crypto.randomUUID();
-      transaction.kv.put("__wf.meta", {
-        workflowName,
-        instanceId,
-        params,
-        retention,
-        ...(locationHint === undefined ? {} : { locationHint }),
-        generation,
-        createdMs: Date.now(),
-        status: "queued",
-      });
-      transaction.setAlarm(Date.now());
-      return { id: instanceId, created: true };
-    });
-    return result;
-  }
-  async __wfStatus() {
-    const meta = transactionSync(this._state.storage, (transaction) => {
-      const current = transaction.kv.get("__wf.meta");
-      if (current === undefined) return undefined;
-      return expireTerminal(transaction, current, Date.now()) ? undefined : current;
-    });
-    if (meta === undefined) throw __wfError("instance does not exist");
-    const status = { status: meta.status, rollback: null };
-    if (meta.error !== undefined) status.error = meta.error;
-    if (meta.output !== undefined) status.output = meta.output;
-    return status;
-  }
-  async __wfDelete() {
-    const storage = this._state.storage;
-    const deleted = transactionSync(storage, (transaction) => {
-      const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) return false;
-      if (expireTerminal(transaction, meta, Date.now())) return false;
-      clearInstance(transaction);
-      return true;
-    });
-    if (!deleted) throw __wfError("instance does not exist");
-    this._state.abort(new Error("WORKFLOW_INSTANCE_DELETED"));
-  }
-  async __wfPause() {
-    const storage = this._state.storage;
-    transactionSync(storage, (transaction) => {
-      const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist");
-      if (__wfTerminal(meta.status) || meta.status === "paused" ||
-          meta.status === "waitingForPause") return;
-      if (meta.status === "running") {
-        meta.status = "waitingForPause";
-        transaction.setAlarm(Date.now());
-      } else {
-        meta.status = "paused";
-        meta.pausedMs = Date.now();
-        transaction.deleteAlarm();
-      }
-      transaction.kv.put("__wf.meta", meta);
-    });
-  }
-  async __wfResume() {
-    const storage = this._state.storage;
-    transactionSync(storage, (transaction) => {
-      const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist");
-      if (meta.status === "waitingForPause") {
-        meta.status = "running";
-        transaction.kv.put("__wf.meta", meta);
-        transaction.setAlarm(Date.now());
-        return;
-      }
-      if (meta.status !== "paused") {
-        throw __wfError(
-          `cannot resume an instance with status ${JSON.stringify(meta.status)}`,
-        );
-      }
-      const offset = Math.max(0, Date.now() - (meta.pausedMs ?? Date.now()));
-      for (const [key, record] of transaction.kv.list({
-        prefix: __wfLedgerPrefix(meta.generation) + "step.",
-      })) {
-        if (record.status === "retrying") record.nextAt += offset;
-        if (record.status === "sleeping" || record.status === "waiting") {
-          record.deadline += offset;
-        }
-        transaction.kv.put(key, record);
-      }
-      delete meta.pausedMs;
-      meta.status = "queued";
-      transaction.kv.put("__wf.meta", meta);
-      transaction.setAlarm(Date.now());
-    });
-  }
-  async __wfRestart(options) {
-    const checked = __wfRestartOptions(options);
-    const storage = this._state.storage;
-    transactionSync(storage, (transaction) => {
-      const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist");
-      const oldPrefix = __wfLedgerPrefix(meta.generation);
-      let targetOrdinal;
-      if (checked.from !== undefined) {
-        const expectedKind = checked.from.type === "waitForEvent"
-          ? "event"
-          : checked.from.type;
-        let occurrence = 0;
-        const history = [...transaction.kv.list({ prefix: oldPrefix + "step." })]
-          .filter(([, record]) => Number.isInteger(record.ordinal))
-          .sort((left, right) => left[1].ordinal - right[1].ordinal);
-        for (const [key, record] of history) {
-          const marker = oldPrefix + "step.";
-          const suffix = key.slice(marker.length);
-          const dot = suffix.indexOf(".");
-          const name = dot < 0 ? "" : suffix.slice(dot + 1);
-          if (record.kind !== expectedKind || name !== checked.from.name) continue;
-          occurrence += 1;
-          if (occurrence === checked.from.count) {
-            targetOrdinal = record.ordinal;
-            break;
-          }
-        }
-        if (targetOrdinal === undefined) {
-          throw __wfError(
-            `restart() could not find ${checked.from.type} step ` +
-              `${JSON.stringify(checked.from.name)} occurrence ${checked.from.count}`,
-          );
-        }
-      }
-      const generation = crypto.randomUUID();
-      const newPrefix = __wfLedgerPrefix(generation);
-      if (targetOrdinal !== undefined) {
-        for (const [key, record] of transaction.kv.list({ prefix: oldPrefix + "step." })) {
-          if (Number.isInteger(record.ordinal) && record.ordinal < targetOrdinal) {
-            transaction.kv.put(newPrefix + key.slice(oldPrefix.length), record);
-          }
-        }
-      }
-      for (const [key] of transaction.kv.list({ prefix: oldPrefix })) {
-        transaction.kv.delete(key);
-      }
-      meta.generation = generation;
-      meta.status = "queued";
-      delete meta.pausedMs;
-      delete meta.output;
-      delete meta.error;
-      transaction.kv.put("__wf.meta", meta);
-      transaction.setAlarm(Date.now());
-    });
-  }
-  async __wfTerminate() {
-    const storage = this._state.storage;
-    transactionSync(storage, (transaction) => {
-      const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist");
-      if (__wfTerminal(meta.status)) {
-        throw __wfError(
-          `cannot terminate an instance with status ${JSON.stringify(meta.status)}`,
-        );
-      }
-      meta.status = "terminated";
-      __wfFinishRetention(meta, transaction);
-      transaction.kv.put("__wf.meta", meta);
-    });
-  }
-  async __wfSendEvent(options) {
-    const storage = this._state.storage;
-    const { type, payload } = __wfEventOptions(options);
-    transactionSync(storage, (transaction) => {
-      const meta = transaction.kv.get("__wf.meta");
-      if (meta === undefined) throw __wfError("instance does not exist");
-      if (__wfTerminal(meta.status)) {
-        throw __wfError(
-          `cannot send an event to an instance with status ${JSON.stringify(meta.status)}`,
-        );
-      }
-      const sequenceKey = __wfLedgerPrefix(meta.generation) + "eventSeq";
-      const sequence = transaction.kv.get(sequenceKey) ?? 0;
-      transaction.kv.put(sequenceKey, sequence + 1);
-      transaction.kv.put(__wfEventKey(meta.generation, sequence), {
-        type,
-        payload,
-        timestampMs: Date.now(),
-      });
-      if (meta.status !== "paused" && meta.status !== "waitingForPause") {
-        transaction.setAlarm(Date.now());
-      }
-    });
-  }
-  async alarm() {
-    const storage = this._state.storage;
-    if (this._wfDriving !== undefined) {
-      this._wfNudge = Date.now();
-      await this._wfDriving.catch(() => {});
-      if (this._wfNudge !== undefined) {
-        this._wfNudge = undefined;
-        const meta = await storage.get("__wf.meta");
-        if (
-          meta !== undefined && !__wfTerminal(meta.status) &&
-          meta.status !== "paused" && meta.status !== "waitingForPause"
-        ) {
-          await storage.setAlarm(Date.now());
-        }
-      }
-      return;
-    }
-    const meta = await storage.get("__wf.meta");
-    if (meta === undefined) {
-      await storage.deleteAlarm();
-      return;
-    }
-    if (__wfTerminal(meta.status)) {
-      transactionSync(storage, (transaction) => {
-        const current = transaction.kv.get("__wf.meta");
-        if (current === undefined) {
-          transaction.deleteAlarm();
-          return;
-        }
-        if (!expireTerminal(transaction, current, Date.now())) {
-          transaction.setAlarm(current.expiresMs);
-        }
-      });
-      return;
-    }
-    if (meta.status === "paused") {
-      await storage.deleteAlarm();
-      return;
-    }
-    if (meta.status === "waitingForPause") {
-      transactionSync(storage, (transaction) => {
-        const current = transaction.kv.get("__wf.meta");
-        if (current === undefined || current.generation !== meta.generation ||
-            current.status !== "waitingForPause") return;
-        current.status = "paused";
-        current.pausedMs = Date.now();
-        transaction.kv.put("__wf.meta", current);
-        transaction.deleteAlarm();
-      });
-      return;
-    }
-    const driving = this._drive(meta);
-    this._wfDriving = driving;
-    try {
-      await driving;
-    } finally {
-      this._wfDriving = undefined;
-    }
-  }
-  async _drive(meta) {
-    const storage = this._state.storage;
-    const settle = (mutate) => transactionSync(storage, (transaction) => {
-      const current = transaction.kv.get("__wf.meta");
-      if (current === undefined || __wfTerminal(current.status) ||
-          current.generation !== meta.generation) return false;
-      mutate(current, transaction);
-      transaction.kv.put("__wf.meta", current);
-      return true;
-    });
-    const className = __cell.workflows[meta.workflowName];
-    const cls = className === undefined ? undefined : __cf.exports[className];
-    if (typeof cls !== "function" ||
-        typeof (cls.prototype && cls.prototype.run) !== "function") {
-      settle((current, transaction) => {
-        current.status = "errored";
-        current.error = {
-          name: "Error",
-          message: className === undefined
-            ? `workflow ${JSON.stringify(meta.workflowName)} is not declared ` +
-              "in this deployment's `workflows`"
-            : `workflow class ${JSON.stringify(className)} is not a module ` +
-              "export with a run() method; export it and extend " +
-              "WorkflowEntrypoint",
-        };
-        __wfFinishRetention(current, transaction);
-      });
-      return;
-    }
-    const driver = {
-      storage: undefined,
-      storageFailure: undefined,
-      generation: meta.generation,
-      ledgerPrefix: __wfLedgerPrefix(meta.generation),
-      counts: new Map(),
-      ordinal: 0,
-      running: 0,
-      blocked: [],
-      pauseRequested: false,
-      finished: false,
-      checkQueued: false,
-      stallTimer: undefined,
-      clearStall() {
-        if (this.stallTimer !== undefined) {
-          clearTimeout(this.stallTimer);
-          this.stallTimer = undefined;
-        }
-      },
-    };
-    driver.storage = __wfTrackStorageFailures(storage, driver);
-    const outcome = new Promise((resolve) => {
-      driver.finish = (result) => {
-        if (driver.finished) return;
-        driver.finished = true;
-        driver.clearStall();
-        resolve(result);
-      };
-    });
-    driver.check = () => {
-      if (driver.checkQueued || driver.finished) return;
-      driver.checkQueued = true;
-      setTimeout(() => {
-        driver.checkQueued = false;
-        if (driver.finished || driver.running !== 0) return;
-        if (driver.pauseRequested) {
-          driver.finish({ kind: "pause" });
-          return;
-        }
-        if (driver.blocked.length > 0) {
-          driver.finish({ kind: "suspend" });
-          return;
-        }
-        if (driver.stallTimer !== undefined) return;
-        driver.stallTimer = setTimeout(() => {
-          driver.stallTimer = undefined;
-          if (driver.finished || driver.running !== 0 || driver.blocked.length > 0) {
-            return;
-          }
-          driver.finish({
-            kind: "error",
-            error: __wfError(
-              "run() has been awaiting something that is not a step for " +
-                (__WF_STALL_GRACE_MS / 1000) + " seconds while no step is " +
-                "running or blocked; a replay cannot resume this wait, so " +
-                "wrap long async work in step.do",
-            ),
-          });
-        }, __WF_STALL_GRACE_MS);
-      }, 0);
-    };
-    if (
-      meta.status !== "running" &&
-      !(await settle((current) => {
-        current.status = "running";
-      }))
-    ) {
-      return;
-    }
-    const step = __wfMakeStep(driver);
-    const event = {
-      payload: meta.params,
-      timestamp: new Date(meta.createdMs),
-      instanceId: meta.instanceId,
-      workflowName: meta.workflowName,
-    };
-    const ctx = {
-      waitUntil: __registerWaitUntil,
-      passThroughOnException() {},
-    };
-    (async () => new cls(ctx, __cell.env).run(event, step))().then(
-      (value) => driver.finish({ kind: "complete", value }),
-      (error) => driver.finish({ kind: "error", error }),
-    );
-    let result = await outcome;
-    if (driver.storageFailure !== undefined) {
-      throw driver.storageFailure;
-    }
-    const currentMeta = await storage.get("__wf.meta");
-    if (
-      result.kind === "pause" ||
-      (currentMeta !== undefined &&
-        currentMeta.generation === meta.generation &&
-        currentMeta.status === "waitingForPause")
-    ) {
-      settle((current, transaction) => {
-        if (current.status !== "waitingForPause") return;
-        current.status = "paused";
-        current.pausedMs = Date.now();
-        transaction.deleteAlarm();
-      });
-      return;
-    }
-    if (result.kind === "suspend") {
-      let at = Math.min(...driver.blocked.map((entry) => entry.at));
-      const nudge = await storage.getAlarm();
-      if (nudge !== null) at = Math.min(at, nudge);
-      if (this._wfNudge !== undefined) {
-        at = Math.min(at, this._wfNudge);
-        this._wfNudge = undefined;
-      }
-      settle((current, transaction) => {
-        current.status = "waiting";
-        transaction.setAlarm(at);
-      });
-      return;
-    }
-    if (result.kind === "complete") {
-      try {
-        if (result.value !== undefined) {
-          __wfCheckValue(result.value, "the run() return value");
-        }
-      } catch (error) {
-        result = { kind: "error", error };
-      }
-      if (result.kind === "complete") {
-        settle((current, transaction) => {
-          current.status = "complete";
-          if (result.value !== undefined) current.output = result.value;
-          __wfFinishRetention(current, transaction);
-        });
-        return;
-      }
-    }
-    settle((current, transaction) => {
-      current.status = "errored";
-      current.error = __wfErrorRecord(result.error);
-      __wfFinishRetention(current, transaction);
-    });
-  }
-  };
-})();
-__runtimeClass("__Workflow", __WorkflowCell);
-
-class NonRetryableError extends Error {
-  constructor(message, name = "NonRetryableError") {
-    super(message);
-    this.name = name;
-  }
-}
-__cellobjects.__cfWorkflows = { NonRetryableError };
+__workflowsService(); // SHIELD
 __cellobjects.__pythonHost = {
   condemnIsolate: (reason) => __isolate_condemn(String(reason)),
 };
-
-const __wfValidInstanceId = (id) =>
-  typeof id === "string" && id.length >= 1 && id.length <= 100 &&
-  __WF_NAME_RE.test(id);
-const __wfCreateOptions = (options, what, validateParams = true) => {
-  if (!__wfOwnObject(options)) {
-    throw __wfError(`${what} needs an object`);
-  }
-  const retention = __wfRetentionOptions(options.retention, what);
-  const locationHint = __wfLocationHint(options.locationHint, what);
-  const id = options.id === undefined ? crypto.randomUUID() : options.id;
-  if (!__wfValidInstanceId(id)) {
-    throw __wfError(
-      `invalid instance id ${JSON.stringify(id)}: use letters, digits, ` +
-        "\"-\" and \"_\" (not starting with \"-\"), at most 100 characters",
-    );
-  }
-  if (validateParams && options.params !== undefined) {
-    __wfCheckValue(options.params, "the workflow params");
-  }
-  return { id, params: options.params, retention, locationHint };
-};
-
-class WorkflowInstance {
-  constructor(workflowName, id) {
-    Object.defineProperty(this, "_workflowName", { value: workflowName });
-    this.id = id;
-  }
-  get _stub() {
-    return __cell.makeNamespace("__Workflow." + __cell.script)
-      .getByName(this._workflowName + "/" + this.id);
-  }
-  async status() {
-    return await this._stub.__wfStatus();
-  }
-  async terminate(options) {
-    if (options && options.rollback) {
-      throw __wfError(
-        "terminate({rollback: true}) is not implemented in cellobjects; step " +
-          "rollbackOptions are not implemented, so no handler could run",
-      );
-    }
-    await this._stub.__wfTerminate();
-  }
-  async sendEvent(options) {
-    await this._stub.__wfSendEvent(__wfEventOptions(options));
-  }
-  async pause() {
-    await this._stub.__wfPause();
-  }
-  async resume() {
-    await this._stub.__wfResume();
-  }
-  async restart(options) {
-    await this._stub.__wfRestart(__wfRestartOptions(options));
-  }
-  async delete() {
-    try {
-      await this._stub.__wfDelete();
-    } catch (error) {
-      if (!String(error && error.message || error).includes("WORKFLOW_INSTANCE_DELETED")) {
-        throw error;
-      }
-    }
-  }
-}
-
-class Workflow {
-  constructor(workflowName) {
-    Object.defineProperty(this, "_workflowName", { value: workflowName });
-  }
-  async _create(options, skipExisting) {
-    const { id, params, retention, locationHint } = options;
-    const instance = new WorkflowInstance(this._workflowName, id);
-    const result = await instance._stub.__wfCreate({
-      workflowName: this._workflowName,
-      instanceId: id,
-      params,
-      retention,
-      locationHint,
-      skipExisting,
-    });
-    return result.created ? instance : undefined;
-  }
-  async create(options = {}) {
-    return await this._create(__wfCreateOptions(options, "create()"), false);
-  }
-  async createBatch(batch) {
-    if (!Array.isArray(batch)) {
-      throw __wfError("createBatch() needs an array of create options");
-    }
-    if (batch.length > 100) {
-      throw __wfError(
-        `createBatch() accepts at most 100 instances, got ${batch.length}`,
-      );
-    }
-    if (batch.length === 0) {
-      throw __wfError("createBatch() needs at least one instance");
-    }
-    const optionsList = batch.map((options, index) =>
-      __wfCreateOptions(options, `createBatch() item ${index}`, false));
-    const creatable = [];
-    for (const options of optionsList) {
-      let encoded;
-      try {
-        if (options.params !== undefined) {
-          encoded = __wfEncodeValue(options.params, "the workflow params");
-        }
-      } catch {
-        continue;
-      }
-      if (encoded !== undefined) {
-        __wfCheckEncodedValue(encoded, "the workflow params");
-      }
-      creatable.push(options);
-    }
-    const created = [];
-    for (const options of creatable) {
-      const instance = await this._create(options, true);
-      if (instance !== undefined) created.push(instance);
-    }
-    return created;
-  }
-  async get(id) {
-    if (!__wfValidInstanceId(id)) {
-      throw __wfError(`invalid instance id ${JSON.stringify(id)}`);
-    }
-    const instance = new WorkflowInstance(this._workflowName, id);
-    await instance._stub.__wfStatus();
-    return instance;
-  }
-  async deleteBatch(instanceIds) {
-    if (!Array.isArray(instanceIds)) {
-      throw __wfError("deleteBatch() needs an array of instance ids");
-    }
-    if (instanceIds.length < 1 || instanceIds.length > 100) {
-      throw __wfError(
-        `deleteBatch() accepts 1 to 100 instance ids, got ${instanceIds.length}`,
-      );
-    }
-    for (const id of instanceIds) {
-      if (!__wfValidInstanceId(id)) {
-        throw __wfError(`invalid instance id ${JSON.stringify(id)}`);
-      }
-    }
-    const uniqueIds = [...new Set(instanceIds)];
-    const settled = await Promise.allSettled(uniqueIds.map(async (id) => {
-      const instance = new WorkflowInstance(this._workflowName, id);
-      await instance.delete();
-    }));
-    const results = new Map(uniqueIds.map((id, index) => [id, settled[index]]));
-    const output = { deleted: [], errors: [] };
-    for (const id of instanceIds) {
-      const result = results.get(id);
-      if (result.status === "fulfilled") {
-        output.deleted.push({ id });
-        continue;
-      }
-      const notFound = String(result.reason && result.reason.message || result.reason)
-        .includes("instance does not exist");
-      output.errors.push({
-        id,
-        code: notFound ? 10400 : 10001,
-        message: notFound
-          ? "workflows.api.error.instance.not_found"
-          : "workflows.api.error.internal_server",
-      });
-    }
-    return output;
-  }
-}
-
-const __makeWorkflow = __cellobjects.__makeWorkflow =
-  (workflowName) => new Workflow(workflowName);
 const __cf = __cellobjects.__cf = {
   DurableObject: class DurableObject {
     constructor(ctx, env) { this.ctx = ctx; this.env = env; }
@@ -8966,9 +7742,17 @@ if (!globalThis.AbortSignal) {
     }
     static any(signals) {
       const c = new AbortController();
-      for (const signal of signals) {
-        if (signal.aborted) { c.abort(signal.reason); break; }
-        signal.addEventListener("abort", () => c.abort(signal.reason), { once: true });
+      const given = [...signals]; // SHIELD
+      if (!given.every((signal) => signal instanceof AbortSignal)) // SHIELD
+        throw new TypeError("AbortSignal.any takes a list of AbortSignals."); // SHIELD
+      const over = given.find((signal) => signal.aborted); // SHIELD
+      if (over !== undefined) { c.abort(over.reason); return c.signal; } // SHIELD
+      const sources = new Set(given.flatMap((signal) => __sourcesOf.get(signal) ?? [signal])); // SHIELD
+      __sourcesOf.set(c.signal, [...sources]); // SHIELD
+      for (const signal of sources) { // SHIELD
+        const followers = __followersOf.get(signal); // SHIELD
+        if (followers === undefined) __followersOf.set(signal, [c.signal]); // SHIELD
+        else followers.push(c.signal); // SHIELD
       }
       return c.signal;
     }
@@ -9458,6 +8242,7 @@ const __WebSocket = globalThis.WebSocket = class WebSocket extends EventTarget {
       const scope = __dialScope(); // SHIELD
       this._polled = !scope;
       if (this._polled) this.#ctx = __ws_request_context(); // SHIELD
+      else this.#scope = scope; // SHIELD
       const requested = typeof protocols === "string"
         ? [protocols]
         : Array.from(protocols, String);
@@ -9501,11 +8286,10 @@ const __WebSocket = globalThis.WebSocket = class WebSocket extends EventTarget {
           __reportListenerError(error); // SHIELD
         } // SHIELD
         this._startPump(); // SHIELD
-      }, (error) => {
+      }, (failure) => { // SHIELD
         __sockets.delete(this.#id); // SHIELD
-        let message = String(error?.message || error); // SHIELD
-        if (message.startsWith(__EGRESS_REFUSAL_MARKER)) // SHIELD
-          message = message.slice(__EGRESS_REFUSAL_MARKER.length); // SHIELD
+        const error = __networkError(failure); // SHIELD
+        const message = String(error?.message || error); // SHIELD
         this.dispatchEvent(new ErrorEvent("error", { message, error })); // SHIELD
         this._incomingClosed = true; // SHIELD
         this.readyState = WebSocket.READY_STATE_CLOSED;
@@ -9613,6 +8397,7 @@ const __WebSocket = globalThis.WebSocket = class WebSocket extends EventTarget {
         const scope = __dialScope(); // SHIELD
         if (scope) { // SHIELD
           this._polled = false; // SHIELD
+          this.#scope = scope; // SHIELD
           __sockets.set(this.#id, this); // SHIELD
         } // SHIELD
         const bound = __ws_bind_target( // SHIELD
@@ -9893,6 +8678,7 @@ globalThis.performance = {
 };
 __cellobjects.__advanceIoTime = (timestamp) => {
   __ioTimestamp = timestamp;
+  __callsInside = 0; // SHIELD
 };
 globalThis.self = globalThis;
 if (!globalThis.navigator) globalThis.navigator = {
@@ -10056,6 +8842,7 @@ globalThis.process.getBuiltinModule =
 if (!globalThis.global) globalThis.global = globalThis;
 const __registerWaitUntil = __cellobjects.__registerWaitUntil = (promise) => {
   const tracked = Promise.resolve(promise).catch((error) => {
+    __invocation_failed(); // SHIELD
     console.error("waitUntil rejected", error);
   });
   __wait_until(tracked);
@@ -10072,6 +8859,7 @@ const __beginEvent = __cellobjects.__beginEvent = (props = {}) => { // SHIELD
   __event_begin();
   return __entrypointContext(props);
 };
+__cellobjects.__beginEventWithProps = (props) => __beginEvent(__bindingProps(props)); // SHIELD
 const __endEvent = __cellobjects.__endEvent = () => __event_end();
 const __fsPath = (value) => {
   if (value instanceof URL) {
@@ -10315,14 +9103,16 @@ const __fsPromisesSurface = {
   async realpath(...args) { return __fsRealpathSync(...args); },
   async readFile(...args) { return __fsReadFileSync(...args); },
 };
-const __fsNamespaceProxy = (surface, path, names, enoentNames = []) => {
+const __fsNamespaceProxy = __cellobjects.__namespaceProxy = ( // SHIELD
+  surface, path, names, enoentNames = [], // SHIELD
+) => {
   const namespaceNames = new Set([...Reflect.ownKeys(surface), ...names]);
   const enoentNameSet = new Set(enoentNames);
   return new Proxy(surface, {
     get: (target, p) => {
       if (Reflect.has(target, p)) return Reflect.get(target, p);
       if (enoentNameSet.has(p)) return __enoent;
-      if (typeof p !== "string") return undefined;
+      if (typeof p !== "string" || p === "then") return undefined; // SHIELD
       return __nodeStubFor(path + "." + p);
     },
     ownKeys: () => [...namespaceNames],
@@ -10393,6 +9183,7 @@ const __bridgeResponseStream = (body, requestControllers) => {
         ? { consumerClosed: true }
         : new Promise(() => {}));
     const cancelProducer = async () => {
+      __invocation_failed(); // SHIELD
       const reason = new Error("The client has disconnected");
       for (const controller of requestControllers || []) {
         if (!controller.signal.aborted) controller.abort(reason);
@@ -10429,6 +9220,7 @@ const __bridgeResponseStream = (body, requestControllers) => {
         await cancelProducer();
         return;
       }
+      __invocation_failed(); // SHIELD
       await __response_stream_close(streamId, String(error));
     }
   })();
@@ -10448,6 +9240,7 @@ __cellobjects.__readResponse = (r) => {
   }
   if (r.type === "error" || r.status === 0)
     return { error: __ERROR_RESPONSE_MESSAGE };
+  if (r._bodyBytes === null && r._bodyUsed) return { error: __USED_BODY_MESSAGE }; // SHIELD
   let workerSocketId = 0;
   const wsTarget = __responseTarget(r) || // SHIELD
     (__isSocket(r.webSocket) ? __socketTarget(r.webSocket) : null) || null; // SHIELD
@@ -10466,15 +9259,17 @@ __cellobjects.__readResponse = (r) => {
   }
   if (r.status === 101 && __isSocket(r.webSocket)) r.webSocket._handedOff = true; // SHIELD
   const bodyStreamId = r._bodyBytes === null
-    ? typeof r.body?.__cellobjectsStreamId === "number" &&
+    ? __bodyStreamId(r.body) !== undefined && // SHIELD
         !r.__cellobjectsRequestControllers
-      ? r.body.__cellobjectsStreamId
+      ? __bodyStreamId(r.body) // SHIELD
       : __bridgeResponseStream(
         r.body,
         r.__cellobjectsRequestControllers,
       )
     : 0;
   if (bodyStreamId) {
+    const upload = __uploadOf(r.body); // SHIELD
+    if (upload !== undefined) __registerWaitUntil(upload); // SHIELD
     return {
       status: r.status,
       bodyBytes: new Uint8Array(),

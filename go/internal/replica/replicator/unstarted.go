@@ -3,23 +3,36 @@ package replicator
 import (
 	"context"
 	"fmt"
+	"slices"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 )
 
-func (r *Replicator) ReleaseUnstarted(ctx context.Context, cell string, epoch uint64) (err error) {
+func (r *Replicator) ReleaseUnstarted(ctx context.Context, cell string, epoch uint64) error {
+	return closed(r.BringUnstarted(ctx, cell, epoch))
+}
+
+func (r *Replicator) BringUnstarted(ctx context.Context, cell string, epoch uint64) (*Brought, error) {
 	key := cellKey{cell, epoch}
 	c := r.resident(key)
-	if c == nil || !c.rebuildable || c.reqSeq.Load() != 0 {
+	if !r.confirmedNothing(key) {
 		decided(ctx, "release_unstarted", cell, epoch, "proves", func() any { return map[string]bool{"resident": c != nil} })
-		return r.Release(ctx, cell, epoch)
+		return r.BringToRelease(ctx, cell, epoch)
 	}
 	ctx, span := callSpan(ctx, "release_unstarted", cell, epoch, func() any { return nil })
-	defer func() { endCall(span, func() any { return nil }, err) }()
+	brought := &Brought{r: r, key: key, cell: c, unstarted: true, resume: func() {}, span: span}
 	if r.isHalted() {
-		return fmt.Errorf("%s: %w", key, context.Cause(r.ctx))
+		err := fmt.Errorf("%s: %w", key, context.Cause(r.ctx))
+		brought.CallOff(err)
+		return nil, err
 	}
 	decided(ctx, "release_unstarted", cell, epoch, "nothing_confirmed", func() any { return nil })
-	r.log.Info("closed a cell that did not start; it confirmed nothing, so nothing is uploaded",
-		"event", "unstarted_cell_closed", "cell", cell, "epoch", epoch)
-	r.remove(key, false)
-	return nil
+	return brought, nil
+}
+
+func (r *Replicator) confirmedNothing(key cellKey) bool {
+	return !slices.ContainsFunc(append(place.Above(key.cell), key.cell), func(name string) bool {
+		c := r.resident(cellKey{name, key.epoch})
+		return c == nil || !c.rebuildable || c.reqSeq.Load() != 0
+	})
 }

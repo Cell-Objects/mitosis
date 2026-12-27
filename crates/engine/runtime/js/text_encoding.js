@@ -1,15 +1,21 @@
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
 (function () {
     const _tdLabel = $$textDecoderLabel;
     const _tdNew = $$textDecoderNew;
     const _tdDecode = $$textDecoderDecode;
     const _tdDecodeOnce = $$textDecoderDecodeOnce;
     const _tdFree = $$textDecoderFree;
+    const _FinalizationRegistry = globalThis.FinalizationRegistry; // SHIELD
     let _tdRegistry;
     const _tdTrack = (target, id) => {
         if (_tdRegistry === undefined) {
             _tdRegistry =
-                typeof FinalizationRegistry === 'function'
-                    ? new FinalizationRegistry(_tdFree)
+                typeof _FinalizationRegistry === 'function' // SHIELD
+                    ? new _FinalizationRegistry(_tdFree) // SHIELD
                     : null;
         }
         _tdRegistry?.register(target, id);
@@ -18,45 +24,22 @@
         get encoding() { return 'utf-8'; }
         encode(s = '') {
             s = String(s);
-            const buf = new Uint8Array(s.length * 4);
-            let w = 0;
-            for (let i = 0; i < s.length; ) {
-                let c = s.charCodeAt(i);
-                if (c >= 0xD800 && c <= 0xDBFF &&
-                    i + 1 < s.length) {
-                    const trail = s.charCodeAt(i + 1);
-                    if (trail >= 0xDC00 &&
-                        trail <= 0xDFFF) {
-                        c = ((c - 0xD800) << 10) +
-                            (trail - 0xDC00) + 0x10000;
-                    } else { c = 0xFFFD; }
-                } else if (c >= 0xD800 && c <= 0xDFFF) {
-                    c = 0xFFFD;
-                }
-                if (c < 0x80) {
-                    buf[w++] = c;
-                } else if (c < 0x800) {
-                    buf[w++] = 0xc0 | (c >> 6);
-                    buf[w++] = 0x80 | (c & 0x3f);
-                } else if (c < 0x10000) {
-                    buf[w++] = 0xe0 | (c >> 12);
-                    buf[w++] = 0x80 | ((c>>6) & 0x3f);
-                    buf[w++] = 0x80 | (c & 0x3f);
-                } else {
-                    buf[w++] = 0xf0 | (c >> 18);
-                    buf[w++] = 0x80|((c>>12) & 0x3f);
-                    buf[w++] = 0x80|((c>>6) & 0x3f);
-                    buf[w++] = 0x80 | (c & 0x3f);
-                }
-                i += c > 0xffff ? 2 : 1;
-            }
-            return buf.slice(0, w);
+            let size = s.length; // SHIELD
+            for (let i = 0; i < s.length; i++) {
+                const c = s.charCodeAt(i);
+                if (c >= 0x80) size += c < 0x800 ? 1 : 2; // SHIELD
+            } // SHIELD
+            const buf = new Uint8Array(size); // SHIELD
+            const { written } = TextEncoder.#into(s, buf); // SHIELD
+            return written === size ? buf : buf.slice(0, written); // SHIELD
         }
         encodeInto(source, destination) {
             if (!(destination instanceof Uint8Array))
                 throw new TypeError(
                     'encodeInto requires Uint8Array');
-            source = String(source);
+            return TextEncoder.#into(String(source), destination); // SHIELD
+        } // SHIELD
+        static #into(source, destination) { // SHIELD
             let read = 0, written = 0;
             for (let i = 0; i < source.length; ) {
                 let c = source.charCodeAt(i);

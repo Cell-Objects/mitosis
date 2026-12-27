@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/cli/common"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 )
 
 const (
@@ -27,11 +28,15 @@ func newConsole(env *common.Env) console {
 	return console{env: env, color: !refused && (forced && force != "0" || env.StdoutIsTerminal)}
 }
 
-func (c console) paint(style, text string) string {
+func (c console) paint(style, text string) common.Clean {
+	return c.colour(style, common.Clean(shown.Line(text)))
+}
+
+func (c console) colour(style string, text common.Clean) common.Clean {
 	if !c.color {
 		return text
 	}
-	return "\x1b[" + style + "m" + text + "\x1b[0m"
+	return "\x1b[" + common.Clean(style) + "m" + text + "\x1b[0m"
 }
 
 func (c console) header() { c.env.Note("%s", c.paint(boldCyan, "cellobjects dev")) }
@@ -55,11 +60,11 @@ func (c console) log(line string) {
 	} else if strings.Contains(line, " WARN ") {
 		style = yellow
 	}
-	c.env.Note("%s", c.paint(style, line))
+	c.env.Note("%s", c.colour(style, common.Clean(line)))
 }
 
 func (c console) failure(message string) {
-	c.env.Note("  %s %s", c.paint(boldRed, "error"), message)
+	c.env.Note("  %s %s", c.paint(boldRed, "error"), common.Indented(message, "    "))
 }
 
 func isErrorRecord(line string) bool { return strings.Contains(line, " ERROR ") }

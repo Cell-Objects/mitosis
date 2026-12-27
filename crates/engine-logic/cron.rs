@@ -3,10 +3,6 @@ use crate::Ms;
 
 pub const RESERVED_CLASS: &str = ".cron";
 
-pub fn reserved_cell(script_name: &str) -> String {
-    format!("{RESERVED_CLASS}:{script_name}")
-}
-
 const MAX_LOOKAHEAD_DAYS: usize = 146_097;
 
 const MINUTE: Field = Field {

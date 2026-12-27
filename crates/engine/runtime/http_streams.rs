@@ -8,6 +8,7 @@ use crate::engine_api::HttpChunkStream;
 use crate::engine_api::HttpResponse;
 use crate::engine_api::HttpResponseWebSocket;
 use crate::engine_api::RequestBody;
+use crate::holder::Holder; // SHIELD
 use anyhow::Result;
 use futures_util::StreamExt as _;
 use std::cell::Cell; // SHIELD
@@ -21,7 +22,36 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
 
-pub(crate) static NEXT_HTTP_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_HTTP_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)] // SHIELD
+pub struct BodyRef(u64); // SHIELD
+
+impl BodyRef { // SHIELD
+    fn next() -> Self { // SHIELD
+        Self(NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed)) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn number(self) -> u64 { // SHIELD
+        self.0
+    }
+}
+
+impl std::fmt::Display for BodyRef { // SHIELD
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter) // SHIELD
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BodyEnd { // SHIELD
+    Read, // SHIELD
+    Write, // SHIELD
+    GiveUp, // SHIELD
+} // SHIELD
+
+const GIVEN_UP: &str = "the body was given up before its end"; // SHIELD
+
 pub(crate) const HTTP_STREAM_DONE: &str = "__cellobjects_http_stream_end__";
 const REMEMBERED_UNREAD: usize = 4096; // SHIELD
 pub(crate) const HTTP_STREAM_REGISTRATION_CLOSED: &str = "the HTTP stream service is closed";
@@ -40,7 +70,8 @@ pub(crate) enum HttpStreamTerminationReason {
     Finished = 1,
     Cancelled = 2,
     Expired = 3,
-}
+    LeftUnread = 4, // SHIELD
+} // SHIELD
 
 fn unread_deadline_ms(now_ms: u64) -> u64 { // SHIELD
     now_ms.saturating_add(crate::engine_api::worker_not_reading().as_millis() as u64) // SHIELD
@@ -73,6 +104,7 @@ impl HttpStreamTerminationReason {
             1 => Self::Finished,
             2 => Self::Cancelled,
             3 => Self::Expired,
+            4 => Self::LeftUnread, // SHIELD
             _ => unreachable!("invalid HTTP stream termination reason {value}"),
         }
     }
@@ -150,7 +182,8 @@ pub(crate) struct HttpStreamEntry {
     active_closes: usize,
     closing: bool,
     holds: usize, // SHIELD
-    asker: u64, // SHIELD
+    reader: Holder, // SHIELD
+    writer: Holder, // SHIELD
 }
 
 pub(crate) struct ResponseStreamWriter {
@@ -159,7 +192,13 @@ pub(crate) struct ResponseStreamWriter {
 }
 
 impl HttpStreamEntry {
-    pub(crate) fn new(generation: u64, deadline_ms: u64, source: HttpStreamSource) -> Self {
+    pub(crate) fn new(
+        generation: u64,
+        deadline_ms: u64,
+        source: HttpStreamSource,
+        reader: Holder, // SHIELD
+        writer: Holder, // SHIELD
+    ) -> Self {
         Self {
             generation,
             deadline_ms,
@@ -170,7 +209,8 @@ impl HttpStreamEntry {
             active_closes: 0,
             closing: false,
             holds: 0,
-            asker: 0,
+            reader,
+            writer,
         }
     }
 
@@ -206,9 +246,9 @@ pub(crate) struct HttpStreamState {
     next_generation: u64,
     next_token: u64,
     sweeper_running: bool,
-    unread: VecDeque<u64>, // SHIELD
-    pub(crate) sources: HashMap<u64, HttpStreamEntry>,
-    pub(crate) response_writers: HashMap<u64, ResponseStreamWriter>,
+    unread: VecDeque<(BodyRef, Holder, HttpStreamTerminationReason)>, // SHIELD
+    pub(crate) sources: HashMap<BodyRef, HttpStreamEntry>, // SHIELD
+    pub(crate) response_writers: HashMap<BodyRef, ResponseStreamWriter>, // SHIELD
 }
 
 pub(crate) struct HttpStreamService {
@@ -240,9 +280,9 @@ impl Drop for HttpSweeperOwnerGuard {
 
 #[derive(Default)]
 struct HttpStreamDrain {
-    sources: Vec<(u64, HttpStreamEntry)>,
-    detached_sources: Vec<(u64, HttpStreamSource)>,
-    response_writers: Vec<(u64, ResponseStreamWriter)>,
+    sources: Vec<(BodyRef, HttpStreamEntry)>, // SHIELD
+    detached_sources: Vec<(BodyRef, HttpStreamSource)>, // SHIELD
+    response_writers: Vec<(BodyRef, ResponseStreamWriter)>, // SHIELD
 }
 
 impl HttpStreamDrain {
@@ -394,46 +434,101 @@ impl HttpStreamService {
         value
     }
 
-    fn expired_error(stream_id: u64) -> String {
-        format!(
+    fn expired_error(stream_id: BodyRef) -> String { // SHIELD
+        format!( // SHIELD
             "HTTP stream {stream_id} was given up: nothing read it for {} s", // SHIELD
             crate::engine_api::worker_not_reading().as_secs() // SHIELD
-        )
-    }
+        ) // SHIELD
+    } // SHIELD
 
-    fn unknown_error(stream_id: u64) -> String {
+    fn left_unread_error(stream_id: BodyRef) -> String { // SHIELD
+        format!("HTTP stream {stream_id} was given up: the request that got it is over") // SHIELD
+    } // SHIELD
+
+    fn unknown_error(stream_id: BodyRef) -> String { // SHIELD
         format!("HTTP stream {stream_id} expired or is not registered")
     }
 
-    fn was_given_up_unread(&self, stream_ids: &[u64]) -> bool { // SHIELD
+    pub(crate) fn named(&self, number: u64, by: Holder, end: BodyEnd) -> Result<BodyRef, String> { // SHIELD
+        let stream_id = BodyRef(number); // SHIELD
         let state = self.state.lock().unwrap();
-        stream_ids.iter().any(|id| state.unread.contains(id)) // SHIELD
-    } // SHIELD
-
-    fn gone_error(state: &HttpStreamState, stream_id: u64) -> String { // SHIELD
-        if state.unread.contains(&stream_id) { // SHIELD
-            Self::expired_error(stream_id) // SHIELD
+        let holds = state // SHIELD
+            .sources
+            .get(&stream_id)
+            .is_some_and(|entry| match end { // SHIELD
+                BodyEnd::Read => entry.reader == by, // SHIELD
+                BodyEnd::Write => entry.writer == by && state.response_writers.contains_key(&stream_id), // SHIELD
+                BodyEnd::GiveUp => { // SHIELD
+                    entry.reader.shares_isolate(by) || entry.writer.shares_isolate(by) // SHIELD
+                } // SHIELD
+            }); // SHIELD
+        if holds { // SHIELD
+            return Ok(stream_id); // SHIELD
+        } // SHIELD
+        let own = state.unread.iter().any(|(id, reader, _)| *id == stream_id && *reader == by); // SHIELD
+        Err(if own { // SHIELD
+            Self::gone_error(&state, stream_id) // SHIELD
         } else { // SHIELD
             Self::unknown_error(stream_id) // SHIELD
+        }) // SHIELD
+    } // SHIELD
+
+    fn give(&self, stream_id: BodyRef, to: Holder) { // SHIELD
+        if let Some(entry) = self.state.lock().unwrap().sources.get_mut(&stream_id) { // SHIELD
+            entry.reader = to; // SHIELD
         } // SHIELD
-    }
+    } // SHIELD
+
+    pub(crate) fn claim_for( // SHIELD
+        self: &Arc<Self>,
+        stream_id: BodyRef, // SHIELD
+        holder: Holder, // SHIELD
+    ) -> Option<HttpStreamClaim> { // SHIELD
+        let claim = self.claim(stream_id)?; // SHIELD
+        self.give(stream_id, holder); // SHIELD
+        Some(claim) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn hand_on( // SHIELD
+        self: &Arc<Self>,
+        stream_id: BodyRef, // SHIELD
+        claim: Option<HttpStreamClaim>, // SHIELD
+    ) -> Result<HttpStreamClaim, String> { // SHIELD
+        let claim = claim.or_else(|| self.claim(stream_id)); // SHIELD
+        self.give(stream_id, Holder::HOST); // SHIELD
+        claim.ok_or_else(|| Self::gone_error(&self.state.lock().unwrap(), stream_id)) // SHIELD
+    } // SHIELD
+
+    fn was_given_up_unread(&self, stream_ids: &[BodyRef]) -> bool { // SHIELD
+        let state = self.state.lock().unwrap();
+        let expired = HttpStreamTerminationReason::Expired; // SHIELD
+        state.unread.iter().any(|(id, _, why)| *why == expired && stream_ids.contains(id)) // SHIELD
+    } // SHIELD
+
+    fn gone_error(state: &HttpStreamState, stream_id: BodyRef) -> String { // SHIELD
+        match state.unread.iter().find(|(id, ..)| *id == stream_id) { // SHIELD
+            Some((.., HttpStreamTerminationReason::LeftUnread)) => Self::left_unread_error(stream_id), // SHIELD
+            Some(_) => Self::expired_error(stream_id), // SHIELD
+            None => Self::unknown_error(stream_id), // SHIELD
+        } // SHIELD
+    } // SHIELD
 
     fn termination_result(
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
         reason: HttpStreamTerminationReason,
     ) -> Result<Option<Vec<u8>>, String> {
         match reason {
-            HttpStreamTerminationReason::Finished | HttpStreamTerminationReason::Cancelled => {
-                Ok(None)
-            }
+            HttpStreamTerminationReason::Finished => Ok(None), // SHIELD
+            HttpStreamTerminationReason::Cancelled => Err(GIVEN_UP.to_string()), // SHIELD
             HttpStreamTerminationReason::Expired => Err(Self::expired_error(stream_id)),
+            HttpStreamTerminationReason::LeftUnread => Err(Self::left_unread_error(stream_id)), // SHIELD
             HttpStreamTerminationReason::Live => Err(Self::unknown_error(stream_id)),
         }
     }
 
     fn remove_locked(
         state: &mut HttpStreamState,
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
         reason: HttpStreamTerminationReason,
         drain: &mut HttpStreamDrain,
     ) -> bool {
@@ -441,11 +536,14 @@ impl HttpStreamService {
             return false;
         };
         source.termination.commit(reason);
-        if reason == HttpStreamTerminationReason::Expired { // SHIELD
+        if matches!(
+            reason,
+            HttpStreamTerminationReason::Expired | HttpStreamTerminationReason::LeftUnread // SHIELD
+        ) { // SHIELD
             if state.unread.len() == REMEMBERED_UNREAD { // SHIELD
                 state.unread.pop_front(); // SHIELD
             } // SHIELD
-            state.unread.push_back(stream_id); // SHIELD
+            state.unread.push_back((stream_id, source.reader, reason)); // SHIELD
         } // SHIELD
         if let Some(writer) = state.response_writers.remove(&stream_id) {
             drain.response_writers.push((stream_id, writer));
@@ -510,9 +608,14 @@ impl HttpStreamService {
     }
 
     #[must_use = "a rejected HTTP stream must not publish an ID"]
-    pub(crate) fn register_source(self: &Arc<Self>, source: HttpStreamSource) -> Option<u64> {
-        let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-        self.register(stream_id, source, None).then_some(stream_id)
+    pub(crate) fn register_source(
+        self: &Arc<Self>,
+        source: HttpStreamSource,
+        reader: Holder, // SHIELD
+    ) -> Option<BodyRef> { // SHIELD
+        let stream_id = BodyRef::next(); // SHIELD
+        self.register(stream_id, source, None, reader) // SHIELD
+            .then_some(stream_id)
     }
 
     #[must_use = "a rejected response stream must not publish an ID"]
@@ -520,22 +623,30 @@ impl HttpStreamService {
         self: &Arc<Self>,
         receiver: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
         writer: ResponseStreamWriter,
-    ) -> Option<u64> {
-        let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        holder: Holder, // SHIELD
+    ) -> Option<BodyRef> { // SHIELD
+        let stream_id = BodyRef::next(); // SHIELD
         self.register(
             stream_id,
             HttpStreamSource::Receiver(receiver),
             Some(writer),
+            holder,
         )
         .then_some(stream_id)
     }
 
     pub(crate) fn register(
         self: &Arc<Self>,
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
         source: HttpStreamSource,
         writer: Option<ResponseStreamWriter>,
-    ) -> bool {
+        holder: Holder, // SHIELD
+    ) -> bool { // SHIELD
+        let produced_by = if writer.is_some() { // SHIELD
+            holder // SHIELD
+        } else { // SHIELD
+            Holder::HOST // SHIELD
+        }; // SHIELD
         let mut candidate_source = Some(source);
         let mut candidate_writer = writer;
         let mut drain = HttpStreamDrain::default();
@@ -558,7 +669,13 @@ impl HttpStreamService {
                 let deadline_ms = unread_deadline_ms(now_ms); // SHIELD
                 state.sources.insert(
                     stream_id,
-                    HttpStreamEntry::new(generation, deadline_ms, candidate_source.take().unwrap()),
+                    HttpStreamEntry::new(
+                        generation,
+                        deadline_ms,
+                        candidate_source.take().unwrap(), // SHIELD
+                        holder, // SHIELD
+                        produced_by, // SHIELD
+                    ),
                 );
                 if let Some(writer) = candidate_writer.take() {
                     state.response_writers.insert(stream_id, writer);
@@ -576,7 +693,7 @@ impl HttpStreamService {
 
         if !accepted {
             if let Some(source) = candidate_source.take() {
-                let rejected = HttpStreamEntry::new(0, 0, source);
+                let rejected = HttpStreamEntry::new(0, 0, source, Holder::HOST, Holder::HOST); // SHIELD
                 rejected
                     .termination
                     .commit(HttpStreamTerminationReason::Cancelled);
@@ -598,31 +715,7 @@ impl HttpStreamService {
         accepted
     }
 
-    pub(crate) fn claim(self: &Arc<Self>, stream_id: u64) -> Option<HttpStreamClaim> {
-        self.claim_if(stream_id, |_| true) // SHIELD
-    } // SHIELD
-
-    pub(crate) fn claim_answer( // SHIELD
-        self: &Arc<Self>,
-        stream_id: u64,
-        asker: u64,
-    ) -> Result<HttpStreamClaim, String> { // SHIELD
-        self.claim_if(stream_id, |entry| entry.owners == 0 && entry.asker == asker) // SHIELD
-            .ok_or_else(|| {
-                let state = self.state.lock().unwrap();
-                if state.sources.contains_key(&stream_id) { // SHIELD
-                    format!("HTTP stream {stream_id} is not this request's") // SHIELD
-                } else { // SHIELD
-                    Self::gone_error(&state, stream_id) // SHIELD
-                } // SHIELD
-            }) // SHIELD
-    } // SHIELD
-
-    fn claim_if( // SHIELD
-        self: &Arc<Self>,
-        stream_id: u64,
-        may: impl FnOnce(&HttpStreamEntry) -> bool, // SHIELD
-    ) -> Option<HttpStreamClaim> {
+    pub(crate) fn claim(self: &Arc<Self>, stream_id: BodyRef) -> Option<HttpStreamClaim> { // SHIELD
         let mut drain = HttpStreamDrain::default();
         let mut generation = None;
         {
@@ -643,9 +736,7 @@ impl HttpStreamService {
                             HttpStreamTerminationReason::Expired,
                             &mut drain,
                         );
-                    } else if let Some(stream) =
-                        state.sources.get_mut(&stream_id).filter(|entry| may(entry)) // SHIELD
-                    {
+                    } else if let Some(stream) = state.sources.get_mut(&stream_id) {
                         stream.owners = stream.owners.saturating_add(1);
                         generation = Some(stream.generation);
                     }
@@ -664,7 +755,7 @@ impl HttpStreamService {
         })
     }
 
-    fn release_claim(&self, stream_id: u64, generation: u64) {
+    fn release_claim(&self, stream_id: BodyRef, generation: u64) { // SHIELD
         let mut drain = HttpStreamDrain::default();
         let mut notify = false;
         {
@@ -697,14 +788,14 @@ impl HttpStreamService {
 
     pub(crate) fn checkout_source(
         self: &Arc<Self>,
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
     ) -> Result<(HttpSourceLease, HttpStreamSource), String> {
         self.checkout(stream_id, HttpSourceLeaseMode::Pull, None)
     }
 
     pub(crate) fn checkout_transfer(
         self: &Arc<Self>,
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
         claim_generation: Option<u64>,
     ) -> Result<HttpTransferredStream, String> {
         let (lease, source) =
@@ -718,7 +809,7 @@ impl HttpStreamService {
 
     fn checkout(
         self: &Arc<Self>,
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
         mode: HttpSourceLeaseMode,
         claim_generation: Option<u64>,
     ) -> Result<(HttpSourceLease, HttpStreamSource), String> {
@@ -837,7 +928,7 @@ impl HttpStreamService {
                             Ok(Some(bytes))
                         } else {
                             Self::close_locked(&mut state, &mut drain);
-                            Ok(None)
+                            Err(GIVEN_UP.to_string()) // SHIELD
                         }
                     }
                     Ok(None) => {
@@ -873,7 +964,7 @@ impl HttpStreamService {
 
     fn transferred_activity(
         &self,
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
         generation: u64,
         token: u64,
         termination: &HttpStreamTermination,
@@ -904,7 +995,7 @@ impl HttpStreamService {
 
     fn finish_lease(
         &self,
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
         generation: u64,
         token: u64,
         mode: HttpSourceLeaseMode,
@@ -956,7 +1047,7 @@ impl HttpStreamService {
         );
     }
 
-    pub(crate) fn cancel_source(&self, stream_id: u64) {
+    pub(crate) fn cancel_source(&self, stream_id: BodyRef) { // SHIELD
         let mut drain = HttpStreamDrain::default();
         {
             let mut state = self.state.lock().unwrap();
@@ -971,9 +1062,25 @@ impl HttpStreamService {
         drain.dispose_propagating();
     }
 
+    fn leave_unread(&self, stream_id: BodyRef) { // SHIELD
+        let mut drain = HttpStreamDrain::default();
+        {
+            let mut state = self.state.lock().unwrap();
+            let left = state.sources.get(&stream_id).is_some_and(|entry| { // SHIELD
+                entry.owners == 0 && matches!(entry.source, HttpStreamSourceSlot::Available(_)) // SHIELD
+            }); // SHIELD
+            if left { // SHIELD
+                let reason = HttpStreamTerminationReason::LeftUnread; // SHIELD
+                Self::remove_locked(&mut state, stream_id, reason, &mut drain); // SHIELD
+            }
+        }
+        self.sweeper_notify.notify_one();
+        drain.dispose_suppressing();
+    }
+
     pub(crate) fn begin_activity(
         self: &Arc<Self>,
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
         kind: HttpStreamActivityKind,
     ) -> Result<HttpStreamActivity, HttpStreamActivityError> {
         let mut drain = HttpStreamDrain::default();
@@ -1049,7 +1156,7 @@ impl HttpStreamService {
 
     fn finish_activity(
         &self,
-        stream_id: u64,
+        stream_id: BodyRef, // SHIELD
         generation: u64,
         kind: HttpStreamActivityKind,
         remove_writer: bool,
@@ -1084,7 +1191,7 @@ impl HttpStreamService {
         drop(removed_writer);
     }
 
-    fn abandon_activity(&self, stream_id: u64, generation: u64, kind: HttpStreamActivityKind) {
+    fn abandon_activity(&self, stream_id: BodyRef, generation: u64, kind: HttpStreamActivityKind) { // SHIELD
         {
             let mut state = self.state.lock().unwrap();
             if let Some(entry) = state
@@ -1106,7 +1213,12 @@ impl HttpStreamService {
         self.sweeper_notify.notify_one();
     }
 
-    fn cancel_activity_pair(&self, stream_id: u64, generation: u64, kind: HttpStreamActivityKind) {
+    fn cancel_activity_pair(
+        &self,
+        stream_id: BodyRef, // SHIELD
+        generation: u64,
+        kind: HttpStreamActivityKind,
+    ) {
         let mut drain = HttpStreamDrain::default();
         {
             let mut state = self.state.lock().unwrap();
@@ -1137,7 +1249,10 @@ impl HttpStreamService {
         drain.dispose_propagating();
     }
 
-    pub(crate) fn writer_close_watch(&self, stream_id: u64) -> Option<ResponseStreamCloseWatch> {
+    pub(crate) fn writer_close_watch(
+        &self,
+        stream_id: BodyRef, // SHIELD
+    ) -> Option<ResponseStreamCloseWatch> {
         let state = self.state.lock().unwrap();
         if state.closed {
             return None;
@@ -1263,7 +1378,7 @@ impl HttpStreamActivityError {
 
 struct HttpStreamActivityLease {
     service: Arc<HttpStreamService>,
-    stream_id: u64,
+    stream_id: BodyRef, // SHIELD
     generation: u64,
     kind: HttpStreamActivityKind,
     active: bool,
@@ -1300,7 +1415,7 @@ impl Drop for HttpStreamActivityLease {
 
 pub(crate) struct HttpSourceLease {
     service: Arc<HttpStreamService>,
-    stream_id: u64,
+    stream_id: BodyRef, // SHIELD
     generation: u64,
     token: u64,
     mode: HttpSourceLeaseMode,
@@ -1338,7 +1453,7 @@ impl HttpTransferLease {
         &self.inner.as_ref().unwrap().termination
     }
 
-    fn stream_id(&self) -> u64 {
+    fn stream_id(&self) -> BodyRef { // SHIELD
         self.inner.as_ref().unwrap().stream_id
     }
 
@@ -1388,7 +1503,7 @@ enum HttpTransferredEvent {
 }
 
 fn transferred_termination_poll(
-    stream_id: u64,
+    stream_id: BodyRef, // SHIELD
     reason: HttpStreamTerminationReason,
 ) -> std::task::Poll<Option<Result<Vec<u8>, String>>> {
     match HttpStreamService::termination_result(stream_id, reason) {
@@ -1399,11 +1514,11 @@ fn transferred_termination_poll(
 }
 
 impl HttpTransferredStream {
-    fn asker(&self) -> u64 { // SHIELD
+    fn reader(&self) -> Holder { // SHIELD
         let lease = self.lease.inner.as_ref().unwrap(); // SHIELD
         let state = lease.service.state.lock().unwrap(); // SHIELD
         let entry = state.sources.get(&lease.stream_id); // SHIELD
-        entry.map_or(0, |entry| entry.asker) // SHIELD
+        entry.map_or(Holder::HOST, |entry| entry.reader) // SHIELD
     } // SHIELD
 
     fn termination_handle(&self) -> Arc<HttpStreamTermination> {
@@ -1498,16 +1613,16 @@ pub(crate) struct ReadLately { // SHIELD
 } // SHIELD
 
 struct LastRead { // SHIELD
-    stream_id: u64,
-    writes: u64,
-    reads: u64,
-}
+    stream_id: BodyRef, // SHIELD
+    writes: u64, // SHIELD
+    reads: u64, // SHIELD
+} // SHIELD
 
 impl ReadLately { // SHIELD
     const BODIES: usize = 4; // SHIELD
     const LATELY: u64 = 4; // SHIELD
 
-    pub(crate) fn read(&mut self, stream_id: u64) { // SHIELD
+    pub(crate) fn read(&mut self, stream_id: BodyRef) { // SHIELD
         self.reads += 1; // SHIELD
         self.bodies.retain(|body| body.stream_id != stream_id); // SHIELD
         if self.bodies.len() == Self::BODIES { // SHIELD
@@ -1520,7 +1635,7 @@ impl ReadLately { // SHIELD
         }); // SHIELD
     } // SHIELD
 
-    pub(crate) fn writes(&mut self) -> Vec<u64> { // SHIELD
+    pub(crate) fn writes(&mut self) -> Vec<BodyRef> { // SHIELD
         self.writes += 1; // SHIELD
         let (writes, reads) = (self.writes, self.reads); // SHIELD
         self.bodies.retain(|body| { // SHIELD
@@ -1532,11 +1647,11 @@ impl ReadLately { // SHIELD
 
 pub(crate) struct HttpStreamHold { // SHIELD
     service: Arc<HttpStreamService>,
-    bodies: Vec<(u64, u64)>, // SHIELD
-}
+    bodies: Vec<(BodyRef, u64)>, // SHIELD
+} // SHIELD
 
 impl HttpStreamService {
-    pub(crate) fn hold(self: &Arc<Self>, stream_ids: Vec<u64>) -> HttpStreamHold { // SHIELD
+    pub(crate) fn hold(self: &Arc<Self>, stream_ids: Vec<BodyRef>) -> HttpStreamHold { // SHIELD
         let mut bodies = Vec::new(); // SHIELD
         if !stream_ids.is_empty() { // SHIELD
             let mut state = self.state.lock().unwrap();
@@ -1586,7 +1701,7 @@ impl Drop for HttpStreamHold { // SHIELD
 
 pub(crate) struct HttpStreamClaim {
     pub(crate) service: Arc<HttpStreamService>,
-    stream_id: u64,
+    stream_id: BodyRef, // SHIELD
     generation: u64,
     armed: bool,
 }
@@ -1612,32 +1727,69 @@ pub(crate) fn http_stream_service() -> Arc<HttpStreamService> {
     asyncrt::runtime_services().http_streams()
 }
 
-fn register_http_stream(source: HttpStreamSource) -> Option<u64> {
-    http_stream_service().register_source(source)
-}
-
-pub(crate) fn claim_http_stream(stream_id: u64) -> Option<HttpStreamClaim> {
+fn claim_http_stream(stream_id: BodyRef) -> Option<HttpStreamClaim> { // SHIELD
     http_stream_service().claim(stream_id)
 }
 
-pub(crate) struct AnswerBodies { // SHIELD
+struct AnswerBody { // SHIELD
     service: Arc<HttpStreamService>,
-    asker: u64,
+    id: BodyRef,
 }
 
+impl Drop for AnswerBody { // SHIELD
+    fn drop(&mut self) {
+        self.service.leave_unread(self.id); // SHIELD
+    } // SHIELD
+}
+
+#[derive(Default)]
+pub(crate) struct RequestAnswers(std::sync::Mutex<Vec<AnswerBody>>); // SHIELD
+
+impl RequestAnswers { // SHIELD
+    fn add(&self, service: &Arc<HttpStreamService>, id: BodyRef) { // SHIELD
+        let mut bodies = self.0.lock().unwrap(); // SHIELD
+        if bodies.len() == bodies.capacity() { // SHIELD
+            let state = service.state.lock().unwrap(); // SHIELD
+            let (left, over): (Vec<_>, Vec<_>) = std::mem::take(&mut *bodies) // SHIELD
+                .into_iter()
+                .partition(|body| state.sources.contains_key(&body.id)); // SHIELD
+            drop(state);
+            drop(over);
+            *bodies = left; // SHIELD
+        } // SHIELD
+        bodies.push(AnswerBody { service: service.clone(), id }); // SHIELD
+    } // SHIELD
+
+    pub(crate) fn split(&self, id: BodyRef, service: &Arc<HttpStreamService>, halves: (BodyRef, BodyRef)) { // SHIELD
+        if self.0.lock().unwrap().iter().any(|body| body.id == id) { // SHIELD
+            self.add(service, halves.0); // SHIELD
+            self.add(service, halves.1); // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub(crate) struct AnswerBodies { // SHIELD
+    service: Arc<HttpStreamService>,
+    caller: Holder, // SHIELD
+    request: Option<Arc<RequestAnswers>>, // SHIELD
+} // SHIELD
+
 impl AnswerBodies { // SHIELD
-    pub(crate) fn of(service: Arc<HttpStreamService>, asker: u64) -> Self { // SHIELD
-        Self { service, asker } // SHIELD
+    pub(crate) fn of( // SHIELD
+        service: Arc<HttpStreamService>,
+        caller: Holder, // SHIELD
+        request: Option<Arc<RequestAnswers>>, // SHIELD
+    ) -> Self { // SHIELD
+        Self { service, caller, request } // SHIELD
     }
 
     #[must_use = "a rejected HTTP stream must not publish an ID"]
-    pub(crate) fn register(&self, source: HttpStreamSource) -> Option<u64> { // SHIELD
-        let stream_id = self.service.register_source(source)?; // SHIELD
-        let mut state = self.service.state.lock().unwrap(); // SHIELD
-        if let Some(entry) = state.sources.get_mut(&stream_id) {
-            entry.asker = self.asker; // SHIELD
+    pub(crate) fn register(&self, source: HttpStreamSource) -> Option<BodyRef> { // SHIELD
+        let id = self.service.register_source(source, self.caller)?; // SHIELD
+        if let Some(request) = &self.request { // SHIELD
+            request.add(&self.service, id); // SHIELD
         } // SHIELD
-        Some(stream_id) // SHIELD
+        Some(id) // SHIELD
     } // SHIELD
 }
 
@@ -1661,7 +1813,7 @@ pub(crate) fn encode_http_response(
         let Some(stream_id) = answers.register(HttpStreamSource::Stream(stream)) else { // SHIELD
             return Err(HTTP_STREAM_REGISTRATION_CLOSED.into());
         };
-        obj["streamId"] = serde_json::json!(stream_id);
+        obj["streamId"] = serde_json::json!(stream_id.number()); // SHIELD
     } else {
         match std::str::from_utf8(&response.body) {
             Ok(text) => obj["body"] = serde_json::Value::String(text.into()),
@@ -1694,7 +1846,7 @@ impl Drop for RequestBodyGuard {
     }
 }
 
-pub fn take_body_stream(stream_id: u64) -> Result<HttpChunkStream, String> {
+pub fn take_body_stream(stream_id: BodyRef) -> Result<HttpChunkStream, String> { // SHIELD
     http_stream_service()
         .checkout_transfer(stream_id, None)
         .map(|source| Box::pin(source) as HttpChunkStream)
@@ -1728,7 +1880,7 @@ pub(crate) fn settle_http_stream_read(
 
 pub(crate) fn http_stream_read(
     service: Arc<HttpStreamService>,
-    stream_id: u64,
+    stream_id: BodyRef, // SHIELD
 ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, String>> + Send + 'static {
     let checkout = service.checkout_source(stream_id);
     async move {
@@ -1746,7 +1898,7 @@ pub(crate) fn http_stream_read(
 
 pub(crate) async fn response_stream_write(
     service: Arc<HttpStreamService>,
-    stream_id: u64,
+    stream_id: BodyRef, // SHIELD
     bytes: Option<Vec<u8>>,
 ) -> Result<(), String> {
     let Some(bytes) = bytes else {
@@ -1765,7 +1917,7 @@ pub(crate) async fn response_stream_write(
 
 pub(crate) async fn response_stream_close(
     service: Arc<HttpStreamService>,
-    stream_id: u64,
+    stream_id: BodyRef, // SHIELD
     error: String,
 ) -> Result<(), String> {
     let activity = match service.begin_activity(stream_id, HttpStreamActivityKind::Close) {
@@ -1861,14 +2013,14 @@ async fn both_http_tee_receivers_closed(
 pub(crate) fn prepare_http_stream_tee(
     service: &Arc<HttpStreamService>,
     mut source: HttpTransferredStream,
-) -> Result<((u64, u64), HttpTeePump), &'static str> {
+) -> Result<((BodyRef, BodyRef), HttpTeePump), &'static str> { // SHIELD
     let (tx1, rx1) = tokio::sync::mpsc::channel(HTTP_TEE_BRANCH_CAPACITY);
     let (tx2, rx2) = tokio::sync::mpsc::channel(HTTP_TEE_BRANCH_CAPACITY);
-    let halves = AnswerBodies::of(service.clone(), source.asker()); // SHIELD
-    let Some(id1) = halves.register(HttpStreamSource::Receiver(rx1)) else { // SHIELD
+    let reader = source.reader(); // SHIELD
+    let Some(id1) = service.register_source(HttpStreamSource::Receiver(rx1), reader) else { // SHIELD
         return Err(HTTP_STREAM_REGISTRATION_CLOSED);
     };
-    let Some(id2) = halves.register(HttpStreamSource::Receiver(rx2)) else { // SHIELD
+    let Some(id2) = service.register_source(HttpStreamSource::Receiver(rx2), reader) else { // SHIELD
         service.cancel_source(id1);
         return Err(HTTP_STREAM_REGISTRATION_CLOSED);
     };
@@ -1920,11 +2072,15 @@ pub(crate) fn prepare_http_stream_tee(
             source.finish(reason); // SHIELD
         } // SHIELD
         drop_source(source, reason); // SHIELD
+        if let Err(error) = HttpStreamService::termination_result(id1, termination.reason()) { // SHIELD
+            let _ = futures_util::future::join(tx1.send(Err(error.clone())), tx2.send(Err(error))).await; // SHIELD
+        }
     });
     Ok(((id1, id2), pump))
 }
 
-pub fn register_body_stream(stream: HttpChunkStream) -> Result<u64, String> {
-    register_http_stream(HttpStreamSource::Stream(stream))
+pub fn register_body_stream(stream: HttpChunkStream) -> Result<BodyRef, String> { // SHIELD
+    http_stream_service()
+        .register_source(HttpStreamSource::Stream(stream), Holder::HOST) // SHIELD
         .ok_or_else(|| HTTP_STREAM_REGISTRATION_CLOSED.to_string())
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/operator"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/peerauth"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/records"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
 )
 
@@ -51,26 +52,47 @@ func (e *UnreachableError) Error() string {
 
 func (e *UnreachableError) Unwrap() error { return e.Err }
 
-func (e *Env) openOperator(ctx context.Context, s Storage, subject operator.Subject, scope string, name *string) (*operator.Reachable, error) {
+func (e *Env) openOperator(ctx context.Context, s Storage, subject operator.Subject, cell string, name *string) (*operator.Reachable, error) {
 	store, err := OpenStore(ctx, s)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = store.Close() }()
-	return e.OperatorOver(ctx, store, s.UnsafePublicAdvertise, subject, scope, name)
+	return e.OperatorOver(ctx, store, s, subject, cell, name)
 }
 
-func (e *Env) OperatorOver(ctx context.Context, store *bucket.Store, allowPublic bool, subject operator.Subject, scope string, name *string) (*operator.Reachable, error) {
-	return operator.Open(ctx, operator.Fleet{
+func (e *Env) OperatorOver(ctx context.Context, store *bucket.Store, s Storage, subject operator.Subject, cell string, name *string) (reachable *operator.Reachable, err error) {
+	defer func() {
+		if err != nil {
+			_ = store.Close()
+		}
+	}()
+	if err := CheckApp(ctx, store, s.App); err != nil {
+		return nil, err
+	}
+	reachable, err = operator.Open(ctx, operator.Fleet{
 		Directory: Directory{Store: store, Now: e.nowMs},
 		Secrets:   Secrets{Store: store},
 		PublicAddress: func(addr string) (bool, error) {
 			advertise, err := ParseAdvertise(addr)
 			return advertise.IsPublicIP(), err
 		},
-		AllowPublic:  allowPublic,
+		AllowPublic:  s.UnsafePublicAdvertise,
 		Authenticate: e.Authenticate,
-	}, subject, scope, name)
+	}, subject, cell, name)
+	if fleet, app, ok := scope.AppOfFolder(store.Prefix()); ok && errors.Is(err, operator.ErrNoNodes) {
+		return nil, fmt.Errorf("%w. For an application of a shared node: --bucket %s://%s/%s --app %s",
+			err, store.Scheme(), store.Name(), fleet, app)
+	}
+	if err != nil {
+		return nil, err
+	}
+	reachable.Store = store
+	if subject.Writes {
+		e.NoteOwn(ctx, store, s.App)
+	} else {
+		reachable.Advice = func(ctx context.Context) string { return ownApplication(ctx, store, s.App) }
+	}
+	return reachable, nil
 }
 
 func (e *Env) nowMs() uint64 { return uint64(max(e.Now().UnixMilli(), 0)) }

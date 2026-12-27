@@ -11,6 +11,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/operator"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/config"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 )
 
 type Env struct {
@@ -59,6 +60,13 @@ func isTerminal(file *os.File) bool {
 }
 
 func (e *Env) Note(format string, args ...any) {
+	for i, arg := range args {
+		switch arg.(type) {
+		case Clean, int, uint64, float64:
+		default:
+			args[i] = shown.Line(fmt.Sprint(arg))
+		}
+	}
 	_, _ = fmt.Fprintf(e.Stderr, format+"\n", args...)
 }
 

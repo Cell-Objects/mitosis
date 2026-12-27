@@ -177,6 +177,9 @@ func (h *Host) captureDone(k key, done *wire.CaptureDone) {
 		return
 	}
 	if err := refused("capture", k, done.GetError()); err != nil {
+		if !passes(done.GetError()) {
+			err = unreadable{err}
+		}
 		h.settle(it, replicator.Captured{}, err)
 		return
 	}

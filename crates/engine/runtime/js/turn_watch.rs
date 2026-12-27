@@ -6,8 +6,11 @@
 use super::ActorRuntimeState; // SHIELD
 use super::AlarmClaim; // SHIELD
 use super::ExecutionTermination; // SHIELD
+use super::Holds; // SHIELD
 use super::IoContext; // SHIELD
+use super::RuntimeClass; // SHIELD
 use std::cell::Cell; // SHIELD
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -25,6 +28,7 @@ pub(super) struct Allowance { // SHIELD
     limit_ms: Option<u32>, // SHIELD
     refills: bool, // SHIELD
     used: Mutex<Used>, // SHIELD
+    cut: OnceLock<Cut>, // SHIELD
 } // SHIELD
 
 struct Used { // SHIELD
@@ -43,6 +47,7 @@ impl Allowance { // SHIELD
                 cpu: Duration::ZERO, // SHIELD
                 until: Instant::now(), // SHIELD
             }), // SHIELD
+            cut: OnceLock::new(), // SHIELD
         }) // SHIELD
     } // SHIELD
 
@@ -80,6 +85,8 @@ pub(super) const RESET_MARK: &str = "__CELLOBJECTS_ACTOR_ABORT__:"; // SHIELD
 
 pub(super) const ALARM_TIME: &str = "Alarm exceeded its allowed execution time"; // SHIELD
 
+pub(super) const WORKER_MEMORY: &str = "Worker has exceeded memory limit."; // SHIELD
+
 pub(crate) const STOPPING: &str = "the Durable Object is stopping"; // SHIELD
 
 pub(super) fn stop_grace() -> Duration { // SHIELD
@@ -93,6 +100,8 @@ pub(super) fn stop_grace() -> Duration { // SHIELD
 #[derive(Clone, Debug)]
 pub(super) enum Cut { // SHIELD
     Limit(u32), // SHIELD
+    Memory, // SHIELD
+    FullIsolate, // SHIELD
     Stop(Arc<str>), // SHIELD
     AlarmTime, // SHIELD
     Reset { // SHIELD
@@ -100,6 +109,7 @@ pub(super) enum Cut { // SHIELD
         mark: Arc<str>, // SHIELD
         own: bool, // SHIELD
     }, // SHIELD
+    RunOver, // SHIELD
 } // SHIELD
 
 impl Cut { // SHIELD
@@ -108,30 +118,48 @@ impl Cut { // SHIELD
             Cut::Limit(_) => { // SHIELD
                 anyhow::Error::new(crate::engine_api::CpuLimitExceeded(self.message(cell))) // SHIELD
             } // SHIELD
+            Cut::Memory => { // SHIELD
+                anyhow::Error::new(crate::engine_api::MemoryLimitExceeded(self.message(cell))) // SHIELD
+            } // SHIELD
             Cut::Stop(reason) => anyhow::anyhow!("{RESET_MARK}{reason}"), // SHIELD
+            Cut::FullIsolate if cell.is_some() => anyhow::anyhow!("{RESET_MARK}{}", self.message(cell)), // SHIELD
+            Cut::FullIsolate => anyhow::anyhow!(self.message(cell)), // SHIELD
             Cut::AlarmTime => anyhow::anyhow!("{RESET_MARK}{ALARM_TIME}"), // SHIELD
             Cut::Reset { reason, mark, .. } => anyhow::anyhow!("{mark}{reason}"), // SHIELD
+            Cut::RunOver => anyhow::anyhow!(self.message(cell)), // SHIELD
         } // SHIELD
     } // SHIELD
 
     pub(super) fn counts(&self, scope: &str) -> bool { // SHIELD
         match self { // SHIELD
-            Cut::Limit(_) | Cut::AlarmTime | Cut::Reset { own: true, .. } => { // SHIELD
+            Cut::Limit(_) | Cut::Memory | Cut::AlarmTime | Cut::Reset { own: true, .. } => { // SHIELD
                 !super::runtime_supplies(scope) // SHIELD
             } // SHIELD
-            Cut::Stop(_) | Cut::Reset { own: false, .. } => false, // SHIELD
+            Cut::Stop(_) | Cut::FullIsolate | Cut::Reset { own: false, .. } | Cut::RunOver => false, // SHIELD
         } // SHIELD
     } // SHIELD
 
     pub(super) fn message(&self, cell: Option<&str>) -> String { // SHIELD
-        let class = cell.and_then(crate::reserved::reserved_class_of); // SHIELD
+        let shared = cell.and_then(RuntimeClass::of).and_then(RuntimeClass::title); // SHIELD
         match self { // SHIELD
-            Cut::Limit(_) if class == Some(crate::reserved::D1_CLASS) => { // SHIELD
-                "D1 DB exceeded its CPU time limit and was reset.".to_string() // SHIELD
+            Cut::Limit(_) if let Some(what) = shared => { // SHIELD
+                format!("{what} exceeded its CPU time limit and was reset.") // SHIELD
             } // SHIELD
             Cut::Limit(limit_ms) => format!("Worker exceeded CPU limit of {limit_ms} ms"), // SHIELD
+            Cut::Memory if let Some(what) = shared => { // SHIELD
+                format!("{what}'s isolate exceeded its memory limit and was reset.") // SHIELD
+            } // SHIELD
+            Cut::Memory if cell.is_some() => { // SHIELD
+                "Durable Object's isolate exceeded its memory limit and was reset.".to_string() // SHIELD
+            } // SHIELD
+            Cut::Memory => WORKER_MEMORY.to_string(), // SHIELD
+            Cut::FullIsolate if cell.is_some() => { // SHIELD
+                format!("{} All objects in it share the memory.", Cut::Memory.message(cell)) // SHIELD
+            } // SHIELD
+            Cut::FullIsolate => format!("{WORKER_MEMORY} All requests in its isolate share the memory."), // SHIELD
             Cut::AlarmTime => ALARM_TIME.to_string(), // SHIELD
             Cut::Stop(reason) | Cut::Reset { reason, .. } => reason.to_string(), // SHIELD
+            Cut::RunOver => "the workflow's run is over".to_string(), // SHIELD
         } // SHIELD
     } // SHIELD
 } // SHIELD
@@ -140,12 +168,14 @@ pub struct Instance { // SHIELD
     pub(super) scope: String, // SHIELD
     pub(super) id: u64, // SHIELD
     pub(super) allowance: Arc<Allowance>, // SHIELD
+    pub(super) calls_made: Arc<Mutex<super::CallsMade>>, // SHIELD
     cut: OnceLock<Cut>, // SHIELD
     ended: AtomicBool, // SHIELD
     unended: AtomicBool, // SHIELD
     pub(super) alarm: Mutex<Option<Arc<AlarmClaim>>>, // SHIELD
     stopping: AtomicBool, // SHIELD
     alarm_time: Mutex<Weak<Deadline>>, // SHIELD
+    home: Weak<crate::pool::Slot>, // SHIELD
 } // SHIELD
 
 impl Instance { // SHIELD
@@ -171,7 +201,7 @@ impl Instance { // SHIELD
         }
         if !self.ended.load(Ordering::SeqCst) { // SHIELD
             self.unended.store(true, Ordering::SeqCst); // SHIELD
-            state.turns.unended.fetch_add(1, Ordering::SeqCst); // SHIELD
+            state.turns.closed.fetch_add(1, Ordering::SeqCst); // SHIELD
             if self.ended.load(Ordering::SeqCst) { // SHIELD
                 self.count_out(state); // SHIELD
             } // SHIELD
@@ -181,7 +211,7 @@ impl Instance { // SHIELD
 
     fn count_out(&self, state: &ActorRuntimeState) { // SHIELD
         if self.unended.swap(false, Ordering::SeqCst) { // SHIELD
-            state.turns.unended.fetch_sub(1, Ordering::SeqCst); // SHIELD
+            state.turns.closed.fetch_sub(1, Ordering::SeqCst); // SHIELD
         }
     }
 
@@ -193,10 +223,35 @@ impl Instance { // SHIELD
         self.stopping.load(Ordering::Acquire) // SHIELD
     } // SHIELD
 
+    pub(super) fn alarm_time_left_ms(&self) -> Option<f64> { // SHIELD
+        let deadline = lock(&self.alarm_time).upgrade()?; // SHIELD
+        Some(deadline.at_ms - stopwatch_ms()) // SHIELD
+    } // SHIELD
+
     pub(super) fn told_to_stop(&self) { // SHIELD
         self.stopping.store(true, Ordering::Release); // SHIELD
     }
 }
+
+static EVERY_OBJECT_STOPS: AtomicBool = AtomicBool::new(false); // SHIELD
+
+pub fn every_object_stops() { // SHIELD
+    EVERY_OBJECT_STOPS.store(true, Ordering::Release); // SHIELD
+}
+
+static STOPS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new()); // SHIELD
+
+pub fn object_stops(scope: &str) { // SHIELD
+    lock(&STOPS).insert(scope.to_string()); // SHIELD
+}
+
+pub(super) fn is_named_to_stop(scope: &str) -> bool { // SHIELD
+    EVERY_OBJECT_STOPS.load(Ordering::Acquire) || lock(&STOPS).contains(scope) // SHIELD
+} // SHIELD
+
+pub fn object_is_closed(scope: &str) { // SHIELD
+    lock(&STOPS).remove(scope); // SHIELD
+} // SHIELD
 
 struct Running { // SHIELD
     clock: Option<TargetThreadCpuClock>, // SHIELD
@@ -206,9 +261,20 @@ struct Running { // SHIELD
     counted_cpu: Option<u64>, // SHIELD
     counted_at: Instant, // SHIELD
     cut: Option<Cut>, // SHIELD
+    cut_from: Option<(Option<u64>, Instant)>, // SHIELD
+    cut_waits: bool, // SHIELD
 } // SHIELD
 
 impl Running { // SHIELD
+    fn went_on(&self) -> Duration { // SHIELD
+        let Some((cpu, at)) = self.cut_from else { // SHIELD
+            return Duration::ZERO; // SHIELD
+        }; // SHIELD
+        cpu.zip(self.clock.and_then(TargetThreadCpuClock::nanos)) // SHIELD
+            .map(|(before, now)| Duration::from_nanos(now.saturating_sub(before))) // SHIELD
+            .unwrap_or_else(|| at.elapsed()) // SHIELD
+    } // SHIELD
+
     fn since_counted(&self) -> Duration { // SHIELD
         self.counted_cpu // SHIELD
             .zip(self.clock.and_then(TargetThreadCpuClock::nanos)) // SHIELD
@@ -233,9 +299,43 @@ pub(super) struct Turns { // SHIELD
     isolate: OnceLock<v8::IsolateHandle>, // SHIELD
     running: Mutex<Option<Running>>, // SHIELD
     cut: AtomicBool, // SHIELD
-    unended: AtomicUsize, // SHIELD
+    closed: AtomicUsize, // SHIELD
+    last: Mutex<Option<Last>>, // SHIELD
     instances: Mutex<HashMap<String, Arc<Instance>>>, // SHIELD
+    given_up: AtomicBool, // SHIELD
+    filled_by: Mutex<Weak<Instance>>, // SHIELD
+    held: Mutex<Holds>, // SHIELD
+    events: AtomicUsize, // SHIELD
+    told: Mutex<HashMap<u64, usize>>, // SHIELD
 } // SHIELD
+
+struct Last { // SHIELD
+    event: Option<Arc<IoContext>>, // SHIELD
+    timers: usize, // SHIELD
+    refused: HashMap<u64, usize>, // SHIELD
+} // SHIELD
+
+pub(super) struct Held(Arc<ActorRuntimeState>); // SHIELD
+
+impl Held { // SHIELD
+    pub(super) fn by_an_event(state: Arc<ActorRuntimeState>) -> Self { // SHIELD
+        state.turns.events.fetch_add(1, Ordering::SeqCst); // SHIELD
+        Self(state) // SHIELD
+    } // SHIELD
+} // SHIELD
+
+impl std::ops::Deref for Held { // SHIELD
+    type Target = Arc<ActorRuntimeState>; // SHIELD
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for Held { // SHIELD
+    fn drop(&mut self) {
+        self.0.turns.events.fetch_sub(1, Ordering::SeqCst); // SHIELD
+    }
+}
 
 thread_local! {
     static CUT: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) }; // SHIELD
@@ -246,15 +346,33 @@ pub(super) struct Turn<'a> { // SHIELD
     outer: *const AtomicBool, // SHIELD
 } // SHIELD
 
+impl Turn<'_> { // SHIELD
+    pub(super) fn end(self, tc: &mut v8::PinScope) { // SHIELD
+        let cut = |running: &Running| running.cut.is_some(); // SHIELD
+        let cut = lock(&self.state.turns.running).as_ref().is_some_and(cut); // SHIELD
+        let exits = lock(&self.state.termination).is_some(); // SHIELD
+        if cut || exits { // SHIELD
+            super::take_cut(tc, self.state); // SHIELD
+        } // SHIELD
+        if cut { // SHIELD
+            super::after_cut(tc, |_| {}); // SHIELD
+        } else if exits { // SHIELD
+            super::watch_what_follows(tc, |_| ()); // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
+
 impl Drop for Turn<'_> { // SHIELD
     fn drop(&mut self) {
-        if leave(self.state) { // SHIELD
-            *lock(&self.state.termination) = None; // SHIELD
+        let cut = leave(self.state); // SHIELD
+        let ended = lock(&self.state.termination).take(); // SHIELD
+        if cut || ended.is_some() { // SHIELD
             if let Some(isolate) = self.state.turns.isolate.get() { // SHIELD
                 isolate.cancel_terminate_execution(); // SHIELD
             } // SHIELD
         } // SHIELD
         CUT.set(self.outer); // SHIELD
+        self.state.tcp.end_turn(); // SHIELD
     } // SHIELD
 } // SHIELD
 
@@ -265,6 +383,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { // SHIELD
 }
 
 pub(super) fn enter(state: &Arc<ActorRuntimeState>) -> Turn<'_> { // SHIELD
+    lock(&state.turns.told).clear(); // SHIELD
     Turn { // SHIELD
         state, // SHIELD
         outer: CUT.replace(&state.turns.cut), // SHIELD
@@ -285,8 +404,35 @@ pub(super) fn charge_others(state: &Arc<ActorRuntimeState>) { // SHIELD
     charge_to(state, Allowance::new(Some(ms), false), None); // SHIELD
 } // SHIELD
 
-pub(super) fn charge_last(state: &Arc<ActorRuntimeState>) { // SHIELD
-    charge_to(state, Allowance::new(Some(LAST_TURN_MS), false), None); // SHIELD
+const MOST_REFUSED: usize = 10_000; // SHIELD
+
+pub(super) struct LastTurn<'a> { // SHIELD
+    state: &'a Arc<ActorRuntimeState>, // SHIELD
+    _turn: Turn<'a>, // SHIELD
+} // SHIELD
+
+impl<'a> LastTurn<'a> { // SHIELD
+    pub(super) fn enter(state: &'a Arc<ActorRuntimeState>, event: Option<&Arc<IoContext>>) -> Self { // SHIELD
+        let turn = enter(state); // SHIELD
+        match event.map(|event| &event.instance) { // SHIELD
+            None => charge_others(state), // SHIELD
+            Some(Some(instance)) if instance.cut().is_none() => { // SHIELD
+                charge_to(state, Allowance::new(Some(stop_grace().as_millis() as u32), false), None); // SHIELD
+            } // SHIELD
+            Some(_) => charge_to(state, Allowance::new(Some(LAST_TURN_MS), false), None), // SHIELD
+        } // SHIELD
+        *lock(&state.turns.last) = Some(Last { event: event.cloned(), timers: 0, refused: HashMap::new() }); // SHIELD
+        state.turns.closed.fetch_add(1, Ordering::SeqCst); // SHIELD
+        Self { state, _turn: turn } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+impl Drop for LastTurn<'_> { // SHIELD
+    fn drop(&mut self) {
+        self.state.turns.closed.fetch_sub(1, Ordering::SeqCst); // SHIELD
+        let ended = lock(&self.state.turns.last).take(); // SHIELD
+        drop(ended); // SHIELD
+    } // SHIELD
 } // SHIELD
 
 fn charge_to( // SHIELD
@@ -296,25 +442,24 @@ fn charge_to( // SHIELD
 ) { // SHIELD
     let now = Instant::now();
     let left = allowance.begin(now); // SHIELD
-    let clock = left.and_then(|_| TargetThreadCpuClock::current()); // SHIELD
+    let clock = TargetThreadCpuClock::current(); // SHIELD
     let mut running = Running { // SHIELD
         clock, // SHIELD
         allowance, // SHIELD
         instance, // SHIELD
         left, // SHIELD
-        counted_cpu: clock.and_then(TargetThreadCpuClock::nanos), // SHIELD
+        counted_cpu: left.and(clock).and_then(TargetThreadCpuClock::nanos), // SHIELD
         counted_at: now, // SHIELD
         cut: None, // SHIELD
+        cut_from: None, // SHIELD
+        cut_waits: false, // SHIELD
     }; // SHIELD
     let mut until = left.map(|left| now + left); // SHIELD
     { // SHIELD
         let mut slot = lock(&state.turns.running); // SHIELD
-        if let Some(cut) = running // SHIELD
-            .instance // SHIELD
-            .as_ref() // SHIELD
-            .and_then(|instance| instance.cut()) // SHIELD
-        { // SHIELD
-            let cut = cut.clone(); // SHIELD
+        let cut = running.instance.as_ref().and_then(|instance| instance.cut()); // SHIELD
+        let cut = cut.or_else(|| running.allowance.cut.get()).cloned(); // SHIELD
+        if let Some(cut) = cut.or_else(|| is_given_up(state).then_some(Cut::FullIsolate)) { // SHIELD
             fire(state, &mut running, cut); // SHIELD
             until = Some(now + AGAIN); // SHIELD
         } // SHIELD
@@ -383,10 +528,143 @@ fn fire(state: &ActorRuntimeState, running: &mut Running, cut: Cut) { // SHIELD
     }
     drop(termination);
     running.cut = Some(cut); // SHIELD
+    running.cut_from.get_or_insert_with(|| (running.clock.and_then(TargetThreadCpuClock::nanos), Instant::now())); // SHIELD
     state.turns.cut.store(true, Ordering::Relaxed); // SHIELD
+    if running.cut_waits && running.went_on() < HOST_MAY_GO_ON { // SHIELD
+        return; // SHIELD
+    } // SHIELD
     if let Some(isolate) = state.turns.isolate.get() { // SHIELD
         isolate.terminate_execution(); // SHIELD
     } // SHIELD
+} // SHIELD
+
+const HOST_MAY_GO_ON: Duration = Duration::from_secs(1); // SHIELD
+
+pub(super) fn cut_waits<'s, T>( // SHIELD
+    tc: &mut v8::PinScope<'s, '_>,
+    state: &ActorRuntimeState, // SHIELD
+    work: impl FnOnce(&mut v8::PinScope<'s, '_>) -> T, // SHIELD
+) -> T { // SHIELD
+    let outer = lock(&state.turns.running).as_mut().map(|running| { // SHIELD
+        if running.cut.is_some() && !running.cut_waits { // SHIELD
+            tc.cancel_terminate_execution(); // SHIELD
+            running.cut_from = None; // SHIELD
+        } // SHIELD
+        std::mem::replace(&mut running.cut_waits, true) // SHIELD
+    }); // SHIELD
+    let done = work(tc); // SHIELD
+    if let (Some(outer), Some(running)) = (outer, lock(&state.turns.running).as_mut()) { // SHIELD
+        running.cut_waits = outer; // SHIELD
+        if !outer && running.cut.is_some() { // SHIELD
+            tc.terminate_execution();
+        }
+    }
+    done
+}
+
+pub(super) fn out_of_memory(state: &ActorRuntimeState, loading: bool, holds: Holds) { // SHIELD
+    let Ok(mut slot) = state.turns.running.try_lock() else { // SHIELD
+        return;
+    };
+    if let Some(running) = slot.as_mut() { // SHIELD
+        if running.cut.is_none() { // SHIELD
+            *lock(&state.turns.held) = holds; // SHIELD
+            fire(state, running, Cut::Memory); // SHIELD
+        } // SHIELD
+        drop(slot); // SHIELD
+        Watcher::get().look_by(Instant::now() + AGAIN); // SHIELD
+    } else if loading { // SHIELD
+        *lock(&state.termination) = Some(ExecutionTermination { // SHIELD
+            error: Cut::Memory.message(None), // SHIELD
+            actor_scope: None,
+            context_id: None,
+        });
+        if let Some(isolate) = state.turns.isolate.get() { // SHIELD
+            isolate.terminate_execution(); // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub(super) fn end_engine_for_memory(state: &ActorRuntimeState, limit: usize, holds: usize) -> ! { // SHIELD
+    let running = state.turns.running.try_lock().ok(); // SHIELD
+    end_engine(state, running.as_ref().and_then(|running| running.as_ref()), Bound::Memory { limit, holds }) // SHIELD
+} // SHIELD
+
+pub(super) fn fills_the_isolate(state: &ActorRuntimeState) { // SHIELD
+    let running = state.turns.running.try_lock().ok(); // SHIELD
+    let instance = running.as_ref().and_then(|running| running.as_ref()?.instance.as_ref()); // SHIELD
+    *lock(&state.turns.filled_by) = instance.map(Arc::downgrade).unwrap_or_default(); // SHIELD
+} // SHIELD
+
+pub(super) fn give_up(state: &Arc<ActorRuntimeState>, holds: Holds) { // SHIELD
+    *lock(&state.turns.held) = holds; // SHIELD
+    state.turns.given_up.store(true, Ordering::SeqCst); // SHIELD
+    let filled_by = lock(&state.turns.filled_by).upgrade(); // SHIELD
+    let instances: Vec<_> = lock(&state.turns.instances).values().cloned().collect(); // SHIELD
+    for instance in &instances { // SHIELD
+        let filled = filled_by.as_ref().is_some_and(|it| Arc::ptr_eq(it, instance)); // SHIELD
+        end_from_outside(state, instance, if filled { Cut::Memory } else { Cut::FullIsolate }); // SHIELD
+    } // SHIELD
+    let contexts: Vec<_> = lock(&state.io_contexts).values().filter_map(Weak::upgrade).collect(); // SHIELD
+    for context in contexts { // SHIELD
+        context.handed_wake.notify_one(); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub(super) fn held(state: &ActorRuntimeState) -> Holds { // SHIELD
+    *lock(&state.turns.held) // SHIELD
+} // SHIELD
+
+pub(super) fn is_given_up(state: &ActorRuntimeState) -> bool { // SHIELD
+    state.turns.given_up.load(Ordering::SeqCst) // SHIELD
+} // SHIELD
+
+pub(super) fn has_events(state: &ActorRuntimeState) -> bool { // SHIELD
+    state.turns.events.load(Ordering::SeqCst) != 0 // SHIELD
+} // SHIELD
+
+pub(super) fn open_scopes(state: &ActorRuntimeState) -> Vec<String> { // SHIELD
+    lock(&state.turns.instances).keys().cloned().collect() // SHIELD
+}
+
+const MAY_GO_ON: Duration = Duration::from_secs(120); // SHIELD
+
+fn may_go_on() -> Duration { // SHIELD
+    #[cfg(debug_assertions)]
+    {
+        static SHORTER: OnceLock<Option<Duration>> = OnceLock::new(); // SHIELD
+        let shorter = SHORTER.get_or_init(|| { // SHIELD
+            let ms = std::env::var("CELLOBJECTS_TEST_MAY_GO_ON_MS").ok()?.parse().ok()?; // SHIELD
+            Some(Duration::from_millis(ms)) // SHIELD
+        }); // SHIELD
+        if let Some(shorter) = shorter { // SHIELD
+            return *shorter; // SHIELD
+        } // SHIELD
+    } // SHIELD
+    MAY_GO_ON // SHIELD
+} // SHIELD
+
+enum Bound { // SHIELD
+    Memory { limit: usize, holds: usize }, // SHIELD
+    Time(Duration), // SHIELD
+} // SHIELD
+
+fn end_engine(state: &ActorRuntimeState, running: Option<&Running>, bound: Bound) -> ! { // SHIELD
+    let cut = running.and_then(|running| running.cut.as_ref()); // SHIELD
+    let cell = running.and_then(|running| running.instance.as_ref()).map_or("", |instance| &instance.scope); // SHIELD
+    let class = cell.split_once(':').map_or("", |(class, _)| class); // SHIELD
+    let megabytes = |bytes: usize| bytes / (1024 * 1024); // SHIELD
+    let (limit_mb, holds_mb, went_on_ms) = match bound { // SHIELD
+        Bound::Memory { limit, holds } => (Some(megabytes(limit)), Some(megabytes(holds)), None), // SHIELD
+        Bound::Time(went_on) => (None, None, Some(went_on.as_millis() as u64)), // SHIELD
+    }; // SHIELD
+    let limit_ms = match cut { // SHIELD
+        Some(Cut::Limit(limit_ms)) => Some(*limit_ms), // SHIELD
+        _ => None, // SHIELD
+    }; // SHIELD
+    let cause = cut.map(|cut| cut.message(Some(cell).filter(|cell| !cell.is_empty()))).unwrap_or_default(); // SHIELD
+    tracing::error!(event = "engine_ends_itself", script = %state.script_name, class = %class, cell = %cell, limit_mb, holds_mb, limit_ms, went_on_ms, cause, "code that was ended goes on, and only the end of the engine stops it"); // SHIELD
+    unsafe { libc::_exit(1) } // SHIELD
 } // SHIELD
 
 pub(crate) fn uninterrupted<T>(statements: impl FnOnce() -> T) -> T { // SHIELD
@@ -431,16 +709,19 @@ pub(super) fn instance( // SHIELD
         return instance.clone(); // SHIELD
     } // SHIELD
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed); // SHIELD
     let instance = Arc::new(Instance { // SHIELD
         scope: scope.to_string(),
-        id: NEXT_ID.fetch_add(1, Ordering::Relaxed), // SHIELD
+        id,
         allowance: Allowance::new(limit_ms(), true), // SHIELD
+        calls_made: Arc::new(Mutex::new(super::CallsMade::of_object(id))), // SHIELD
         cut: OnceLock::new(), // SHIELD
         ended: AtomicBool::new(false), // SHIELD
         unended: AtomicBool::new(false), // SHIELD
         alarm: Mutex::new(None), // SHIELD
         stopping: AtomicBool::new(false), // SHIELD
         alarm_time: Mutex::new(Weak::new()), // SHIELD
+        home: crate::pool::current_slot().map_or_else(Weak::new, |slot| Arc::downgrade(&slot)), // SHIELD
     }); // SHIELD
     instances.insert(scope.to_string(), instance.clone()); // SHIELD
     instance // SHIELD
@@ -466,24 +747,36 @@ pub struct IsolateTurns(pub(super) Weak<ActorRuntimeState>); // SHIELD
 impl IsolateTurns { // SHIELD
 
     pub(crate) fn reset(&self, scope: &str, reason: &str) { // SHIELD
-        let Some(state) = self.0.upgrade() else { // SHIELD
-            return;
-        };
-        if let Some(instance) = open_instance(&state, scope) { // SHIELD
-            let (reason, mark) = (reason.into(), RESET_MARK.into()); // SHIELD
-            end_from_outside(&state, &instance, Cut::Reset { reason, mark, own: false }); // SHIELD
+        let (reason, mark) = (reason.into(), RESET_MARK.into()); // SHIELD
+        self.end(scope, Cut::Reset { reason, mark, own: false }); // SHIELD
+    } // SHIELD
+
+    pub(super) fn end(&self, scope: &str, cut: Cut) { // SHIELD
+        if let Some(state) = self.0.upgrade() { // SHIELD
+            if let Some(instance) = open_instance(&state, scope) { // SHIELD
+                end_from_outside(&state, &instance, cut); // SHIELD
+            } // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    pub(super) fn end_soon(&self, scope: &str, cut: Cut) { // SHIELD
+        if let Some(state) = self.0.upgrade() { // SHIELD
+            if let Some(instance) = open_instance(&state, scope) { // SHIELD
+                schedule(&state, Arc::downgrade(&instance), stop_grace(), Action::End(cut)); // SHIELD
+            } // SHIELD
         } // SHIELD
     } // SHIELD
 
 } // SHIELD
 
 fn end_from_outside(state: &Arc<ActorRuntimeState>, instance: &Arc<Instance>, cut: Cut) { // SHIELD
-    { // SHIELD
+    let first = { // SHIELD
         let mut running = lock(&state.turns.running); // SHIELD
-        if instance.mark(state, cut) { // SHIELD
+        let first = instance.mark(state, cut); // SHIELD
+        if first { // SHIELD
             schedule( // SHIELD
                 state, // SHIELD
-                instance, // SHIELD
+                Arc::downgrade(instance), // SHIELD
                 stop_grace(), // SHIELD
                 Action::Report { // SHIELD
                     since_ms: stopwatch_ms(), // SHIELD
@@ -500,8 +793,30 @@ fn end_from_outside(state: &Arc<ActorRuntimeState>, instance: &Arc<Instance>, cu
             fire(state, running, cut); // SHIELD
             Watcher::get().look_by(Instant::now() + AGAIN); // SHIELD
         } // SHIELD
-    } // SHIELD
+        first // SHIELD
+    }; // SHIELD
     wake_events(state, instance); // SHIELD
+    if first { // SHIELD
+        queue_end(instance); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn queue_end(instance: &Instance) { // SHIELD
+    let Some(slot) = instance.home.upgrade() else { // SHIELD
+        return; // SHIELD
+    }; // SHIELD
+    let scope = instance.scope.clone(); // SHIELD
+    drop(crate::asyncrt::spawn(async move { slot.end_cut_instance(&scope).await })); // SHIELD
+} // SHIELD
+
+fn end_turns(state: &ActorRuntimeState, allowance: &Arc<Allowance>, cut: Cut) { // SHIELD
+    let mut running = lock(&state.turns.running); // SHIELD
+    let _ = allowance.cut.set(cut.clone()); // SHIELD
+    let ours = running.as_mut().filter(|it| it.cut.is_none() && Arc::ptr_eq(&it.allowance, allowance)); // SHIELD
+    if let Some(running) = ours { // SHIELD
+        fire(state, running, cut); // SHIELD
+        Watcher::get().look_by(Instant::now() + AGAIN); // SHIELD
+    } // SHIELD
 } // SHIELD
 
 pub(super) fn stopwatch_ms() -> f64 { // SHIELD
@@ -515,6 +830,7 @@ const LOOK_AT_LEAST: Duration = Duration::from_secs(60); // SHIELD
 enum Action { // SHIELD
     End(Cut), // SHIELD
     Report { since_ms: f64 }, // SHIELD
+    EndTurns(Weak<Allowance>, Cut), // SHIELD
 } // SHIELD
 
 pub(super) struct Deadline { // SHIELD
@@ -528,12 +844,24 @@ pub(super) struct Deadline { // SHIELD
 
 impl Deadline { // SHIELD
     fn fire(&self) { // SHIELD
-        let (Some(state), Some(instance)) = (self.state.upgrade(), self.instance.upgrade()) else { // SHIELD
+        let Some(state) = self.state.upgrade() else { // SHIELD
             return; // SHIELD
         }; // SHIELD
-        match &self.action { // SHIELD
-            Action::End(cut) => end_from_outside(&state, &instance, cut.clone()), // SHIELD
-            Action::Report { since_ms } => report_not_ended(&state, &instance, *since_ms), // SHIELD
+        match (&self.action, self.instance.upgrade()) { // SHIELD
+            (Action::End(cut), Some(instance)) => { // SHIELD
+                end_from_outside(&state, &instance, cut.clone()); // SHIELD
+                super::facet_runs::end_with(&instance); // SHIELD
+            } // SHIELD
+            (Action::Report { since_ms }, Some(instance)) => { // SHIELD
+                report_not_ended(&state, &instance, *since_ms); // SHIELD
+                super::facet_runs::end_with(&instance); // SHIELD
+            } // SHIELD
+            (Action::EndTurns(allowance, cut), _) => { // SHIELD
+                if let Some(allowance) = allowance.upgrade() { // SHIELD
+                    end_turns(&state, &allowance, cut.clone()); // SHIELD
+                } // SHIELD
+            } // SHIELD
+            (Action::End(_) | Action::Report { .. }, None) => {} // SHIELD
         } // SHIELD
     } // SHIELD
 
@@ -565,14 +893,14 @@ pub(super) fn arm_alarm_time( // SHIELD
     instance: &Arc<Instance>, // SHIELD
     time: Duration, // SHIELD
 ) -> Armed { // SHIELD
-    let deadline = schedule(state, instance, time, Action::End(Cut::AlarmTime)); // SHIELD
+    let deadline = schedule(state, Arc::downgrade(instance), time, Action::End(Cut::AlarmTime)); // SHIELD
     *lock(&instance.alarm_time) = Arc::downgrade(&deadline); // SHIELD
     Armed(deadline) // SHIELD
 } // SHIELD
 
 fn schedule( // SHIELD
     state: &Arc<ActorRuntimeState>, // SHIELD
-    instance: &Arc<Instance>, // SHIELD
+    instance: Weak<Instance>, // SHIELD
     after: Duration, // SHIELD
     action: Action,
 ) -> Arc<Deadline> { // SHIELD
@@ -582,7 +910,7 @@ fn schedule( // SHIELD
         id, // SHIELD
         at_ms: stopwatch_ms() + after.as_secs_f64() * 1000.0, // SHIELD
         state: Arc::downgrade(state), // SHIELD
-        instance: Arc::downgrade(instance), // SHIELD
+        instance, // SHIELD
         action, // SHIELD
         armed: AtomicBool::new(true), // SHIELD
     }); // SHIELD
@@ -590,12 +918,13 @@ fn schedule( // SHIELD
     lock(&watcher.deadlines).insert(id, deadline.clone()); // SHIELD
     watcher.look_by(Instant::now() + after.min(LOOK_AT_LEAST)); // SHIELD
     deadline // SHIELD
-} // SHIELD
+}
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct EventEnd { // SHIELD
     state: Weak<ActorRuntimeState>, // SHIELD
     instance: Weak<Instance>, // SHIELD
+    loaded: Weak<Allowance>, // SHIELD
 } // SHIELD
 
 impl EventEnd { // SHIELD
@@ -603,11 +932,28 @@ impl EventEnd { // SHIELD
         Self {
             state: Arc::downgrade(state), // SHIELD
             instance: Arc::downgrade(instance), // SHIELD
+            loaded: Weak::new(), // SHIELD
+        } // SHIELD
+    } // SHIELD
+
+    pub(super) fn of_loaded_code(state: &Arc<ActorRuntimeState>, context: &IoContext) -> Self { // SHIELD
+        Self {
+            state: Arc::downgrade(state), // SHIELD
+            instance: Weak::new(), // SHIELD
+            loaded: Arc::downgrade(&context.allowance), // SHIELD
         } // SHIELD
     } // SHIELD
 
     pub(super) fn stop_soon(&self) { // SHIELD
-        let (Some(state), Some(instance)) = (self.state.upgrade(), self.instance.upgrade()) else { // SHIELD
+        let Some(state) = self.state.upgrade() else { // SHIELD
+            return; // SHIELD
+        }; // SHIELD
+        if self.loaded.strong_count() > 0 { // SHIELD
+            let action = Action::EndTurns(self.loaded.clone(), Cut::Stop(STOPPING.into())); // SHIELD
+            schedule(&state, Weak::new(), stop_grace(), action); // SHIELD
+            return; // SHIELD
+        } // SHIELD
+        let Some(instance) = self.instance.upgrade() else { // SHIELD
             return; // SHIELD
         }; // SHIELD
         instance.told_to_stop(); // SHIELD
@@ -622,10 +968,19 @@ impl EventEnd { // SHIELD
         } // SHIELD
         schedule( // SHIELD
             &state, // SHIELD
-            &instance, // SHIELD
+            Arc::downgrade(&instance), // SHIELD
             stop_grace(), // SHIELD
             Action::End(Cut::Stop(STOPPING.into())), // SHIELD
         ); // SHIELD
+    } // SHIELD
+
+    pub(super) fn end_refused(&self) { // SHIELD
+        let (Some(state), Some(instance)) = (self.state.upgrade(), self.instance.upgrade()) else { // SHIELD
+            return; // SHIELD
+        }; // SHIELD
+        if !RuntimeClass::of(&instance.scope).is_some_and(RuntimeClass::is_shared) { // SHIELD
+            end_from_outside(&state, &instance, Cut::Stop(STOPPING.into())); // SHIELD
+        } // SHIELD
     } // SHIELD
 } // SHIELD
 
@@ -666,13 +1021,71 @@ pub(super) fn cut_instance(state: &ActorRuntimeState, instance: &Arc<Instance>, 
     wake_events(state, instance); // SHIELD
 } // SHIELD
 
-pub(super) fn storage_closed(state: &ActorRuntimeState, context: impl FnOnce() -> Option<Arc<IoContext>>) -> bool { // SHIELD
-    if state.turns.unended.load(Ordering::SeqCst) == 0 { // SHIELD
+pub(super) fn end_released(state: &ActorRuntimeState, instance: &Arc<Instance>, cut: &Cut) { // SHIELD
+    instance.told_to_stop(); // SHIELD
+    cut_instance(state, instance, cut); // SHIELD
+} // SHIELD
+
+pub(super) fn refusal( // SHIELD
+    state: &ActorRuntimeState, // SHIELD
+    instance: impl FnOnce() -> Option<Arc<Instance>>, // SHIELD
+) -> Option<&'static str> {
+    let turn_is_cut = state.turns.cut.load(Ordering::Relaxed); // SHIELD
+    if !turn_is_cut && state.turns.closed.load(Ordering::SeqCst) == 0 { // SHIELD
+        return None; // SHIELD
+    } // SHIELD
+    let instance = instance()?; // SHIELD
+    if instance.cut().is_some() || (turn_is_cut && runs(state, &instance)) { // SHIELD
+        return Some(super::ENDED_INSTANCE_BLOCK); // SHIELD
+    } // SHIELD
+    let refused = { // SHIELD
+        let mut last = lock(&state.turns.last); // SHIELD
+        let last = last.as_mut().filter(|last| last.ends(&instance))?; // SHIELD
+        let refused = last.refused.entry(instance.id).or_default(); // SHIELD
+        *refused += 1; // SHIELD
+        *refused // SHIELD
+    }; // SHIELD
+    if refused > MOST_REFUSED { // SHIELD
+        if let Some(running) = lock(&state.turns.running).as_mut().filter(|running| running.cut.is_none()) { // SHIELD
+            fire(state, running, Cut::Stop(STOPPING.into())); // SHIELD
+        } // SHIELD
+    } // SHIELD
+    Some(STOPPING) // SHIELD
+} // SHIELD
+
+impl Last { // SHIELD
+    fn ends(&self, instance: &Arc<Instance>) -> bool { // SHIELD
+        let of_the_event = self.event.as_ref().and_then(|event| event.instance.as_ref()); // SHIELD
+        of_the_event.is_some_and(|ending| Arc::ptr_eq(ending, instance)) // SHIELD
+            || instance.is_stopping() // SHIELD
+            || is_named_to_stop(&instance.scope) // SHIELD
+            || crate::storage::place_of(&instance.scope).is_some_and(|it| is_named_to_stop(&it.root_scope)) // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub(super) fn is_ending(state: &ActorRuntimeState, context: &Arc<IoContext>) -> bool { // SHIELD
+    lock(&state.turns.last).as_ref().is_some_and(|last| match &context.instance { // SHIELD
+        Some(instance) => last.ends(instance), // SHIELD
+        None => last.event.as_ref().is_some_and(|event| Arc::ptr_eq(event, context)), // SHIELD
+    }) // SHIELD
+} // SHIELD
+
+pub(super) fn refuses_timer(state: &ActorRuntimeState, context: impl FnOnce() -> Arc<IoContext>) -> bool { // SHIELD
+    if state.turns.closed.load(Ordering::SeqCst) == 0 || !is_ending(state, &context()) { // SHIELD
         return false;
     }
-    context()
-        .and_then(|context| context.instance.clone()) // SHIELD
-        .is_some_and(|instance| instance.cut().is_some()) // SHIELD
+    let timers = lock(&state.turns.last).as_mut().map_or(0, |last| { // SHIELD
+        last.timers += 1; // SHIELD
+        last.timers // SHIELD
+    }); // SHIELD
+    timers <= super::LAST_ROUNDS // SHIELD
+} // SHIELD
+
+pub(super) fn tells_again(state: &ActorRuntimeState, request: Option<u64>) -> bool { // SHIELD
+    let mut told = lock(&state.turns.told); // SHIELD
+    let times = told.entry(request.unwrap_or_default()).or_default(); // SHIELD
+    *times += 1; // SHIELD
+    *times <= 1000 // SHIELD
 } // SHIELD
 
 fn wake_events(state: &ActorRuntimeState, instance: &Arc<Instance>) { // SHIELD
@@ -895,6 +1308,10 @@ fn look(state: &ActorRuntimeState) -> Option<Duration> { // SHIELD
     let mut slot = lock(&state.turns.running); // SHIELD
     let running = slot.as_mut()?; // SHIELD
     if let Some(cut) = running.cut.clone() { // SHIELD
+        let went_on = running.went_on(); // SHIELD
+        if went_on >= may_go_on() { // SHIELD
+            end_engine(state, Some(running), Bound::Time(went_on)); // SHIELD
+        } // SHIELD
         fire(state, running, cut); // SHIELD
         return Some(AGAIN); // SHIELD
     } // SHIELD

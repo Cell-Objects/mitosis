@@ -1,14 +1,15 @@
 use bytes::Bytes;
 use cellobjects::host_channels::FetchReq;
-use cellobjects::js::RequestBody;
 use cellobjects_engine_wire::v1;
 use cellobjects_engine_wire::v1::from_engine::Msg as FromMsg;
 use cellobjects_engine_wire::v1::to_engine::Msg as ToMsg;
 
+use super::calls::NotSent;
 use super::do_call::failure;
 use super::do_call::http_response;
+use super::do_call::request_body;
 use super::do_call::settled;
-use super::do_call::sized_request_body;
+use super::do_call::unwanted;
 use super::Bridge;
 
 pub const EGRESS_REFUSAL_MARKER: &str = "CELLOBJECTS_EGRESS_REFUSED:";
@@ -37,21 +38,15 @@ pub async fn fetch(bridge: Bridge, request: FetchReq) {
     };
     let owner = caller.owner.clone();
     let working = caller.lane.as_ref().map(|lane| lane.work.enter());
-    let body = match body {
-        None => None,
-        Some(body) => {
-            let length = match &body {
-                RequestBody::Bytes(bytes) => Some(bytes.len() as u64),
-                RequestBody::Stream(_) => body_length,
-            };
-            match sized_request_body(&bridge, &owner, body, body_guard, true, length) {
-                Ok(kind) => Some(v1::Body { kind }),
-                Err(failure) => {
-                    let _ = reply.send(Err(anyhow::anyhow!("fetch: the request body: {failure}")));
-                    return;
-                }
+    let (body, upload) = match body {
+        None => (None, None),
+        Some(body) => match request_body(body, body_guard, true, body_length) {
+            Ok(body) => body,
+            Err(failure) => {
+                let _ = reply.send(Err(anyhow::anyhow!("fetch: the request body: {failure}")));
+                return;
             }
-        }
+        },
     };
     let redirect = match redirect.as_str() {
         "manual" => v1::RedirectMode::Manual,
@@ -81,19 +76,26 @@ pub async fn fetch(bridge: Bridge, request: FetchReq) {
         })),
         ..Default::default()
     };
-    let mut reply = reply;
+    let (mut cancel, mut reply) = (cancel, reply);
     let started = bridge
         .calls
-        .start(
+        .try_start(
             &bridge.conn,
             caller.lane.clone(),
             message,
-            caller.gone(reply.closed()),
+            upload,
+            unwanted(&caller, &mut cancel, caller.gone(reply.closed())),
         )
         .await;
-    let Some(mut call) = started else {
-        let _ = reply.send(Err(anyhow::anyhow!("fetch: the Durable Object is stopping")));
-        return;
+    let mut call = match started {
+        Ok(call) => call,
+        Err(not_sent) => {
+            let _ = reply.send(Err(match not_sent {
+                NotSent::Gone => anyhow::anyhow!("fetch: the Durable Object is stopping"),
+                NotSent::Refused(error) => anyhow::anyhow!("fetch: the request could not be sent: {error}"),
+            }));
+            return;
+        }
     };
     let answer = settled(&mut call, &caller, cancel, caller.gone(reply.closed())).await;
     drop(working);

@@ -5,7 +5,6 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core"
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/arith"
-	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
 )
 
 type stage interface{ isStage() }
@@ -55,7 +54,7 @@ type (
 	first struct {
 		spec   core.NodeLeaseSpec
 		resume bool
-		before option.Opt[Clocks]
+		before Clocks
 	}
 	renewal struct{ of grant }
 )

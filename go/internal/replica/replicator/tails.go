@@ -2,15 +2,21 @@ package replicator
 
 import (
 	"maps"
-	"strings"
+	"math"
 	"sync"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 )
 
 type Ledger struct {
 	mu      sync.Mutex
-	tails   map[string]map[uint64]*tail
+	tails   map[string]map[string]map[uint64]*tail
+	gone    map[string]bool
+	withNew map[string]bool
 	covered map[cellKey]uint64
 	retired map[string]retiredMark
+
+	ended map[string]ending
 
 	shipped shipBook
 
@@ -34,10 +40,44 @@ func (l *Ledger) preservedOf(watch string) *preservedCache {
 
 func NewLedger() *Ledger {
 	return &Ledger{
-		tails:   map[string]map[uint64]*tail{},
+		tails:   map[string]map[string]map[uint64]*tail{},
+		gone:    map[string]bool{},
+		withNew: map[string]bool{},
 		covered: map[cellKey]uint64{},
 		retired: map[string]retiredMark{},
+		ended:   map[string]ending{},
 	}
+}
+
+const mostEnded = 1 << 18
+
+type ending struct {
+	epoch   uint64
+	inOrder bool
+}
+
+func (l *Ledger) endInOrder(key cellKey) { l.end(key, true) }
+
+func (l *Ledger) cutOff(key cellKey) { l.end(key, false) }
+
+func (l *Ledger) end(key cellKey, inOrder bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, known := l.ended[key.cell]; !known && len(l.ended) >= mostEnded {
+		for cell, at := range l.ended {
+			if at.inOrder {
+				delete(l.ended, cell)
+				break
+			}
+		}
+	}
+	l.ended[key.cell] = ending{key.epoch, inOrder}
+}
+
+func (l *Ledger) endedInOrder(cell string, epoch uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.ended[cell] == ending{epoch, true}
 }
 
 type tail struct {
@@ -48,6 +88,8 @@ type tail struct {
 func (t *tail) inBucket() bool {
 	return t.durableTXID.Load() >= max(t.acked, t.shippedTXID.Load())
 }
+
+const everySave = math.MaxInt64
 
 func (r *Replicator) take(key cellKey) *cell {
 	r.cellsMu.Lock()
@@ -62,15 +104,28 @@ func (r *Replicator) take(key cellKey) *cell {
 
 func (r *Replicator) recordTail(c *cell) {
 	acked := max(c.shippedTXID.Load(), c.durableTXID.Load())
+	r.ledger.mu.Lock()
+	defer r.ledger.mu.Unlock()
+	if covered := c.percellCoverage(); covered > 0 {
+		r.ledger.covered[c.key] = max(r.ledger.covered[c.key], covered)
+	}
+	if r.ledger.isGone(c.key.cell) {
+		raise(&c.durableTXID, everySave)
+		return
+	}
 	if acked <= c.percellCoverage() {
 		return
 	}
-	r.ledger.mu.Lock()
-	defer r.ledger.mu.Unlock()
-	epochs := r.ledger.tails[c.key.cell]
+	room := place.Room(c.key.cell)
+	places := r.ledger.tails[room]
+	if places == nil {
+		places = map[string]map[uint64]*tail{}
+		r.ledger.tails[room] = places
+	}
+	epochs := places[c.key.cell]
 	if epochs == nil {
 		epochs = map[uint64]*tail{}
-		r.ledger.tails[c.key.cell] = epochs
+		places[c.key.cell] = epochs
 	}
 	if known := epochs[c.key.epoch]; known != nil {
 		acked = max(acked, known.acked)
@@ -78,10 +133,16 @@ func (r *Replicator) recordTail(c *cell) {
 	epochs[c.key.epoch] = &tail{acked, c.proofs}
 }
 
-func (l *Ledger) tailsOf(cell string) map[uint64]*tail {
+func (l *Ledger) tailsBelow(stream string) map[string]map[uint64]*tail {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return maps.Clone(l.tails[cell])
+	below := map[string]map[uint64]*tail{}
+	for name, epochs := range l.tails[place.Room(stream)] {
+		if (name == stream || place.IsBelow(name, stream)) && !l.isGone(name) {
+			below[name] = maps.Clone(epochs)
+		}
+	}
+	return below
 }
 
 func (l *Ledger) creditFolded(folded map[uint64]*tail) {
@@ -93,34 +154,62 @@ func (l *Ledger) creditFolded(folded map[uint64]*tail) {
 func (l *Ledger) HasTail(stream string, epoch uint64) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_, held := l.tails[stream][epoch]
+	_, held := l.tails[place.Room(stream)][stream][epoch]
 	return held
+}
+
+func (l *Ledger) Unproved(stream string, epoch uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.ended[stream] == ending{epoch, false} && !l.isGone(stream) || l.hasTailBelow(stream)
+}
+
+func (l *Ledger) HasTailBelow(room string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.hasTailBelow(room)
+}
+
+func (l *Ledger) hasTailBelow(room string) bool {
+	for name := range l.tails[place.Room(room)] {
+		if (name == room || place.IsBelow(name, room)) && !l.isGone(name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *Ledger) dropTails(cell string, folded map[uint64]*tail) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	epochs := l.tails[place.Room(cell)][cell]
 	for epoch, tail := range folded {
-		if l.tails[cell][epoch] == tail {
-			delete(l.tails[cell], epoch)
+		if epochs[epoch] == tail {
+			delete(epochs, epoch)
 		}
 	}
-	if len(l.tails[cell]) == 0 {
-		delete(l.tails, cell)
+	if len(epochs) == 0 {
+		l.forgetPlace(cell)
+	}
+}
+
+func (l *Ledger) forgetPlace(name string) {
+	room := place.Room(name)
+	delete(l.tails[room], name)
+	if len(l.tails[room]) == 0 {
+		delete(l.tails, room)
 	}
 }
 
 func (l *Ledger) forgetDeleted(stream string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for name, epochs := range l.tails {
-		if name != stream && !strings.HasPrefix(name, stream+"/") {
+	for name, epochs := range l.tails[place.Room(stream)] {
+		if name != stream && !place.IsBelow(name, stream) {
 			continue
 		}
 		for _, tail := range epochs {
-			raise(&tail.durableTXID, max(tail.acked, tail.shippedTXID.Load()))
+			raise(&tail.durableTXID, everySave)
 		}
-		delete(l.tails, name)
+		l.forgetPlace(name)
 	}
 }
 
@@ -147,10 +236,12 @@ func (r *Replicator) AllFragmentRowsTiered() bool {
 	}
 	r.ledger.mu.Lock()
 	defer r.ledger.mu.Unlock()
-	for _, epochs := range r.ledger.tails {
-		for _, tail := range epochs {
-			if !tail.inBucket() {
-				return false
+	for _, places := range r.ledger.tails {
+		for _, epochs := range places {
+			for _, tail := range epochs {
+				if !tail.inBucket() {
+					return false
+				}
 			}
 		}
 	}

@@ -1,16 +1,19 @@
 package cellcmd
 
 import (
+	"context"
 	"strconv"
 	"strings"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/cli/common"
 	"github.com/Cell-Objects/mitosis-go/go/internal/explorer"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/cellscope"
 )
 
 type listOptions struct {
-	fleet  common.FleetFlags
+	fleet  common.AppFlags
 	bounds common.Bounds
 	class  *string
 	json   bool
@@ -21,6 +24,13 @@ func (o listOptions) prefix() string {
 		return "cells/" + *o.class + ":"
 	}
 	return "cells/"
+}
+
+func (o listOptions) checkApp(ctx context.Context, store *bucket.Store) error {
+	if o.fleet.App == (scope.App{}) {
+		return nil
+	}
+	return common.CheckApp(ctx, store, o.fleet.App)
 }
 
 func (o listOptions) format() common.Format {
@@ -78,7 +88,7 @@ func parseListing(args []string, command string) (options listOptions, help bool
 	if err := options.bounds.Validate(); err != nil {
 		return listOptions{}, false, err
 	}
-	if class := options.class; class != nil && (strings.Contains(*class, ":") || !cellscope.ValidCellScope(*class)) {
+	if class := options.class; class != nil && !cellscope.ValidClass(*class) {
 		return listOptions{}, false, common.Usagef(
 			"a cell class must use ASCII letters, digits, and `_ - . $`, not %s", common.DebugString(*class))
 	}
@@ -118,14 +128,13 @@ func parseGC(args []string) (options gcOptions, help bool, err error) {
 }
 
 type showOptions struct {
-	fleet    common.FleetFlags
+	fleet    common.AppFlags
 	question explorer.Question
 	json     bool
 }
 
 type classesOptions struct {
-	fleet common.FleetFlags
-	app   string
+	fleet common.AppFlags
 	json  bool
 }
 
@@ -134,7 +143,7 @@ func (o classesOptions) format() common.Format { return listOptions{json: o.json
 
 func parseShow(args []string) (options showOptions, help bool, err error) {
 	q := &options.question
-	texts := map[string]*string{"--table": &q.Table, "--after": &q.After, "--script": &q.Script, "--app": &q.App}
+	texts := map[string]*string{"--table": &q.Table, "--after": &q.After, "--script": &q.Script}
 	words, help, err := parseWords(args, "show", &options.fleet, &options.json, texts)
 	switch {
 	case help || err != nil:
@@ -147,7 +156,7 @@ func parseShow(args []string) (options showOptions, help bool, err error) {
 }
 
 func parseClasses(args []string) (options classesOptions, help bool, err error) {
-	words, help, err := parseWords(args, "classes", &options.fleet, &options.json, map[string]*string{"--app": &options.app})
+	words, help, err := parseWords(args, "classes", &options.fleet, &options.json, nil)
 	switch {
 	case help || err != nil:
 		return classesOptions{}, help, err
@@ -157,7 +166,7 @@ func parseClasses(args []string) (options classesOptions, help bool, err error) 
 	return options, false, nil
 }
 
-func parseWords(args []string, command string, fleet *common.FleetFlags, json *bool, texts map[string]*string) (words []string, help bool, err error) {
+func parseWords(args []string, command string, fleet *common.AppFlags, json *bool, texts map[string]*string) (words []string, help bool, err error) {
 	value := valueOf(&args)
 	for len(args) > 0 {
 		arg := args[0]
@@ -204,6 +213,9 @@ USAGE:
 The listing is bounded by default, because a fleet can hold far more cells
 than an operator wants to read and each request returns at most ` + strconv.Itoa(common.MaxPage) + `
 children. A bounded answer reports on stderr that more cells exist.
+
+It has the cells of every application, and behind each cell of a shared node
+the application that it belongs to. With --app it has only that one's.
 
 OPTIONS:
 ` + common.FleetHelp + `
@@ -262,7 +274,6 @@ OPTIONS:
                       for the key-value entries and a table WITHOUT ROWID
   --after MARK        Go on where an earlier answer stopped
   --script NAME       The script whose class it is; the live version's unless set
-  --app ID            The app whose class it is, on nodes with dedicated apps
 ` + common.FleetHelp + `
   --json              Print one JSON object, with longer values than the text has
   -h, --help          Show this help
@@ -276,7 +287,6 @@ USAGE:
   cellobjects cell classes --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
 
 OPTIONS:
-  --app ID            The app, on nodes with dedicated apps
 ` + common.FleetHelp + `
   --json              Print one JSON object for each class
   -h, --help          Show this help`

@@ -1,6 +1,6 @@
 package wire
 
-const ProtocolVersion uint32 = 22
+const ProtocolVersion uint32 = 25
 
 func NotAdmitted(kind ErrorKind) bool {
 	switch kind {

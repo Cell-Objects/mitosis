@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/Cell-Objects/mitosis-go/go/internal/egress/dial"
 	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 	policyline "github.com/Cell-Objects/mitosis-go/go/internal/policy/line"
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
@@ -22,7 +23,7 @@ func roundTrip(transport http.RoundTripper, request *http.Request) (*http.Respon
 
 func traceRefused(ctx context.Context, h *hop, err error) {
 	if trace.Egress.On() {
-		trace.Egress.Event(ctx, "egress.fetch.refused", slog.String("url", shownURL(h.url)), slog.Int("hop", len(h.previous)),
+		trace.Egress.Event(ctx, "egress.fetch.refused", slog.String("url", trace.Called(h.url)), slog.Int("hop", len(h.previous)),
 			trace.Err(err))
 	}
 }
@@ -43,10 +44,12 @@ func traceRedirect(ctx context.Context, h *hop, response *http.Response, again b
 	attrs := []slog.Attr{slog.Int("status", response.StatusCode), trace.Outcome(decision), slog.String("why", h.why),
 		slog.Int("hop", len(h.previous))}
 	if locations := response.Header.Values("Location"); len(locations) > 0 {
-		attrs = append(attrs, slog.String("location", locations[0]))
+		if to, err := dial.ParseURL(locations[0]); err == nil {
+			attrs = append(attrs, slog.String("location", trace.Called(h.url.ResolveReference(to))))
+		}
 	}
 	if again {
-		attrs = append(attrs, slog.String("next", shownURL(h.url)), slog.String("method", h.method))
+		attrs = append(attrs, slog.String("next", trace.Called(h.url)), slog.String("method", h.method))
 	}
 	trace.Egress.Event(ctx, "egress.fetch.redirect", append(attrs, trace.Err(err))...)
 }
@@ -56,9 +59,7 @@ func traceProxy(r *http.Request, lookup func(*url.URL) (*url.URL, error)) (*url.
 	if trace.Egress.On() {
 		shown := "direct"
 		if proxy != nil {
-			p := *proxy
-			p.User = nil
-			shown = p.String()
+			shown = proxy.String()
 		}
 		trace.Egress.Event(r.Context(), "egress.fetch.proxy", slog.String("host", r.URL.Host), slog.String("proxy", shown), trace.Err(err))
 	}

@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/arith"
@@ -59,7 +60,7 @@ func (a *Actor) proofsLost(engine string) {
 	}
 }
 
-func (a *Actor) proveCommitted(ctx context.Context, why, cell string, epoch uint64, lost context.Context) {
+func (a *Actor) proveCommitted(ctx context.Context, why, cell string, epoch uint64, lost context.Context) (runLost bool) {
 	replica, env := a.opts.Replica, a.opts.Env
 	limit := arith.SatAddU64(env.MonoMs(), a.opts.OperationDeadlineMs)
 	for attempt := 1; lost.Err() == nil; attempt++ {
@@ -69,7 +70,10 @@ func (a *Actor) proveCommitted(ctx context.Context, why, cell string, epoch uint
 				slog.Int("attempt", attempt), slog.Bool("engine_lost", lost.Err() != nil), trace.Err(err), trace.Outcome(outcome(err)))
 		}
 		if err == nil || lost.Err() != nil {
-			return
+			return false
+		}
+		if errors.Is(err, ErrStopLostItsProof) {
+			return true
 		}
 		switch {
 		case attempt == 1:
@@ -81,7 +85,8 @@ func (a *Actor) proveCommitted(ctx context.Context, why, cell string, epoch uint
 				"event", "restart_proof_not_landing", "why", why, "cell", cell, "epoch", epoch, logline.Error(err))
 		}
 		if env.Sleep(ctx, releaseRetryMs) != nil {
-			return
+			return false
 		}
 	}
+	return false
 }

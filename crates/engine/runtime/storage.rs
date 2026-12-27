@@ -5,15 +5,18 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use crate::host_channels::AskedSave; // SHIELD
+use crate::host_channels::OpenedFacet; // SHIELD
 use anyhow::Context as _;
 use cellobjects_ltx::SavePosition; // SHIELD
 use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::ops::Bound;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex}; // SHIELD
 
 pub(crate) fn alarm_snapshot(
     scope: &str,
@@ -24,15 +27,25 @@ pub(crate) fn alarm_snapshot(
             .filter(|cell| cell.replicated_wake) // SHIELD
             .map(|cell| cell.epoch) // SHIELD
     }); // SHIELD
-    let Some(epoch) = replicated else { // SHIELD
-        return Ok(cellobjects_engine_logic::wake::AlarmSnapshot::without_wake( // SHIELD
+    let alarm = match replicated { // SHIELD
+        None => cellobjects_engine_logic::wake::AlarmSnapshot::without_wake( // SHIELD
             alarm_state(scope)?.map(|(at_ms, _)| at_ms), // SHIELD
-        ));
-    };
-    with_open(scope, |cell| { // SHIELD
-        committed_alarm(&cell.connection, scope, epoch, cell.position()) // SHIELD
+        ), // SHIELD
+        Some(epoch) => with_open(scope, |cell| { // SHIELD
+            committed_alarm(&cell.connection, scope, epoch, cell.position()) // SHIELD
+        }) // SHIELD
+        .context("alarm snapshot has no open cell")??, // SHIELD
+    }; // SHIELD
+    Ok(match alarm.at_ms().and_then(|_| refused_alarm(scope)) { // SHIELD
+        Some(refused) => alarm.at(Some(refused.again_ms)), // SHIELD
+        None => alarm, // SHIELD
     }) // SHIELD
-    .context("alarm snapshot has no open cell")? // SHIELD
+} // SHIELD
+
+fn refused_alarm(scope: &str) -> Option<RefusedAlarm> { // SHIELD
+    let refused = with_open(scope, |cell| cell.refused_alarm).flatten()?; // SHIELD
+    let (_, generation) = alarm_state(scope).ok().flatten()?; // SHIELD
+    (refused.generation == Some(generation)).then_some(refused) // SHIELD
 } // SHIELD
 
 fn committed_alarm( // SHIELD
@@ -69,21 +82,69 @@ fn committed_alarm( // SHIELD
 
 #[derive(Default)]
 pub struct Cells {
-    dbs: RefCell<HashMap<String, OpenCell>>,
+    moving: RefCell<Moving>, // SHIELD
     active_alarms: RefCell<HashMap<String, ActiveAlarm>>,
-    alarm_moves: RefCell<HashMap<String, cellobjects_engine_logic::wake::AlarmSnapshot>>, // SHIELD
-    alarm_dirty: RefCell<HashSet<String>>,
-    alarm_deferred: RefCell<HashMap<String, Vec<Option<crate::engine_api::RequestId>>>>, // SHIELD
     sync_list_cursors: RefCell<HashMap<u64, SyncListCursor>>,
     sql_cursors: RefCell<HashMap<u64, SqlCursor>>,
     sql_statement_caches: RefCell<HashMap<String, SqlStatementCache>>,
-    sql_critical_errors: RefCell<HashMap<String, String>>,
     isolate: std::cell::OnceCell<crate::js::IsolateTurns>, // SHIELD
     turn: std::cell::Cell<u64>, // SHIELD
 }
 
+#[derive(Default)]
+pub(crate) struct Moving { // SHIELD
+    dbs: RefCell<HashMap<String, OpenCell>>,
+    alarm_moves: RefCell<HashMap<String, cellobjects_engine_logic::wake::AlarmSnapshot>>, // SHIELD
+    alarm_dirty: RefCell<HashSet<String>>,
+    alarm_deferred: RefCell<HashMap<String, Vec<Option<crate::engine_api::RequestId>>>>, // SHIELD
+    sql_critical_errors: RefCell<HashMap<String, String>>,
+}
+
+static OPEN_FILES: LazyLock<Mutex<HashMap<PathBuf, Vec<String>>>> = LazyLock::new(Mutex::default); // SHIELD
+
+pub(crate) struct OpenFile { // SHIELD
+    path: PathBuf,
+    pub(crate) place: String, // SHIELD
+} // SHIELD
+
+impl OpenFile { // SHIELD
+    fn of_room(path: &str, scope: &str) -> Self { // SHIELD
+        let (path, place) = (PathBuf::from(path), scope.to_string()); // SHIELD
+        let mut files = OPEN_FILES.lock().unwrap(); // SHIELD
+        files.entry(path.clone()).or_default().push(place.clone()); // SHIELD
+        Self { path, place } // SHIELD
+    } // SHIELD
+
+    pub(crate) fn of_facet(named: OpenedFacet, place: String) -> anyhow::Result<Self> { // SHIELD
+        let OpenedFacet { place: named, path } = named; // SHIELD
+        anyhow::ensure!(!path.as_os_str().is_empty(), "the node named no file"); // SHIELD
+        anyhow::ensure!(named == place, "the node named another place"); // SHIELD
+        let mut files = OPEN_FILES.lock().unwrap(); // SHIELD
+        let taken = files.get(&path).is_some_and(|places| places.iter().any(|other| *other != place)); // SHIELD
+        anyhow::ensure!(!taken, "the node named the file of another database"); // SHIELD
+        files.entry(path.clone()).or_default().push(place.clone()); // SHIELD
+        Ok(Self { path, place }) // SHIELD
+    } // SHIELD
+} // SHIELD
+
+impl Drop for OpenFile { // SHIELD
+    fn drop(&mut self) {
+        let mut files = OPEN_FILES.lock().unwrap(); // SHIELD
+        let Some(places) = files.get_mut(&self.path) else { // SHIELD
+            return; // SHIELD
+        }; // SHIELD
+        if let Some(at) = places.iter().position(|place| *place == self.place) { // SHIELD
+            places.swap_remove(at); // SHIELD
+        } // SHIELD
+        if places.is_empty() { // SHIELD
+            files.remove(&self.path); // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
+
 struct OpenCell {
     connection: Connection,
+    _file: OpenFile, // SHIELD
     epoch: u64,
     replicated_wake: bool,
     backing: StorageBacking,
@@ -91,6 +152,34 @@ struct OpenCell {
     committed: std::sync::Arc<std::sync::atomic::AtomicBool>, // SHIELD
     published_position: Option<u64>,
     synchronous: (u32, u64), // SHIELD
+    queued: QueuedWrites, // SHIELD
+    after: Vec<AfterWrites>, // SHIELD
+    refused_alarm: Option<RefusedAlarm>, // SHIELD
+}
+
+#[derive(Clone, Copy)]
+struct RefusedAlarm { // SHIELD
+    generation: Option<i64>,
+    times: i64,
+    again_ms: i64, // SHIELD
+} // SHIELD
+
+pub type QueuedWrite = (String, Option<Vec<u8>>); // SHIELD
+
+type AfterWrites = Box<dyn FnOnce() + Send>; // SHIELD
+
+type QueuedWrites = BTreeMap<String, Option<Vec<u8>>>; // SHIELD
+
+fn queued_between<'a>( // SHIELD
+    writes: &'a QueuedWrites, // SHIELD
+    lower: &Bound<String>, // SHIELD
+    end: Option<&str>,
+) -> std::collections::btree_map::Range<'a, String, Option<Vec<u8>>> { // SHIELD
+    let lower = lower.as_ref().map(String::as_str); // SHIELD
+    match (lower, end) { // SHIELD
+        (Bound::Included(first) | Bound::Excluded(first), Some(end)) if end <= first => Default::default(), // SHIELD
+        (_, end) => writes.range::<str, _>((lower, end.map_or(Bound::Unbounded, Bound::Excluded))), // SHIELD
+    } // SHIELD
 } // SHIELD
 
 impl OpenCell { // SHIELD
@@ -99,60 +188,84 @@ impl OpenCell { // SHIELD
         if running > 0 && (turn_is_over || cells(|cells| cells.turn.get()) != turn) { // SHIELD
             return true; // SHIELD
         } // SHIELD
+        if turn_is_over && !self.queued.is_empty() { // SHIELD
+            return true; // SHIELD
+        } // SHIELD
         running == 0 && !self.connection.is_autocommit() && !crate::js::transaction_runs(scope) // SHIELD
     } // SHIELD
 
     fn ensure_whole(&self, scope: &str) -> anyhow::Result<()> { // SHIELD
         if self.torn(scope, false) { // SHIELD
-            reset(self.object(scope)); // SHIELD
+            reset(scope, TORN); // SHIELD
             anyhow::bail!("{TORN}"); // SHIELD
         } // SHIELD
         Ok(()) // SHIELD
     } // SHIELD
-
-    fn object<'a>(&'a self, scope: &'a str) -> &'a str { // SHIELD
-        match &self.backing { // SHIELD
-            StorageBacking::File { .. } => scope, // SHIELD
-            StorageBacking::Embedded { root_scope, .. } => root_scope, // SHIELD
-        } // SHIELD
-    } // SHIELD
 } // SHIELD
 
-fn reset(object: &str) { // SHIELD
+fn reset(object: &str, why: &str) { // SHIELD
     cells(|cells| { // SHIELD
         if let Some(isolate) = cells.isolate.get() { // SHIELD
-            isolate.reset(object, TORN); // SHIELD
+            isolate.reset(object, why); // SHIELD
         } // SHIELD
     }); // SHIELD
 } // SHIELD
 
 pub(crate) const TORN: &str = "the Durable Object was reset: its code was stopped in the middle of a transaction"; // SHIELD
 
+fn reset_unsaved(scope: &str, error: &str) { // SHIELD
+    if warning_due("not saved", scope, crate::asyncrt::mono_us()) { // SHIELD
+        tracing::error!(event = "object_not_saved", cell = %scope, %error, "{NOT_SAVED}"); // SHIELD
+    } // SHIELD
+    reset(scope, &format!("{NOT_SAVED}: {error}")); // SHIELD
+} // SHIELD
+
+const NOT_SAVED: &str = "the Durable Object was reset: its database did not save what it wrote"; // SHIELD
+
 enum StorageBacking {
     File {
-        path: String,
         root_scope: String,
         facet_path: Vec<String>,
     },
     Embedded {
         stream: String,
-        root_path: String,
+        saved_before: u64, // SHIELD
         root_scope: String,
         facet_path: Vec<String>,
         opening: u64,
-        root_position: u64,
-        root_observed: Option<u64>,
+        heard: Arc<Heard>, // SHIELD
     },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RootSaves { // SHIELD
+    pub position: u64,
+    pub observed: Option<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct Heard(Mutex<RootSaves>); // SHIELD
+
+impl Heard { // SHIELD
+    pub fn hear(&self, saves: RootSaves) { // SHIELD
+        let mut heard = self.0.lock().expect("heard saves lock poisoned"); // SHIELD
+        heard.position = heard.position.max(saves.position); // SHIELD
+        heard.observed = heard.observed.max(saves.observed); // SHIELD
+    } // SHIELD
+
+    pub fn saves(&self) -> RootSaves { // SHIELD
+        *self.0.lock().expect("heard saves lock poisoned") // SHIELD
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct StorageIdentity {
-    pub root_path: String,
     pub root_scope: String,
+    pub place: String, // SHIELD
     pub facet_path: Vec<String>,
     pub epoch: u64,
-    pub root_position: u64,
-    pub root_observed: Option<u64>,
+    pub root_saves: RootSaves, // SHIELD
+    pub heard: Option<Arc<Heard>>, // SHIELD
 }
 
 #[derive(Clone)]
@@ -160,14 +273,15 @@ pub(crate) struct RootGate {
     pub cell: String,
     pub stream: String,
     pub epoch: u64,
-    pub position: u64,
-    pub observed: Option<u64>,
-}
+    pub heard: Arc<Heard>, // SHIELD
+} // SHIELD
 
 const KV_GET_SQL: &str = "SELECT v FROM _cf_KV WHERE scope=?1 AND k=?2";
 const KV_PUT_SQL: &str = "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
      ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v";
 const KV_DELETE_SQL: &str = "DELETE FROM _cf_KV WHERE scope=?1 AND k=?2";
+
+const ROW_LIMIT: i32 = 2_200_000; // SHIELD
 
 unsafe impl Send for Cells {}
 
@@ -199,17 +313,17 @@ impl Drop for Installed {
 }
 
 pub(crate) fn end_torn() { // SHIELD
-    let torn: Vec<(String, String)> = dbs(|cells| { // SHIELD
+    let torn: Vec<String> = dbs(|cells| { // SHIELD
         let cells = cells.borrow(); // SHIELD
         let torn = cells.iter().filter(|(scope, cell)| cell.torn(scope, true)); // SHIELD
-        torn.map(|(scope, cell)| (scope.clone(), cell.object(scope).to_string())).collect() // SHIELD
+        torn.map(|(scope, _)| scope.clone()).collect() // SHIELD
     }); // SHIELD
-    for (scope, object) in torn { // SHIELD
-        tracing::error!(event = "object_torn", cell = %object, %scope, "{TORN}"); // SHIELD
+    for scope in torn { // SHIELD
+        tracing::error!(event = "object_torn", cell = %scope, "{TORN}"); // SHIELD
         if let Err(error) = rollback_left_open(&scope) { // SHIELD
             tracing::error!(event = "torn_not_rolled_back", %scope, error = %format!("{error:#}")); // SHIELD
         } // SHIELD
-        reset(&object); // SHIELD
+        reset(&scope, TORN); // SHIELD
     } // SHIELD
 } // SHIELD
 
@@ -224,6 +338,9 @@ pub(crate) fn transaction_sync(scope: &str, begins: bool) { // SHIELD
             }; // SHIELD
         } // SHIELD
     }); // SHIELD
+    if !begins { // SHIELD
+        writes_are_committed(scope); // SHIELD
+    } // SHIELD
 } // SHIELD
 
 fn report_unasked_saves() { // SHIELD
@@ -240,7 +357,7 @@ fn cells<T>(f: impl FnOnce(&Cells) -> T) -> T {
 }
 
 fn dbs<T>(f: impl FnOnce(&RefCell<HashMap<String, OpenCell>>) -> T) -> T {
-    cells(|c| f(&c.dbs))
+    cells(|c| f(&c.moving.borrow().dbs)) // SHIELD
 }
 
 fn active_alarms<T>(f: impl FnOnce(&RefCell<HashMap<String, ActiveAlarm>>) -> T) -> T {
@@ -250,17 +367,17 @@ fn active_alarms<T>(f: impl FnOnce(&RefCell<HashMap<String, ActiveAlarm>>) -> T)
 fn alarm_moves<T>(
     f: impl FnOnce(&RefCell<HashMap<String, cellobjects_engine_logic::wake::AlarmSnapshot>>) -> T, // SHIELD
 ) -> T {
-    cells(|c| f(&c.alarm_moves))
+    cells(|c| f(&c.moving.borrow().alarm_moves)) // SHIELD
 }
 
 fn alarm_dirty<T>(f: impl FnOnce(&RefCell<HashSet<String>>) -> T) -> T {
-    cells(|c| f(&c.alarm_dirty))
-}
+    cells(|c| f(&c.moving.borrow().alarm_dirty)) // SHIELD
+} // SHIELD
 
 fn alarm_deferred<T>( // SHIELD
     f: impl FnOnce(&mut HashMap<String, Vec<Option<crate::engine_api::RequestId>>>) -> T, // SHIELD
 ) -> T {
-    cells(|c| f(&mut c.alarm_deferred.borrow_mut())) // SHIELD
+    cells(|c| f(&mut c.moving.borrow().alarm_deferred.borrow_mut())) // SHIELD
 }
 
 fn sync_list_cursors<T>(f: impl FnOnce(&RefCell<HashMap<u64, SyncListCursor>>) -> T) -> T {
@@ -276,7 +393,7 @@ fn sql_statement_caches<T>(f: impl FnOnce(&RefCell<HashMap<String, SqlStatementC
 }
 
 fn sql_critical_errors<T>(f: impl FnOnce(&RefCell<HashMap<String, String>>) -> T) -> T {
-    cells(|c| f(&c.sql_critical_errors))
+    cells(|c| f(&c.moving.borrow().sql_critical_errors)) // SHIELD
 }
 
 const SQL_STATEMENT_CACHE_MAX_SIZE: usize = 128 * 1024;
@@ -302,7 +419,11 @@ struct SqlCursor {
     statement: *mut rusqlite::ffi::sqlite3_stmt,
     changes_before: u64,
     cache_query: Option<Arc<str>>,
-}
+    ahead: std::vec::IntoIter<Vec<SqlValue>>, // SHIELD
+    ended: Option<u64>, // SHIELD
+} // SHIELD
+
+const READ_AHEAD_BYTES: usize = 1024 * 1024; // SHIELD
 
 #[derive(Default)]
 struct SqlStatementCache {
@@ -383,12 +504,6 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
          (scope TEXT PRIMARY KEY, actor_name TEXT)",
         [],
     )?;
-    c.execute(
-        "CREATE TABLE IF NOT EXISTS _cf_FACETS \
-         (scope TEXT NOT NULL, path TEXT NOT NULL, image BLOB NOT NULL, \
-          PRIMARY KEY(scope,path)) WITHOUT ROWID",
-        [],
-    )?;
     let alarm_columns = {
         let mut statement = c.prepare("PRAGMA table_info(_cf_ALARM)")?;
         let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
@@ -412,6 +527,15 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
 
 thread_local! {
     static USER_SQL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DEFINES: std::cell::Cell<Defines> = const { std::cell::Cell::new(Defines::Nothing) }; // SHIELD
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Defines { // SHIELD
+    Nothing, // SHIELD
+    New, // SHIELD
+    Changed, // SHIELD
+    Refused, // SHIELD
 }
 
 fn as_user_sql<T>(callback: impl FnOnce() -> T) -> T {
@@ -427,6 +551,135 @@ fn is_reserved_sql_name(name: &str) -> bool {
             .get(..4)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_cf_"))
             || cellobjects_ltx::db::is_control_table(name))
+}
+
+struct SqlTokens<'a>(&'a [u8]); // SHIELD
+
+#[derive(PartialEq)] // SHIELD
+enum SqlToken { // SHIELD
+    Word(String), // SHIELD
+    Quoted(String), // SHIELD
+    Sign(u8), // SHIELD
+} // SHIELD
+
+impl Iterator for SqlTokens<'_> { // SHIELD
+    type Item = SqlToken; // SHIELD
+
+    fn next(&mut self) -> Option<SqlToken> { // SHIELD
+        loop { // SHIELD
+            let nothing = match self.0 { // SHIELD
+                [b' ' | b'\t'..=b'\r', ..] => 1, // SHIELD
+                [0xEF, 0xBB, 0xBF, ..] => 3, // SHIELD
+                [b'-', b'-', comment @ ..] => { // SHIELD
+                    let end = comment.iter().position(|byte| *byte == b'\n'); // SHIELD
+                    end.map_or(self.0.len(), |end| end + 2) // SHIELD
+                } // SHIELD
+                [b'/', b'*', comment @ ..] => { // SHIELD
+                    let end = comment.windows(2).position(|end| end == b"*/"); // SHIELD
+                    end.map_or(self.0.len(), |end| end + 4) // SHIELD
+                } // SHIELD
+                _ => break, // SHIELD
+            }; // SHIELD
+            self.0 = &self.0[nothing..]; // SHIELD
+        } // SHIELD
+        let (&first, mut rest) = self.0.split_first()?; // SHIELD
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned(); // SHIELD
+        let quote = match first { // SHIELD
+            b'\'' | b'"' | b'`' => first, // SHIELD
+            b'[' => b']', // SHIELD
+            _ => { // SHIELD
+                let in_a_word = |byte: &&u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..); // SHIELD
+                let length = self.0.iter().take_while(in_a_word).count(); // SHIELD
+                let (word, after) = self.0.split_at(length.max(1)); // SHIELD
+                self.0 = after; // SHIELD
+                return Some(if length == 0 { SqlToken::Sign(first) } else { SqlToken::Word(text(word)) }); // SHIELD
+            } // SHIELD
+        }; // SHIELD
+        let mut quoted = Vec::new(); // SHIELD
+        loop {
+            let end = rest.iter().position(|byte| *byte == quote)?; // SHIELD
+            quoted.extend(&rest[..end]); // SHIELD
+            rest = &rest[end + 1..]; // SHIELD
+            if quote == b']' || rest.first() != Some(&quote) { // SHIELD
+                break; // SHIELD
+            } // SHIELD
+            quoted.push(quote); // SHIELD
+            rest = &rest[1..]; // SHIELD
+        } // SHIELD
+        self.0 = rest; // SHIELD
+        Some(SqlToken::Quoted(text(&quoted))) // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn take_word(tokens: &mut std::iter::Peekable<impl Iterator<Item = SqlToken>>, wanted: &str) -> bool { // SHIELD
+    let is_it = |token: &SqlToken| matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case(wanted)); // SHIELD
+    tokens.next_if(is_it).is_some() // SHIELD
+} // SHIELD
+
+fn renames_to_reserved_name(sql: &[u8]) -> bool { // SHIELD
+    let empty = |token: &SqlToken| *token == SqlToken::Sign(b';'); // SHIELD
+    let mut tokens = SqlTokens(sql).skip_while(empty).peekable(); // SHIELD
+    if take_word(&mut tokens, "EXPLAIN") && take_word(&mut tokens, "QUERY") { // SHIELD
+        take_word(&mut tokens, "PLAN"); // SHIELD
+    } // SHIELD
+    if !(take_word(&mut tokens, "ALTER") && take_word(&mut tokens, "TABLE")) { // SHIELD
+        return true; // SHIELD
+    } // SHIELD
+    tokens.next(); // SHIELD
+    if tokens.next_if_eq(&SqlToken::Sign(b'.')).is_some() { // SHIELD
+        tokens.next(); // SHIELD
+    } // SHIELD
+    if ["ADD", "DROP", "ALTER"].iter().any(|word| take_word(&mut tokens, word)) { // SHIELD
+        return false;
+    }
+    if !take_word(&mut tokens, "RENAME") { // SHIELD
+        return true; // SHIELD
+    } // SHIELD
+    let names_the_table = take_word(&mut tokens, "TO"); // SHIELD
+    if !names_the_table { // SHIELD
+        take_word(&mut tokens, "COLUMN"); // SHIELD
+    } // SHIELD
+    match tokens.next() { // SHIELD
+        Some(SqlToken::Word(name) | SqlToken::Quoted(name)) if names_the_table => { // SHIELD
+            name.eq_ignore_ascii_case("_cf") || is_reserved_sql_name(&name) // SHIELD
+        } // SHIELD
+        Some(SqlToken::Word(_) | SqlToken::Quoted(_)) => !take_word(&mut tokens, "TO"), // SHIELD
+        _ => true, // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn refers_to_reserved_table(sql: &[u8]) -> bool { // SHIELD
+    let mut tokens = SqlTokens(sql).peekable(); // SHIELD
+    while let Some(token) = tokens.next() { // SHIELD
+        let refers = matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("REFERENCES")); // SHIELD
+        if refers && matches!(tokens.peek(), Some(SqlToken::Word(name) | SqlToken::Quoted(name)) if is_reserved_sql_name(name)) { // SHIELD
+            return true; // SHIELD
+        } // SHIELD
+    } // SHIELD
+    false // SHIELD
+} // SHIELD
+
+unsafe fn prepare_user_sql( // SHIELD
+    database: *mut rusqlite::ffi::sqlite3,
+    source: *const std::ffi::c_char, // SHIELD
+    statement: &mut *mut rusqlite::ffi::sqlite3_stmt, // SHIELD
+    tail: &mut *const std::ffi::c_char, // SHIELD
+) -> std::ffi::c_int { // SHIELD
+    DEFINES.set(Defines::Nothing); // SHIELD
+    let prepared = rusqlite::ffi::sqlite3_prepare_v2(database, source, -1, statement, tail); // SHIELD
+    if prepared != rusqlite::ffi::SQLITE_OK || DEFINES.get() == Defines::Nothing { // SHIELD
+        return prepared; // SHIELD
+    } // SHIELD
+    let text = std::slice::from_raw_parts(source.cast::<u8>(), tail.offset_from(source) as usize); // SHIELD
+    let renames = DEFINES.get() == Defines::Changed && renames_to_reserved_name(text); // SHIELD
+    if !renames && !refers_to_reserved_table(text) { // SHIELD
+        return prepared; // SHIELD
+    } // SHIELD
+    rusqlite::ffi::sqlite3_finalize(*statement); // SHIELD
+    DEFINES.set(Defines::Refused); // SHIELD
+    let refused = rusqlite::ffi::sqlite3_prepare_v2(database, source, -1, statement, tail); // SHIELD
+    DEFINES.set(Defines::Nothing); // SHIELD
+    refused // SHIELD
 }
 
 fn valid_sql_boolean(value: &str) -> bool {
@@ -475,6 +728,14 @@ fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
         "optimize" => value.is_none_or(valid_sql_i32),
         _ => false,
     }
+}
+
+fn is_refused(defines: Defines) -> bool { // SHIELD
+    let refused = DEFINES.get() == Defines::Refused; // SHIELD
+    if !refused { // SHIELD
+        DEFINES.set(defines); // SHIELD
+    } // SHIELD
+    refused // SHIELD
 }
 
 fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
@@ -548,8 +809,10 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
             trigger_name,
             table_name,
         } => is_reserved_sql_name(trigger_name) || is_reserved_sql_name(table_name),
-        AuthAction::CreateTable { table_name }
-        | AuthAction::CreateTempTable { table_name }
+        AuthAction::CreateTable { table_name } => { // SHIELD
+            is_refused(Defines::New) || is_reserved_sql_name(table_name) // SHIELD
+        } // SHIELD
+        AuthAction::CreateTempTable { table_name }
         | AuthAction::Delete { table_name }
         | AuthAction::DropTable { table_name }
         | AuthAction::DropTempTable { table_name }
@@ -570,7 +833,11 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
         AuthAction::AlterTable {
             database_name,
             table_name,
-        } => is_reserved_sql_name(database_name) || is_reserved_sql_name(table_name),
+        } => {
+            is_refused(Defines::Changed) // SHIELD
+                || is_reserved_sql_name(database_name) // SHIELD
+                || is_reserved_sql_name(table_name) // SHIELD
+        } // SHIELD
         AuthAction::CreateVtable {
             table_name,
             module_name: _,
@@ -596,18 +863,6 @@ fn without_sql_authorizer<T>(connection: &Connection, callback: impl FnOnce() ->
 
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
     let result = callback();
-    connection.authorizer(Some(authorize_sql));
-    result
-}
-
-fn without_sql_authorizer_mut<T>(
-    connection: &mut Connection,
-    callback: impl FnOnce(&mut Connection) -> T,
-) -> T {
-    use rusqlite::hooks::{AuthContext, Authorization};
-
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    let result = callback(connection);
     connection.authorizer(Some(authorize_sql));
     result
 }
@@ -653,43 +908,13 @@ fn register_vec0_extension(connection: &Connection) -> anyhow::Result<()> {
     anyhow::bail!("sqlite-vec initialization failed: {message}")
 }
 
-pub(crate) fn open_at_epoch(
-    scope: &str,
-    path: &str,
-    epoch: u64,
-    replicated_wake: bool,
-    vfs: Option<&str>,
-    sqlite_vec: bool,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(epoch > 0, "a cell activation epoch must be positive");
-    let connection = match vfs {
+fn connect(path: &std::path::Path, vfs: Option<&str>, sqlite_vec: bool) -> anyhow::Result<Connection> { // SHIELD
+    let c = match vfs { // SHIELD
         Some(vfs) => {
             Connection::open_with_flags_and_vfs(path, rusqlite::OpenFlags::default(), vfs)?
         }
         None => Connection::open(path)?,
     };
-    finish_open(
-        scope,
-        connection,
-        epoch,
-        replicated_wake,
-        sqlite_vec,
-        StorageBacking::File {
-            path: path.to_string(),
-            root_scope: scope.to_string(),
-            facet_path: Vec::new(),
-        },
-    )
-}
-
-fn finish_open(
-    scope: &str,
-    c: Connection,
-    epoch: u64,
-    replicated_wake: bool,
-    sqlite_vec: bool,
-    backing: StorageBacking,
-) -> anyhow::Result<()> {
     let result = unsafe {
         rusqlite::ffi::sqlite3_db_config(
             c.handle(),
@@ -706,11 +931,46 @@ fn finish_open(
     if sqlite_vec {
         register_vec0_extension(&c)?;
     }
-    schema(&c)?;
+    Ok(c)
+}
+
+pub(crate) fn open_at_epoch(
+    scope: &str,
+    path: &str,
+    epoch: u64,
+    replicated_wake: bool,
+    vfs: Option<&str>,
+    sqlite_vec: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(epoch > 0, "a cell activation epoch must be positive");
+    let file = OpenFile::of_room(path, scope); // SHIELD
+    let connection = connect(path.as_ref(), vfs, sqlite_vec)?; // SHIELD
+    schema(&connection)?;
+    finish_open(
+        scope,
+        connection,
+        file,
+        epoch,
+        replicated_wake,
+        StorageBacking::File {
+            root_scope: scope.to_string(),
+            facet_path: Vec::new(),
+        },
+    )
+}
+
+fn finish_open(
+    scope: &str,
+    c: Connection,
+    file: OpenFile, // SHIELD
+    epoch: u64,
+    replicated_wake: bool,
+    backing: StorageBacking,
+) -> anyhow::Result<()> {
     unsafe {
         let database = c.handle();
         for (category, limit) in [
-            (rusqlite::ffi::SQLITE_LIMIT_LENGTH, 2_200_000),
+            (rusqlite::ffi::SQLITE_LIMIT_LENGTH, ROW_LIMIT), // SHIELD
             (rusqlite::ffi::SQLITE_LIMIT_SQL_LENGTH, 100_000),
             (rusqlite::ffi::SQLITE_LIMIT_COLUMN, 100),
             (rusqlite::ffi::SQLITE_LIMIT_EXPR_DEPTH, 100),
@@ -745,6 +1005,7 @@ fn finish_open(
             scope.to_string(),
             OpenCell {
                 connection: c,
+                _file: file,
                 epoch,
                 replicated_wake,
                 backing,
@@ -752,23 +1013,34 @@ fn finish_open(
                 committed, // SHIELD
                 published_position: None,
                 synchronous: (0, 0), // SHIELD
-            },
-        )
-    });
+                queued: QueuedWrites::new(), // SHIELD
+                after: Vec::new(), // SHIELD
+                refused_alarm: None, // SHIELD
+            }, // SHIELD
+        ) // SHIELD
+    }); // SHIELD
+    crate::facet_table::sweep_later(scope); // SHIELD
     Ok(())
 }
 
-pub(crate) fn embedded_facets(root: &str) -> Vec<String> {
-    dbs(|d| {
-        d.borrow()
-            .iter()
-            .filter(|(_, cell)| {
-                matches!(&cell.backing, StorageBacking::Embedded { root_scope, .. }
-                    if root_scope == root)
-            })
-            .map(|(scope, _)| scope.clone())
-            .collect()
-    })
+pub(crate) fn hand_over() -> Moving { // SHIELD
+    let scopes: Vec<String> = dbs(|d| d.borrow().keys().cloned().collect()); // SHIELD
+    for scope in &scopes {
+        close_sync_list_cursors(scope);
+        close_sql_cursors(scope);
+        close_sql_statement_cache(scope);
+    }
+    cells(|cells| cells.moving.take()) // SHIELD
+} // SHIELD
+
+pub(crate) fn take_over(mut handed: Moving) -> Vec<String> { // SHIELD
+    let dbs = handed.dbs.get_mut(); // SHIELD
+    for cell in dbs.values_mut() { // SHIELD
+        cell.synchronous = (0, 0); // SHIELD
+    } // SHIELD
+    let scopes = dbs.keys().cloned().collect(); // SHIELD
+    cells(|cells| cells.moving.replace(handed)); // SHIELD
+    scopes // SHIELD
 }
 
 pub fn close(scope: &str) {
@@ -776,6 +1048,7 @@ pub fn close(scope: &str) {
     close_sql_cursors(scope);
     close_sql_statement_cache(scope);
     sql_critical_errors(|errors| errors.borrow_mut().remove(scope));
+    with_open(scope, |cell| matches!(cell.backing, StorageBacking::Embedded { .. }).then(|| cell.position())); // SHIELD
     dbs(|d| d.borrow_mut().remove(scope));
     active_alarms(|alarms| alarms.borrow_mut().remove(scope));
     alarm_moves(|moves| {
@@ -785,9 +1058,13 @@ pub fn close(scope: &str) {
         dirty.borrow_mut().remove(scope);
     });
     alarm_deferred(|deferred| deferred.remove(scope)); // SHIELD
-}
+} // SHIELD
 
-fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
+pub(crate) fn is_open(scope: &str) -> bool { // SHIELD
+    with_open(scope, |_| ()).is_some() // SHIELD
+} // SHIELD
+
+pub(crate) fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> { // SHIELD
     dbs(|d| d.borrow().get(scope).map(|cell| f(&cell.connection)))
 }
 
@@ -795,61 +1072,60 @@ fn with_open<T>(scope: &str, f: impl FnOnce(&OpenCell) -> T) -> Option<T> { // S
     dbs(|d| d.borrow().get(scope).map(f)) // SHIELD
 }
 
-fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
-    dbs(|d| {
-        d.borrow_mut()
-            .get_mut(scope)
-            .map(|cell| f(&mut cell.connection))
-    })
-}
-
 pub(crate) fn activation_epoch(scope: &str) -> Option<u64> {
     dbs(|d| d.borrow().get(scope).map(|cell| cell.epoch))
 }
 
 pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIdentity>> {
+    flush_writes(scope).map_err(anyhow::Error::msg)?; // SHIELD
     let sample = write_position(scope)?;
+    Ok(identity(scope, sample)) // SHIELD
+} // SHIELD
+
+pub(crate) fn place_of(scope: &str) -> Option<StorageIdentity> { // SHIELD
+    identity(scope, None) // SHIELD
+} // SHIELD
+
+pub(crate) fn identity(scope: &str, sample: Option<u64>) -> Option<StorageIdentity> { // SHIELD
     let observed = observed_position(scope, sample);
-    Ok(dbs(|databases| {
+    dbs(|databases| {
         databases.borrow().get(scope).map(|cell| {
-            let (root_path, root_scope, facet_path, root_position, root_observed) =
+            let (root_scope, place, facet_path, root_saves, heard) = // SHIELD
                 match &cell.backing {
                     StorageBacking::File {
-                        path,
                         root_scope,
                         facet_path,
                     } => (
-                        path.clone(),
+                        root_scope.clone(),
                         root_scope.clone(),
                         facet_path.clone(),
-                        sample.unwrap_or(0),
-                        observed,
-                    ),
+                        RootSaves { position: sample.unwrap_or(0), observed }, // SHIELD
+                        None, // SHIELD
+                    ), // SHIELD
                     StorageBacking::Embedded {
-                        root_path,
+                        stream,
                         root_scope,
                         facet_path,
-                        root_position,
-                        root_observed,
+                        heard,
                         ..
                     } => (
-                        root_path.clone(),
                         root_scope.clone(),
+                        stream.clone(), // SHIELD
                         facet_path.clone(),
-                        *root_position,
-                        *root_observed,
-                    ),
-                };
+                        heard.saves(), // SHIELD
+                        Some(heard.clone()), // SHIELD
+                    ), // SHIELD
+                }; // SHIELD
             StorageIdentity {
-                root_path,
                 root_scope,
+                place,
                 facet_path,
                 epoch: cell.epoch,
-                root_position,
-                root_observed,
+                root_saves,
+                heard,
             }
         })
-    }))
+    })
 }
 
 pub(crate) fn embedded_root_gate(scope: &str) -> Option<RootGate> {
@@ -859,8 +1135,7 @@ pub(crate) fn embedded_root_gate(scope: &str) -> Option<RootGate> {
         let StorageBacking::Embedded {
             stream,
             root_scope,
-            root_position,
-            root_observed,
+            heard,
             ..
         } = &cell.backing
         else {
@@ -870,8 +1145,7 @@ pub(crate) fn embedded_root_gate(scope: &str) -> Option<RootGate> {
             cell: root_scope.clone(),
             stream: stream.clone(),
             epoch: cell.epoch,
-            position: *root_position,
-            observed: *root_observed,
+            heard: heard.clone(), // SHIELD
         })
     })
 }
@@ -883,145 +1157,57 @@ pub(crate) fn facet_opening(scope: &str) -> Option<u64> {
     })
 }
 
-pub(crate) fn embedded_facets_below(root: &str, facet_path: &[String]) -> Vec<String> {
+pub(crate) fn end_facet_opening(scope: &str) { // SHIELD
     dbs(|databases| {
-        let databases = databases.borrow();
-        let mut below: Vec<(usize, String)> = databases
-            .iter()
-            .filter_map(|(scope, cell)| match &cell.backing {
-                StorageBacking::Embedded {
-                    root_scope,
-                    facet_path: path,
-                    ..
-                } if root_scope == root
-                    && path.len() > facet_path.len()
-                    && path.starts_with(facet_path) =>
-                {
-                    Some((path.len(), scope.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        below.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        below.into_iter().map(|(_, scope)| scope).collect()
-    })
-}
-
-pub(crate) fn refresh_embedded_root(scope: &str, parent: &StorageIdentity) {
-    dbs(|databases| {
-        let mut databases = databases.borrow_mut();
-        let Some(cell) = databases.get_mut(scope) else {
-            return;
-        };
-        if cell.epoch != parent.epoch {
-            return;
-        }
-        if let StorageBacking::Embedded {
-            root_position,
-            root_observed,
-            ..
-        } = &mut cell.backing
-        {
-            *root_position = parent.root_position;
-            *root_observed = parent.root_observed;
-        }
-    });
-}
-
-fn owned_sqlite_data(bytes: &[u8]) -> anyhow::Result<rusqlite::serialize::OwnedData> {
-    let pointer = unsafe { rusqlite::ffi::sqlite3_malloc64(bytes.len() as u64) }.cast::<u8>();
-    let pointer = std::ptr::NonNull::new(pointer)
-        .ok_or_else(|| anyhow::anyhow!("allocate an embedded facet database"))?;
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len());
-        Ok(rusqlite::serialize::OwnedData::from_raw_nonnull(
-            pointer,
-            bytes.len(),
-        ))
-    }
+        if let Some(cell) = databases.borrow_mut().get_mut(scope) { // SHIELD
+            if let StorageBacking::Embedded { opening, .. } = &mut cell.backing { // SHIELD
+                *opening = 0; // SHIELD
+            } // SHIELD
+        } // SHIELD
+    }); // SHIELD
 }
 
 pub(crate) fn open_embedded(
     scope: &str,
     parent: &StorageIdentity,
-    name: &str,
-    path: &std::path::Path,
-    restored: bool,
+    heard: Arc<Heard>, // SHIELD
+    number: String, // SHIELD
+    file: OpenFile, // SHIELD
     sqlite_vec: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(parent.facet_path.len() < 3, "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
     let mut facet_path = parent.facet_path.clone();
-    facet_path.push(name.to_string());
-    let stream = crate::engine_api::facet_cell(&parent.root_scope, &facet_path);
-    let mut connection = Connection::open(path)?;
-    let empty = connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0))? == 0;
-    if !restored && empty {
-        let legacy = serde_json::to_string(&facet_path)?;
-        let root = Connection::open(&parent.root_path)?;
-        let image = root
-            .query_row(
-                "SELECT image FROM _cf_FACETS WHERE scope=?1 AND path=?2",
-                rusqlite::params![parent.root_scope, legacy],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()?;
-        if let Some(image) = image {
-            let mut source = Connection::open_in_memory()?;
-            source.deserialize(
-                rusqlite::DatabaseName::Main,
-                owned_sqlite_data(&image)?,
-                true,
-            )?;
-            rusqlite::backup::Backup::new(&source, &mut connection)?
-                .run_to_completion(i32::MAX, std::time::Duration::ZERO, None)
-                .context("import the facet's legacy image")?;
-        }
-    }
+    facet_path.push(number); // SHIELD
+    let connection = connect(&file.path, None, sqlite_vec)?; // SHIELD
+    let restored = connection // SHIELD
+        .query_row("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_cf_METADATA'", [], |_| Ok(())) // SHIELD
+        .optional()?
+        .is_some();
     schema(&connection)?;
     let transaction = connection.unchecked_transaction()?;
     for table in ["_cf_KV", "_cf_ALARM", "_cf_METADATA"] {
-        transaction.execute(&format!("UPDATE {table} SET scope=?1"), [scope])?;
-    }
-    transaction.commit()?;
-    finish_open(
-        scope,
-        connection,
-        parent.epoch,
-        false,
-        sqlite_vec,
-        StorageBacking::Embedded {
-            stream,
-            opening: NEXT_FACET_OPENING.fetch_add(1, Ordering::Relaxed),
-            root_path: parent.root_path.clone(),
-            root_scope: parent.root_scope.clone(),
-            facet_path,
-            root_position: parent.root_position,
-            root_observed: parent.root_observed,
-        },
-    )
-}
-
-pub(crate) fn delete_legacy_facet(parent: &StorageIdentity, name: &str) -> anyhow::Result<()> {
-    let mut facet_path = parent.facet_path.clone();
-    facet_path.push(name.to_string());
-    let mut root = Connection::open(&parent.root_path)?;
-    let paths = {
-        let mut statement = root.prepare("SELECT path FROM _cf_FACETS WHERE scope=?1")?;
-        let rows = statement.query_map([&parent.root_scope], |row| row.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let transaction = root.transaction()?;
-    for path in paths {
-        let candidate: Vec<String> = serde_json::from_str(&path)?;
-        if candidate.starts_with(&facet_path) {
-            transaction.execute(
-                "DELETE FROM _cf_FACETS WHERE scope=?1 AND path=?2",
-                rusqlite::params![parent.root_scope, path],
-            )?;
+        for others in ["scope<?1", "scope>?1"] { // SHIELD
+            transaction.execute(&format!("UPDATE {table} SET scope=?1 WHERE {others}"), [scope])?; // SHIELD
         }
     }
     transaction.commit()?;
-    Ok(())
+    let stream = file.place.clone(); // SHIELD
+    let saved_before = crate::js::facet_proofs::opened(&stream, parent.epoch, restored); // SHIELD
+    finish_open(
+        scope,
+        connection,
+        file,
+        parent.epoch,
+        false,
+        StorageBacking::Embedded {
+            stream,
+            saved_before, // SHIELD
+            opening: NEXT_FACET_OPENING.fetch_add(1, Ordering::Relaxed),
+            root_scope: parent.root_scope.clone(),
+            facet_path,
+            heard,
+        },
+    )
 }
 
 static NEXT_BATCH_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
@@ -1029,7 +1215,7 @@ static NEXT_FACET_OPENING: AtomicU64 = AtomicU64::new(1);
 static NEXT_SYNC_LIST_CURSOR: AtomicU64 = AtomicU64::new(1);
 static NEXT_SQL_CURSOR: AtomicU64 = AtomicU64::new(1);
 
-fn with_batch_savepoint<T>(
+pub(crate) fn with_batch_savepoint<T>(
     connection: &Connection,
     callback: impl FnOnce(&Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
@@ -1037,16 +1223,14 @@ fn with_batch_savepoint<T>(
         let sequence = NEXT_BATCH_SAVEPOINT.fetch_add(1, Ordering::Relaxed);
         let name = format!("cells_batch_{sequence}");
         connection.execute_batch(&format!("SAVEPOINT {name};"))?;
-        match callback(connection) {
-            Ok(value) => {
-                connection.execute_batch(&format!("RELEASE {name};"))?;
-                Ok(value)
-            }
-            Err(error) => {
-                let _ = connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name};"));
-                Err(error)
-            }
+        let outcome = callback(connection).and_then(|value| { // SHIELD
+            connection.execute_batch(&format!("RELEASE {name};"))?;
+            Ok(value)
+        });
+        if outcome.is_err() { // SHIELD
+            let _ = connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name};"));
         }
+        outcome
     })
 }
 
@@ -1090,7 +1274,7 @@ fn vref_to_json(v: rusqlite::types::ValueRef) -> serde_json::Value {
     }
 }
 
-fn has_uncommitted_write(connection: &Connection) -> bool {
+pub(crate) fn has_uncommitted_write(connection: &Connection) -> bool { // SHIELD
     unsafe {
         rusqlite::ffi::sqlite3_txn_state(connection.handle(), c"main".as_ptr())
             == rusqlite::ffi::SQLITE_TXN_WRITE
@@ -1106,25 +1290,38 @@ pub fn write_position(scope: &str) -> anyhow::Result<Option<u64>> {
     .transpose()
 }
 
+pub(crate) fn position_so_far(scope: &str) -> anyhow::Result<Option<u64>> { // SHIELD
+    with_open(scope, |cell| { // SHIELD
+        cell.ensure_whole(scope)?; // SHIELD
+        Ok(cell.position()) // SHIELD
+    }) // SHIELD
+    .transpose()
+}
+
 pub fn closing_position(scope: &str) -> Option<u64> { // SHIELD
     with_open(scope, OpenCell::position) // SHIELD
 } // SHIELD
 
 impl OpenCell { // SHIELD
     fn position(&self) -> u64 { // SHIELD
-        crate::js::turn_watch::uninterrupted(|| self.position.now(&self.connection)) // SHIELD
+        let position = crate::js::turn_watch::uninterrupted(|| self.position.now(&self.connection)); // SHIELD
+        if let (StorageBacking::Embedded { stream, saved_before, .. }, Some(first)) = (&self.backing, self.published_position) { // SHIELD
+            crate::js::facet_proofs::saved(stream, self.epoch, saved_before + position.saturating_sub(first)); // SHIELD
+        } // SHIELD
+        position // SHIELD
     } // SHIELD
 } // SHIELD
 
-pub(crate) fn proof_asked(scope: &str) { // SHIELD
-    with_open(scope, |cell| cell.position.proof_asked()); // SHIELD
-} // SHIELD
-
-pub(crate) fn proof_dropped(scope: &str) { // SHIELD
-    with_open(scope, |cell| { // SHIELD
-        cell.position.proof_dropped(); // SHIELD
-        cell.committed.store(true, std::sync::atomic::Ordering::Relaxed); // SHIELD
+pub(crate) fn ask_proof(scope: &str, position: u64) -> AskedSave { // SHIELD
+    let asked = with_open(scope, |cell| { // SHIELD
+        cell.position.proof_asked(); // SHIELD
+        let opening = match cell.backing { // SHIELD
+            StorageBacking::Embedded { .. } => std::sync::Weak::new(), // SHIELD
+            _ => std::sync::Arc::downgrade(&cell.committed), // SHIELD
+        }; // SHIELD
+        AskedSave::new(scope.to_string(), cell.epoch, position, opening) // SHIELD
     }); // SHIELD
+    asked.expect("its position was read in this turn") // SHIELD
 } // SHIELD
 
 pub(crate) struct UnaskedSave { // SHIELD
@@ -1136,10 +1333,12 @@ pub(crate) struct UnaskedSave { // SHIELD
 pub(crate) fn take_unasked_saves() -> Vec<UnaskedSave> { // SHIELD
     let unasked = |(scope, cell): (&String, &OpenCell)| { // SHIELD
         cell.published_position?; // SHIELD
-        if !matches!(cell.backing, StorageBacking::File { .. }) { // SHIELD
+        if !cell.committed.swap(false, std::sync::atomic::Ordering::Relaxed) { // SHIELD
             return None; // SHIELD
         } // SHIELD
-        if !cell.committed.swap(false, std::sync::atomic::Ordering::Relaxed) { // SHIELD
+        if let StorageBacking::Embedded { stream, root_scope, .. } = &cell.backing { // SHIELD
+            cell.position(); // SHIELD
+            crate::js::facet_proofs::begin(root_scope, cell.epoch, stream); // SHIELD
             return None; // SHIELD
         } // SHIELD
         Some(UnaskedSave { // SHIELD
@@ -1248,13 +1447,7 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
                         .ok_or_else(|| anyhow::anyhow!("SQLite returned an invalid SQL tail"))?;
                     let mut statement = std::ptr::null_mut();
                     let mut tail = std::ptr::null();
-                    let prepare = rusqlite::ffi::sqlite3_prepare_v2(
-                        database,
-                        source,
-                        -1,
-                        &mut statement,
-                        &mut tail,
-                    );
+                    let prepare = prepare_user_sql(database, source, &mut statement, &mut tail); // SHIELD
                     if prepare != rusqlite::ffi::SQLITE_OK {
                         if !statement.is_null() {
                             rusqlite::ffi::sqlite3_finalize(statement);
@@ -1351,6 +1544,17 @@ pub enum SqlValue {
     Real(f64),
     Text(String),
     Blob(Vec<u8>),
+}
+
+impl SqlValue { // SHIELD
+    fn bytes(&self) -> usize { // SHIELD
+        let beside = match self { // SHIELD
+            Self::Text(text) => text.len(), // SHIELD
+            Self::Blob(bytes) => bytes.len(), // SHIELD
+            _ => 0, // SHIELD
+        };
+        std::mem::size_of::<Self>() + beside // SHIELD
+    } // SHIELD
 }
 
 unsafe fn sql_cursor_row(statement: *mut rusqlite::ffi::sqlite3_stmt) -> Vec<SqlValue> {
@@ -1702,13 +1906,8 @@ pub(crate) fn sql_cursor_start_values(
                     };
                     let mut tail = std::ptr::null();
                     if !using_cached {
-                        let prepare = rusqlite::ffi::sqlite3_prepare_v2(
-                            database,
-                            source,
-                            -1,
-                            &mut statement,
-                            &mut tail,
-                        );
+                        let prepare =
+                            prepare_user_sql(database, source, &mut statement, &mut tail); // SHIELD
                         if prepare != rusqlite::ffi::SQLITE_OK {
                             discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
                             return Err(sqlite_operation_failure(
@@ -1778,47 +1977,33 @@ pub(crate) fn sql_cursor_start_values(
                     if cache_query.is_none() && !cache_busy && !saw_prefix {
                         cache_query = register_cached_sql_statement(scope, query, statement);
                     }
-                    let step = rusqlite::ffi::sqlite3_step(statement);
-                    return match step {
-                        rusqlite::ffi::SQLITE_ROW => {
-                            let columns = sql_cursor_columns(statement);
-                            let row = sql_cursor_row(statement);
-                            Ok((
-                                database,
-                                statement,
-                                changes_before,
-                                columns,
-                                Some(row),
-                                0,
-                                cache_query,
-                            ))
+                    let writes = rusqlite::ffi::sqlite3_stmt_readonly(statement) == 0; // SHIELD
+                    let (mut rows, mut held, mut ended) = (Vec::new(), 0, None); // SHIELD
+                    while ended.is_none() && (rows.is_empty() || writes && held < READ_AHEAD_BYTES) { // SHIELD
+                        match rusqlite::ffi::sqlite3_step(statement) {
+                            rusqlite::ffi::SQLITE_ROW => {
+                                let row = sql_cursor_row(statement);
+                                held += row.iter().map(SqlValue::bytes).sum::<usize>(); // SHIELD
+                                rows.push(row);
+                            }
+                            rusqlite::ffi::SQLITE_DONE => {
+                                ended = Some(total_changes_for_handle(database).saturating_sub(changes_before)); // SHIELD
+                            } // SHIELD
+                            step => { // SHIELD
+                                let error = sqlite_operation_failure(
+                                    scope,
+                                    database,
+                                    started_in_transaction,
+                                    step,
+                                    "step SQL cursor",
+                                );
+                                discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
+                                return Err(error);
+                            }
                         }
-                        rusqlite::ffi::SQLITE_DONE => {
-                            let columns = sql_cursor_columns(statement);
-                            let rows_written =
-                                total_changes_for_handle(database).saturating_sub(changes_before);
-                            Ok((
-                                database,
-                                statement,
-                                changes_before,
-                                columns,
-                                None,
-                                rows_written,
-                                cache_query,
-                            ))
-                        }
-                        _ => {
-                            let error = sqlite_operation_failure(
-                                scope,
-                                database,
-                                started_in_transaction,
-                                step,
-                                "step SQL cursor",
-                            );
-                            discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
-                            Err(error)
-                        }
-                    };
+                    }
+                    let columns = sql_cursor_columns(statement);
+                    return Ok((database, statement, changes_before, columns, rows, ended, cache_query)); // SHIELD
                 }
             }
         })
@@ -1826,14 +2011,20 @@ pub(crate) fn sql_cursor_start_values(
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
     .map_err(|error| error.to_string())?;
 
-    let (database, statement, changes_before, columns, row, rows_written, cache_query) = result;
-    if row.is_none() {
+    let (database, mut statement, changes_before, columns, rows, ended, cache_query) = result; // SHIELD
+    let mut ahead = rows.into_iter(); // SHIELD
+    let row = ahead.next(); // SHIELD
+    let rows_written = ended.unwrap_or(0); // SHIELD
+    if ended.is_some() { // SHIELD
         if let Some(query) = cache_query.as_deref() {
             recycle_sql_statement(scope, query, statement);
         } else {
             discard_in_use_sql_statement(scope, None, statement);
         }
-        return Ok((0, columns, row, rows_written, reused_cached_query));
+        if ahead.len() == 0 { // SHIELD
+            return Ok((0, columns, row, rows_written, reused_cached_query));
+        }
+        statement = std::ptr::null_mut();
     }
     let id = NEXT_SQL_CURSOR.fetch_add(1, Ordering::Relaxed);
     sql_cursors(|cursors| {
@@ -1845,6 +2036,8 @@ pub(crate) fn sql_cursor_start_values(
                 statement,
                 changes_before,
                 cache_query,
+                ahead,
+                ended,
             },
         );
     });
@@ -1862,9 +2055,16 @@ pub fn sql_cursor_next(cursor_id: u64) -> Result<(Option<Vec<SqlValue>>, u64), S
             cursors.remove(&cursor_id);
             return Err(error);
         }
+        if let Some(row) = cursor.ahead.next() { // SHIELD
+            return Ok((Some(row), 0)); // SHIELD
+        } // SHIELD
+        if let Some(rows_written) = cursor.ended { // SHIELD
+            cursors.remove(&cursor_id);
+            return Ok((None, rows_written)); // SHIELD
+        }
         let started_in_transaction =
             unsafe { rusqlite::ffi::sqlite3_get_autocommit(cursor.database) == 0 };
-        let step = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
+        let step = as_user_sql(|| unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) }); // SHIELD
         match step {
             rusqlite::ffi::SQLITE_ROW => Ok((Some(unsafe { sql_cursor_row(cursor.statement) }), 0)),
             rusqlite::ffi::SQLITE_DONE => {
@@ -2290,8 +2490,7 @@ unsafe fn d1_run_statements(
     loop {
         let mut statement = std::ptr::null_mut();
         let mut tail = std::ptr::null();
-        let prepare =
-            rusqlite::ffi::sqlite3_prepare_v2(database, source_ptr, -1, &mut statement, &mut tail);
+        let prepare = prepare_user_sql(database, source_ptr, &mut statement, &mut tail); // SHIELD
         if prepare != rusqlite::ffi::SQLITE_OK {
             if !statement.is_null() {
                 rusqlite::ffi::sqlite3_finalize(statement);
@@ -2365,8 +2564,7 @@ unsafe fn d1_run_prepared(
     let schema_before = d1_schema_version(connection);
     let mut statement = std::ptr::null_mut();
     let mut tail = std::ptr::null();
-    let prepare =
-        rusqlite::ffi::sqlite3_prepare_v2(database, source.as_ptr(), -1, &mut statement, &mut tail);
+    let prepare = prepare_user_sql(database, source.as_ptr(), &mut statement, &mut tail); // SHIELD
     if prepare != rusqlite::ffi::SQLITE_OK {
         if !statement.is_null() {
             rusqlite::ffi::sqlite3_finalize(statement);
@@ -2463,15 +2661,6 @@ impl D1TransactionOperation {
     }
 }
 
-fn d1_poison_transaction(scope: &str, error: String) {
-    sql_critical_errors(|errors| {
-        errors
-            .borrow_mut()
-            .entry(scope.to_string())
-            .or_insert(error);
-    });
-}
-
 fn d1_rollback_after_commit_failure(scope: &str, connection: &Connection) -> Result<(), String> {
     without_sql_authorizer(connection, || connection.execute_batch("ROLLBACK")).map_err(|error| {
         if let rusqlite::Error::SqliteFailure(sqlite, _) = &error {
@@ -2519,10 +2708,7 @@ fn d1_transaction_control(
 
         if operation == D1TransactionOperation::Commit && !connection.is_autocommit() {
             if let Err(rollback) = d1_rollback_after_commit_failure(scope, connection) {
-                d1_poison_transaction(
-                    scope,
-                    format!("failed to roll back after COMMIT failure: {rollback}"),
-                );
+                transaction_lost(scope, &format!("failed to roll back after COMMIT failure: {rollback}")); // SHIELD
             }
         }
 
@@ -2761,7 +2947,7 @@ fn d1_database_size(connection: &Connection) -> u64 {
 }
 
 pub fn d1_run_json(scope: &str, request: &str) -> String {
-    let response = match serde_json::from_str::<D1Request>(request) {
+    let response = match crate::js::from_js::text::<D1Request>(request) { // SHIELD
         Ok(request) => d1_run(scope, &request),
         Err(error) => Err(d1_error(format!("invalid D1 request: {error}"))),
     };
@@ -2774,13 +2960,13 @@ pub fn d1_run_json(scope: &str, request: &str) -> String {
     }
 }
 
-fn lock_warning_due(scope: &str, now_us: u64) -> bool { // SHIELD
+fn warning_due(what: &'static str, scope: &str, now_us: u64) -> bool { // SHIELD
     const EVERY_US: u64 = 60_000_000; // SHIELD
-    static SAID: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> = // SHIELD
+    static SAID: std::sync::LazyLock<std::sync::Mutex<HashMap<(&str, String), u64>>> = // SHIELD
         std::sync::LazyLock::new(Default::default); // SHIELD
     let mut said = SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner()); // SHIELD
     if said // SHIELD
-        .get(scope) // SHIELD
+        .get(&(what, scope.to_string())) // SHIELD
         .is_some_and(|at| now_us.saturating_sub(*at) < EVERY_US) // SHIELD
     { // SHIELD
         return false;
@@ -2788,7 +2974,7 @@ fn lock_warning_due(scope: &str, now_us: u64) -> bool { // SHIELD
     if said.len() >= 1024 { // SHIELD
         said.retain(|_, at| now_us.saturating_sub(*at) < EVERY_US); // SHIELD
     } // SHIELD
-    said.insert(scope.to_string(), now_us); // SHIELD
+    said.insert((what, scope.to_string()), now_us); // SHIELD
     true // SHIELD
 }
 
@@ -2851,12 +3037,15 @@ pub fn transaction_control(
             result.map_err(|error| { // SHIELD
                 if let rusqlite::Error::SqliteFailure(failure, _) = &error {
                     if matches!(failure.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) // SHIELD
-                        && lock_warning_due(scope, crate::asyncrt::mono_us()) // SHIELD
+                        && warning_due("locked", scope, crate::asyncrt::mono_us()) // SHIELD
                     { // SHIELD
                         tracing::warn!(target: "cellobjects::storage", ev = "storage.transaction.locked", // SHIELD
                             cell = scope, action, nested, extended_code = failure.extended_code, // SHIELD
                             autocommit = connection.is_autocommit()); // SHIELD
                     } // SHIELD
+                } // SHIELD
+                if action == "start" && error.sqlite_error_code().is_some_and(refuses_writes) { // SHIELD
+                    reset_unsaved(scope, &error.to_string()); // SHIELD
                 } // SHIELD
                 if action != "start" {
                     if let rusqlite::Error::SqliteFailure(failure, _) = &error {
@@ -2890,6 +3079,7 @@ pub fn rollback_left_open(scope: &str) -> anyhow::Result<bool> { // SHIELD
     crate::js::turn_watch::uninterrupted(|| { // SHIELD
         close_sync_list_cursors(scope);
         close_sql_cursors(scope);
+        cancel_writes(scope); // SHIELD
         dbs(|cells| { // SHIELD
             if let Some(cell) = cells.borrow_mut().get_mut(scope) { // SHIELD
                 cell.synchronous = (0, 0); // SHIELD
@@ -2924,8 +3114,12 @@ pub fn rollback_left_open(scope: &str) -> anyhow::Result<bool> { // SHIELD
 
 
 pub fn get_stored(scope: &str, key: &str) -> anyhow::Result<Option<StoredValue>> {
-    with(scope, |c| {
-        c.prepare_cached(KV_GET_SQL)?
+    with_open(scope, |cell| { // SHIELD
+        if let Some(value) = cell.queued.get(key) { // SHIELD
+            return Ok(value.clone().map(StoredValue::V8)); // SHIELD
+        } // SHIELD
+        cell.connection // SHIELD
+            .prepare_cached(KV_GET_SQL)?
             .query_row([scope, key], |row| Ok(stored_value(row.get_ref(0)?)))
             .optional()
             .map_err(Into::into)
@@ -2937,10 +3131,14 @@ pub fn get_many_stored(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(Stri
     let mut keys = keys.to_vec();
     keys.sort();
     keys.dedup();
-    with(scope, |c| {
-        let mut statement = c.prepare_cached(KV_GET_SQL)?;
+    with_open(scope, |cell| { // SHIELD
+        let mut statement = cell.connection.prepare_cached(KV_GET_SQL)?; // SHIELD
         let mut values = Vec::new();
         for key in keys {
+            if let Some(value) = cell.queued.get(&key) { // SHIELD
+                values.extend(value.clone().map(|value| (key, StoredValue::V8(value)))); // SHIELD
+                continue; // SHIELD
+            } // SHIELD
             if let Some(value) = statement
                 .query_row(rusqlite::params![scope, key], |row| {
                     Ok(stored_value(row.get_ref(0)?))
@@ -2955,31 +3153,48 @@ pub fn get_many_stored(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(Stri
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-fn with_application_storage_write<T>(
+fn refuses_writes(code: rusqlite::ErrorCode) -> bool { // SHIELD
+    use rusqlite::ErrorCode as Code; // SHIELD
+    matches!( // SHIELD
+        code, // SHIELD
+        Code::DiskFull // SHIELD
+            | Code::SystemIoFailure // SHIELD
+            | Code::OutOfMemory // SHIELD
+            | Code::OperationInterrupted // SHIELD
+            | Code::DatabaseBusy // SHIELD
+            | Code::DatabaseCorrupt // SHIELD
+            | Code::NotADatabase // SHIELD
+            | Code::CannotOpen // SHIELD
+            | Code::ReadOnly // SHIELD
+            | Code::FileLockingProtocolFailed // SHIELD
+    ) // SHIELD
+} // SHIELD
+
+pub(crate) fn with_application_storage_write<T>( // SHIELD
     scope: &str,
-    write: impl FnOnce(&mut Connection) -> anyhow::Result<T>,
+    write: impl FnOnce(&Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     require_sql_healthy(scope).map_err(anyhow::Error::msg)?;
-    with_mut(scope, |connection| {
+    with(scope, |connection| {
         let started_in_transaction = !connection.is_autocommit();
         write(connection).inspect_err(|error| {
-            let result_code = error.chain().find_map(|cause| {
-                let rusqlite::Error::SqliteFailure(failure, _) =
-                    cause.downcast_ref::<rusqlite::Error>()?
-                else {
-                    return None;
-                };
-                Some(failure.extended_code)
-            });
-            if let Some(result_code) = result_code {
-                let database = unsafe { connection.handle() };
-                record_sqlite_operation_failure(
-                    scope,
-                    database,
-                    started_in_transaction,
-                    result_code,
-                    &error.to_string(),
-                );
+            let failure = error.chain().find_map(|cause| match cause.downcast_ref() { // SHIELD
+                Some(rusqlite::Error::SqliteFailure(failure, _)) => Some(*failure), // SHIELD
+                _ => None, // SHIELD
+            }); // SHIELD
+            let Some(failure) = failure else { // SHIELD
+                return; // SHIELD
+            }; // SHIELD
+            let database = unsafe { connection.handle() };
+            record_sqlite_operation_failure(
+                scope,
+                database,
+                started_in_transaction,
+                failure.extended_code,
+                &error.to_string(),
+            );
+            if refuses_writes(failure.code) { // SHIELD
+                reset_unsaved(scope, &error.to_string()); // SHIELD
             }
         })
     })
@@ -2995,16 +3210,17 @@ pub fn put_serialized(scope: &str, key: &str, value: &[u8]) -> anyhow::Result<()
     })
 }
 
-pub fn put_many_serialized(scope: &str, entries: &[(String, Vec<u8>)]) -> anyhow::Result<()> {
-    if entries.is_empty() {
-        return with(scope, |_| ()).ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
-    }
+fn write_many(scope: &str, writes: &QueuedWrites) -> anyhow::Result<()> { // SHIELD
     with_application_storage_write(scope, |c| {
-        without_sql_authorizer_mut(c, |c| {
+        without_sql_authorizer(c, || {
             let write = |c: &Connection| -> anyhow::Result<()> {
-                let mut statement = c.prepare_cached(KV_PUT_SQL)?;
-                for (key, value) in entries {
-                    statement.execute(rusqlite::params![scope, key, value])?;
+                let mut put = c.prepare_cached(KV_PUT_SQL)?; // SHIELD
+                let mut delete = c.prepare_cached(KV_DELETE_SQL)?; // SHIELD
+                for (key, value) in writes { // SHIELD
+                    match value { // SHIELD
+                        Some(value) => put.execute(rusqlite::params![scope, key, value])?, // SHIELD
+                        None => delete.execute([scope, key])?, // SHIELD
+                    }; // SHIELD
                 }
                 Ok(())
             };
@@ -3012,12 +3228,108 @@ pub fn put_many_serialized(scope: &str, entries: &[(String, Vec<u8>)]) -> anyhow
                 return with_batch_savepoint(c, write);
             }
             let transaction =
-                c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?; // SHIELD
             write(&transaction)?;
             transaction.commit()?;
             Ok(())
         })
     })
+}
+
+pub fn queue_writes(scope: &str, writes: Vec<QueuedWrite>) -> anyhow::Result<()> { // SHIELD
+    let bytes = |(key, value): &QueuedWrite| scope.len() + key.len() + value.as_ref().map_or(0, Vec::len) + 16; // SHIELD
+    anyhow::ensure!(writes.iter().all(|write| bytes(write) <= ROW_LIMIT as usize), "string or blob too big"); // SHIELD
+    dbs(|d| { // SHIELD
+        let mut d = d.borrow_mut(); // SHIELD
+        let cell = d.get_mut(scope).with_context(|| format!("no db for {scope}"))?; // SHIELD
+        cell.queued.extend(writes); // SHIELD
+        Ok(()) // SHIELD
+    }) // SHIELD
+} // SHIELD
+
+pub fn queue_deletes(scope: &str, keys: Vec<String>) -> anyhow::Result<usize> { // SHIELD
+    let mut gone = HashSet::new(); // SHIELD
+    for key in keys {
+        if !gone.contains(&key) && holds(scope, &key)? { // SHIELD
+            gone.insert(key); // SHIELD
+        } // SHIELD
+    } // SHIELD
+    let deleted = gone.len(); // SHIELD
+    queue_writes(scope, gone.into_iter().map(|key| (key, None)).collect())?; // SHIELD
+    Ok(deleted) // SHIELD
+} // SHIELD
+
+fn holds(scope: &str, key: &str) -> anyhow::Result<bool> { // SHIELD
+    with_open(scope, |cell| match cell.queued.get(key) { // SHIELD
+        Some(value) => Ok(value.is_some()), // SHIELD
+        None => Ok(cell // SHIELD
+            .connection // SHIELD
+            .prepare_cached("SELECT 1 FROM _cf_KV WHERE scope=?1 AND k=?2")? // SHIELD
+            .exists([scope, key])?), // SHIELD
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+pub fn has_writes_to_commit(scope: &str) -> bool { // SHIELD
+    with_open(scope, |cell| cell.synchronous.0 > 0 || !cell.queued.is_empty()).unwrap_or(false) // SHIELD
+} // SHIELD
+
+pub fn after_writes(scope: &str, then: AfterWrites) { // SHIELD
+    dbs(|d| {
+        if let Some(cell) = d.borrow_mut().get_mut(scope) {
+            cell.after.push(then); // SHIELD
+        } // SHIELD
+    }); // SHIELD
+} // SHIELD
+
+fn writes_are_committed(scope: &str) { // SHIELD
+    let after = dbs(|d| match d.borrow_mut().get_mut(scope) { // SHIELD
+        Some(cell) if cell.synchronous.0 == 0 => std::mem::take(&mut cell.after), // SHIELD
+        _ => Vec::new(), // SHIELD
+    }); // SHIELD
+    for then in after { // SHIELD
+        then(); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub fn flush_writes(scope: &str) -> Result<(), String> { // SHIELD
+    let writes = dbs(|d| d.borrow_mut().get_mut(scope).map(|cell| std::mem::take(&mut cell.queued))); // SHIELD
+    let Some(writes) = writes.filter(|writes| !writes.is_empty()) else { // SHIELD
+        return Ok(());
+    };
+    if let Err(error) = write_many(scope, &writes) { // SHIELD
+        cancel_writes(scope); // SHIELD
+        return Err(error.to_string()); // SHIELD
+    } // SHIELD
+    writes_are_committed(scope); // SHIELD
+    Ok(())
+}
+
+pub fn flush_before_sql(scope: &str, sql: &str) -> Result<(), String> { // SHIELD
+    let only_reads = |connection: &Connection| { // SHIELD
+        let mut statements = rusqlite::Batch::new(connection, sql); // SHIELD
+        loop { // SHIELD
+            match statements.next() { // SHIELD
+                Ok(Some(statement)) if statement.readonly() => {} // SHIELD
+                Ok(None) => return true, // SHIELD
+                _ => return false,
+            }
+        }
+    };
+    let writes = with_open(scope, |cell| !cell.queued.is_empty() && !as_user_sql(|| only_reads(&cell.connection))); // SHIELD
+    match writes { // SHIELD
+        Some(true) => flush_writes(scope), // SHIELD
+        _ => Ok(()), // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub fn cancel_writes(scope: &str) { // SHIELD
+    dbs(|d| {
+        if let Some(cell) = d.borrow_mut().get_mut(scope) {
+            cell.queued.clear(); // SHIELD
+            cell.after.clear(); // SHIELD
+        } // SHIELD
+    }); // SHIELD
 }
 
 pub fn delete(scope: &str, key: &str) -> anyhow::Result<bool> {
@@ -3026,37 +3338,6 @@ pub fn delete(scope: &str, key: &str) -> anyhow::Result<bool> {
             .execute([scope, key])
             .map(|n| n > 0)
             .map_err(Into::into)
-    })
-}
-
-pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
-    if keys.is_empty() {
-        return with(scope, |_| 0).ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
-    }
-    with_application_storage_write(scope, |c| {
-        without_sql_authorizer_mut(c, |c| {
-            if !c.is_autocommit() {
-                return with_batch_savepoint(c, |c| {
-                    let mut statement = c.prepare_cached(KV_DELETE_SQL)?;
-                    let mut deleted = 0;
-                    for key in keys {
-                        deleted += statement.execute(rusqlite::params![scope, key])?;
-                    }
-                    Ok(deleted)
-                });
-            }
-            let transaction =
-                c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let mut deleted = 0;
-            {
-                let mut statement = transaction.prepare_cached(KV_DELETE_SQL)?;
-                for key in keys {
-                    deleted += statement.execute(rusqlite::params![scope, key])?;
-                }
-            }
-            transaction.commit()?;
-            Ok(deleted)
-        })
     })
 }
 
@@ -3069,56 +3350,102 @@ pub fn list_stored_with_options(
     limit: Option<usize>,
     reverse: bool,
 ) -> anyhow::Result<Vec<(String, StoredValue)>> {
-    with(scope, |c| {
-        let (query, parameters) =
-            list_query(scope, begin, end, start_after, prefix, limit, reverse);
-        let mut statement = c.prepare(&query)?;
+    let (lower, end) = list_bounds(begin, end, start_after, prefix); // SHIELD
+    with_open(scope, |cell| { // SHIELD
+        let (query, parameters) = list_query(scope, &lower, end.as_deref(), None, reverse); // SHIELD
+        let mut statement = cell.connection.prepare_cached(&query)?; // SHIELD
         let rows = statement.query_map(rusqlite::params_from_iter(parameters), |row| {
             Ok((row.get(0)?, stored_value(row.get_ref(1)?)))
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let limit = limit.unwrap_or(usize::MAX); // SHIELD
+        let writes = queued_between(&cell.queued, &lower, end.as_deref()); // SHIELD
+        match reverse { // SHIELD
+            false => with_writes(rows, writes, limit, |row, write| row.cmp(write)), // SHIELD
+            true => with_writes(rows, writes.rev(), limit, |row, write| write.cmp(row)), // SHIELD
+        } // SHIELD
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-fn list_query(
-    scope: &str,
+fn with_writes<'a>( // SHIELD
+    rows: impl Iterator<Item = rusqlite::Result<(String, StoredValue)>>, // SHIELD
+    writes: impl Iterator<Item = (&'a String, &'a Option<Vec<u8>>)>, // SHIELD
+    limit: usize,
+    order: impl Fn(&String, &String) -> std::cmp::Ordering, // SHIELD
+) -> anyhow::Result<Vec<(String, StoredValue)>> {
+    let (mut rows, mut writes) = (rows.peekable(), writes.peekable()); // SHIELD
+    let mut found = Vec::new(); // SHIELD
+    while found.len() < limit { // SHIELD
+        let write_is_next = match (rows.peek(), writes.peek()) { // SHIELD
+            (Some(Ok((row, _))), Some((write, _))) => { // SHIELD
+                let order = order(row, write); // SHIELD
+                if order.is_eq() { // SHIELD
+                    rows.next(); // SHIELD
+                } // SHIELD
+                order.is_ge() // SHIELD
+            } // SHIELD
+            (Some(_), _) => false, // SHIELD
+            (None, Some(_)) => true, // SHIELD
+            (None, None) => break, // SHIELD
+        }; // SHIELD
+        if !write_is_next { // SHIELD
+            found.extend(rows.next().transpose()?); // SHIELD
+        } else if let Some((key, Some(value))) = writes.next() { // SHIELD
+            found.push((key.clone(), StoredValue::V8(value.clone()))); // SHIELD
+        } // SHIELD
+    } // SHIELD
+    Ok(found) // SHIELD
+} // SHIELD
+
+fn list_bounds( // SHIELD
     begin: Option<&str>,
     end: Option<&str>,
     start_after: Option<&str>,
     prefix: Option<&str>,
+) -> (Bound<String>, Option<String>) { // SHIELD
+    let lower = match (begin.max(prefix), start_after) {
+        (Some(begin), Some(after)) if begin > after => Bound::Included(begin.to_string()),
+        (_, Some(after)) => Bound::Excluded(after.to_string()),
+        (Some(begin), None) => Bound::Included(begin.to_string()),
+        (None, None) => Bound::Unbounded,
+    };
+    let end = end
+        .map(str::to_string)
+        .into_iter()
+        .chain(prefix.and_then(prefix_upper_bound))
+        .min();
+    (lower, end)
+}
+
+fn list_query(
+    scope: &str,
+    lower: &Bound<String>, // SHIELD
+    end: Option<&str>,
     limit: Option<usize>,
     reverse: bool,
 ) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
 
-    let order = if reverse { "DESC" } else { "ASC" };
     let mut query = String::from("SELECT k,v FROM _cf_KV WHERE scope=?");
     let mut parameters = vec![Value::Text(scope.to_string())];
-    if let Some(begin) = begin {
-        query.push_str(" AND k>=?");
-        parameters.push(Value::Text(begin.to_string()));
-    }
-    if let Some(start_after) = start_after {
-        query.push_str(" AND k>?");
-        parameters.push(Value::Text(start_after.to_string()));
+    let lower = match lower { // SHIELD
+        Bound::Included(key) => Some((" AND k>=?", key)), // SHIELD
+        Bound::Excluded(key) => Some((" AND k>?", key)), // SHIELD
+        Bound::Unbounded => None, // SHIELD
+    }; // SHIELD
+    if let Some((condition, key)) = lower { // SHIELD
+        query.push_str(condition); // SHIELD
+        parameters.push(Value::Text(key.clone())); // SHIELD
     }
     if let Some(end) = end {
         query.push_str(" AND k<?");
         parameters.push(Value::Text(end.to_string()));
     }
-    if let Some(prefix) = prefix {
-        query.push_str(" AND k>=?");
-        parameters.push(Value::Text(prefix.to_string()));
-        if let Some(upper_bound) = prefix_upper_bound(prefix) {
-            query.push_str(" AND k<?");
-            parameters.push(Value::Text(upper_bound));
-        }
-    }
-    query.push_str(&format!(" ORDER BY k {order} LIMIT ?"));
-    parameters.push(Value::Integer(
-        limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64,
-    ));
+    query.push_str(if reverse { " ORDER BY k DESC" } else { " ORDER BY k ASC" }); // SHIELD
+    if let Some(limit) = limit { // SHIELD
+        query.push_str(" LIMIT ?"); // SHIELD
+        parameters.push(Value::Integer(limit.min(i64::MAX as usize) as i64)); // SHIELD
+    } // SHIELD
     (query, parameters)
 }
 
@@ -3161,14 +3488,19 @@ fn record_sqlite_operation_failure(
         result_code,
         started_in_transaction,
         now_autocommit, // SHIELD
-    ) {
-        sql_critical_errors(|errors| {
-            errors
-                .borrow_mut()
-                .entry(scope.to_string())
-                .or_insert_with(|| error.to_string());
-        });
-    }
+    ) { // SHIELD
+        transaction_lost(scope, error); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn transaction_lost(scope: &str, error: &str) { // SHIELD
+    sql_critical_errors(|errors| {
+        errors
+            .borrow_mut()
+            .entry(scope.to_string())
+            .or_insert_with(|| error.to_string());
+    });
+    reset_unsaved(scope, error); // SHIELD
 }
 
 fn sqlite_operation_failure(
@@ -3248,17 +3580,7 @@ pub fn sync_list_start(
 ) -> anyhow::Result<u64> {
     close_sync_list_cursors(scope);
     with(scope, |_| ()).ok_or_else(|| anyhow::anyhow!("no db for {scope}"))?;
-    let lower = match (begin.max(prefix), start_after) {
-        (Some(begin), Some(after)) if begin > after => Bound::Included(begin.to_string()),
-        (_, Some(after)) => Bound::Excluded(after.to_string()),
-        (Some(begin), None) => Bound::Included(begin.to_string()),
-        (None, None) => Bound::Unbounded,
-    };
-    let end = end
-        .map(str::to_string)
-        .into_iter()
-        .chain(prefix.and_then(prefix_upper_bound))
-        .min();
+    let (lower, end) = list_bounds(begin, end, start_after, prefix); // SHIELD
     let cursor = SyncListCursor {
         scope: scope.to_string(),
         lower,
@@ -3282,20 +3604,8 @@ pub fn sync_list_next(cursor_id: u64) -> anyhow::Result<Option<(String, StoredVa
             return Ok(None);
         }
         let result = with(&cursor.scope, |connection| -> anyhow::Result<_> {
-            let (begin, start_after) = match &cursor.lower {
-                Bound::Included(key) => (Some(key.as_str()), None),
-                Bound::Excluded(key) => (None, Some(key.as_str())),
-                Bound::Unbounded => (None, None),
-            };
-            let (query, parameters) = list_query(
-                &cursor.scope,
-                begin,
-                cursor.end.as_deref(),
-                start_after,
-                None,
-                Some(1),
-                cursor.reverse,
-            );
+            let (query, parameters) =
+                list_query(&cursor.scope, &cursor.lower, cursor.end.as_deref(), Some(1), cursor.reverse); // SHIELD
             let mut statement = connection.prepare_cached(&query)?;
             Ok(statement
                 .query_row(rusqlite::params_from_iter(parameters), |row| {
@@ -3374,7 +3684,9 @@ pub fn get_actor_name(scope: &str) -> anyhow::Result<Option<String>> {
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<()> {
+pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> (Vec<String>, anyhow::Result<()>) { // SHIELD
+    let mut deleted = Vec::new(); // SHIELD
+    close_sql_cursors(scope);
     let result = with_application_storage_write(scope, |c| -> anyhow::Result<()> {
         let mut statement = c.prepare(
             "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
@@ -3387,8 +3699,9 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
         let result = without_sql_authorizer(c, || { // SHIELD
             c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
             let result = (|| -> anyhow::Result<()> {
+                let facets = crate::facet_table::clear(c)?; // SHIELD
                 for table in tables {
-                    if matches!(table.as_str(), "_cf_METADATA" | "_cf_ALARM") {
+                    if matches!(table.as_str(), "_cf_METADATA" | "_cf_ALARM" | "_cf_FACET") { // SHIELD
                         continue;
                     }
                     if cellobjects_ltx::db::is_control_table(&table) {
@@ -3401,6 +3714,7 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
                     c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope])?;
                 }
                 c.execute_batch("COMMIT;")?;
+                deleted = facets; // SHIELD
                 schema(c)?;
                 Ok(())
             })();
@@ -3416,10 +3730,14 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
     if result.is_ok() && delete_alarm {
         publish_alarm(scope);
     }
-    result
+    (deleted, result) // SHIELD
 }
 
 pub fn set_alarm(scope: &str, at_ms: i64) -> anyhow::Result<Option<i64>> {
+    let replicated = |cell: &OpenCell| cell.replicated_wake; // SHIELD
+    if dbs(|dbs| dbs.borrow().get(scope).is_some_and(replicated)) { // SHIELD
+        crate::wake_entry::host()?; // SHIELD
+    } // SHIELD
     with_application_storage_write(scope, |c| {
         c.execute(
             "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
@@ -3532,7 +3850,7 @@ fn publish_alarm_if_transaction_dirty(scope: &str) -> Option<i64> {
 }
 
 pub fn due_alarm_entry(scope: &str, now_ms: i64) -> anyhow::Result<Option<(i64, i64)>> { // SHIELD
-    with(scope, |c| {
+    let due: Option<(i64, i64)> = with(scope, |c| { // SHIELD
         c.query_row(
             "SELECT at_ms,retry FROM _cf_ALARM WHERE scope=?1 AND at_ms<=?2",
             rusqlite::params![scope, now_ms],
@@ -3542,7 +3860,8 @@ pub fn due_alarm_entry(scope: &str, now_ms: i64) -> anyhow::Result<Option<(i64, 
     })
     .transpose()
     .map(Option::flatten) // SHIELD
-    .context("read the due alarm") // SHIELD
+    .context("read the due alarm")?; // SHIELD
+    Ok(due.map(|(at_ms, retry)| (at_ms, retry + refused_alarm(scope).map_or(0, |refused| refused.times)))) // SHIELD
 }
 
 fn alarm_state(scope: &str) -> anyhow::Result<Option<(i64, i64)>> { // SHIELD
@@ -3651,18 +3970,33 @@ pub fn finish_alarm_handler_with_retry_policy(
     if active.generation != current_generation {
         return;
     }
-    if succeeded {
+    let saved = if succeeded { // SHIELD
         with(scope, |connection| {
             connection.execute(
                 "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2",
                 rusqlite::params![scope, active.fired_at_ms],
             )
-        });
-        publish_alarm(scope);
+        })
+        .transpose()
+        .map(drop)
     } else {
-        bump_alarm_with_policy(scope, now_ms, retry_counts_against_limit, active.extra); // SHIELD
-    } // SHIELD
-} // SHIELD
+        bump_alarm_with_policy(scope, now_ms, retry_counts_against_limit, active.extra) // SHIELD
+    }; // SHIELD
+    let refused = saved.err().map(|error| { // SHIELD
+        tracing::warn!(event = "alarm_outcome_not_recorded", %scope, %error); // SHIELD
+        let before = refused_alarm(scope).map_or(0, |refused| refused.times); // SHIELD
+        let now_ms = crate::js::unix_now_ms(); // SHIELD
+        let again = cellobjects_engine_logic::alarm::alarm_retry(now_ms, before, 0, false); // SHIELD
+        let again_ms = again.expect("what does not count is never given up"); // SHIELD
+        RefusedAlarm { generation: active.generation, times: before + 1, again_ms } // SHIELD
+    }); // SHIELD
+    dbs(|dbs| { // SHIELD
+        if let Some(cell) = dbs.borrow_mut().get_mut(scope) { // SHIELD
+            cell.refused_alarm = refused; // SHIELD
+        } // SHIELD
+    }); // SHIELD
+    publish_alarm(scope);
+}
 
 pub fn engine_deaths_give_up(scope: &str, extra: i64, now_ms: i64) -> anyhow::Result<bool> { // SHIELD
     let read = with(scope, |c| { // SHIELD
@@ -3698,15 +4032,21 @@ pub fn engine_deaths_give_up(scope: &str, extra: i64, now_ms: i64) -> anyhow::Re
     Ok(true)
 }
 
-pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bool, extra: i64) { // SHIELD
+fn bump_alarm_with_policy(
+    scope: &str,
+    now_ms: i64,
+    counts_against_limit: bool,
+    extra: i64,
+) -> rusqlite::Result<()> { // SHIELD
     with(scope, |c| {
-        let (retry, counted_retry): (i64, i64) = c
+        let counts = c
             .query_row(
                 "SELECT retry,counted_retry FROM _cf_ALARM WHERE scope=?1",
                 [scope],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap_or((0, 0));
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)), // SHIELD
+            ) // SHIELD
+            .optional()?;
+        let (retry, counted_retry) = counts.unwrap_or((0, 0)); // SHIELD
         let (retry, counted_retry) = (retry + extra, counted_retry + extra); // SHIELD
         match cellobjects_engine_logic::alarm::alarm_retry( // SHIELD
             now_ms,
@@ -3714,23 +4054,20 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
             counted_retry,
             counts_against_limit,
         ) {
-            None => {
-                let _ = c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope]);
-            }
-            Some(at_ms) => {
-                let _ = c.execute(
-                    "UPDATE _cf_ALARM SET at_ms=?2, retry=?3+1, \
-                       counted_retry=?4+?5 WHERE scope=?1", // SHIELD for lines 3722-3723
-                    rusqlite::params![
-                        scope,
-                        at_ms,
-                        retry,
-                        counted_retry,
-                        i64::from(counts_against_limit)
-                    ],
-                );
-            }
-        }
-    });
-    publish_alarm(scope);
-}
+            None => c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope]), // SHIELD
+            Some(at_ms) => c.execute( // SHIELD
+                "UPDATE _cf_ALARM SET at_ms=?2, retry=?3+1, \
+                   counted_retry=?4+?5 WHERE scope=?1", // SHIELD for lines 4059-4060
+                rusqlite::params![
+                    scope,
+                    at_ms,
+                    retry,
+                    counted_retry,
+                    i64::from(counts_against_limit) // SHIELD
+                ], // SHIELD
+            ), // SHIELD
+        } // SHIELD
+        .map(drop) // SHIELD
+    }) // SHIELD
+    .unwrap_or(Ok(())) // SHIELD
+} // SHIELD

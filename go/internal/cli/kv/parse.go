@@ -34,7 +34,7 @@ type command struct {
 	prefix        string
 	bounds        common.Bounds
 	json          bool
-	fleet         common.FleetFlags
+	fleet         common.AppFlags
 	unsafePublic  bool
 }
 

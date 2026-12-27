@@ -27,13 +27,9 @@ pub struct InputGate {
     around: HashMap<EventId, Option<EventId>>, // SHIELD
     work: HashMap<u64, EventId>, // SHIELD
     closing: Option<EventId>, // SHIELD
-}
+} // SHIELD
 
 impl InputGate {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn is_open(&self) -> bool {
         self.running.is_empty() // SHIELD
     } // SHIELD
@@ -83,7 +79,7 @@ impl InputGate {
     } // SHIELD
 
     pub fn enters(&self, section: Option<EventId>) -> bool { // SHIELD
-        self.is_open() || (self.live(section).is_some() && self.admits(section)) // SHIELD
+        self.is_unused() || (self.live(section).is_some() && self.admits(section)) // SHIELD
     } // SHIELD
 
     fn could_start(&self, waiting: &Waiting) -> bool { // SHIELD

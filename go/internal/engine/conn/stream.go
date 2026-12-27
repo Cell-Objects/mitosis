@@ -84,7 +84,7 @@ type sendStream struct {
 func (s *sendStream) unbind() {
 	if s.bound {
 		s.bound = false
-		s.c.boundSends--
+		s.c.untaken.giveBack(1)
 	}
 }
 
@@ -104,21 +104,19 @@ type chunkOut struct {
 type SendStream struct{ s *sendStream }
 
 func (c *core) openStream(owner Owner, length int64) (*SendStream, error) {
-	if len(owner.Cell) > maxCell {
-		return nil, errors.New("cell name too long")
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.openLocked(owner, length)
-}
-
-func (c *core) openLocked(owner Owner, length int64) (*SendStream, error) {
 	if c.err != nil {
 		return nil, c.err
 	}
-	if c.boundSends >= c.lim.Streams {
+	if !c.untaken.open(1) {
 		return nil, &StreamError{Code: wire.StreamCode_STREAM_CODE_LIMIT, Message: "too many open streams", BeforeBody: true}
 	}
+	c.untaken.bytes++
+	return c.announce(owner, length), nil
+}
+
+func (c *core) announce(owner Owner, length int64) *SendStream {
 	c.lastSend++
 	now := time.Now()
 	s := &sendStream{
@@ -126,7 +124,6 @@ func (c *core) openLocked(owner Owner, length int64) (*SendStream, error) {
 		wake: make(chan struct{}, 1), gone: make(chan struct{}), progress: now, bound: true,
 	}
 	c.sends[s.handle] = s
-	c.boundSends++
 	open := &wire.StreamOpen{}
 	if length >= 0 {
 		open.Length = proto.Uint64(uint64(length))
@@ -135,7 +132,7 @@ func (c *core) openLocked(owner Owner, length int64) (*SendStream, error) {
 		buf:  encodeStream(owner.head(), s.handle, frameOpen, open),
 		sent: func() { s.opened = true; s.schedule() },
 	})
-	return &SendStream{s}, nil
+	return &SendStream{s}
 }
 
 func (s *sendStream) schedule() {
@@ -346,10 +343,14 @@ func (w *SendStream) EndHeld(ticket *wire.Ticket) error {
 		s.resetLocked(err.Code, err.Message, err)
 		return err
 	}
-	s.ended = true
-	s.out.push(chunkOut{buf: encodeStream(head{}, s.handle, frameEnd, &wire.StreamEnd{Ticket: ticket}), end: true})
-	s.schedule()
+	s.last(encodeStream(head{}, s.handle, frameEnd, &wire.StreamEnd{Ticket: ticket}))
 	return nil
+}
+
+func (s *sendStream) last(buf *buffer) {
+	s.ended = true
+	s.out.push(chunkOut{buf: buf, end: true})
+	s.schedule()
 }
 
 func (w *SendStream) Reset(code wire.StreamCode, text string) {
@@ -357,6 +358,16 @@ func (w *SendStream) Reset(code wire.StreamCode, text string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w.s.resetLocked(code, text, &StreamError{Code: code, Message: text, BeforeBody: w.s.sent == 0})
+}
+
+func (w *SendStream) ResetAfter(code wire.StreamCode, text string) {
+	s, c := w.s, w.s.c
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s.writable() != nil {
+		return
+	}
+	s.last(encodeStream(head{}, s.handle, frameReset, &wire.StreamReset{Code: code, Message: cleanText(text)}))
 }
 
 type recvStream struct {
@@ -378,6 +389,7 @@ type recvStream struct {
 	owed     int64
 	granting bool
 	moving   bool
+	tells    bool
 	waits    bool
 	told     uint64
 	hasTold  bool
@@ -387,6 +399,9 @@ type recvStream struct {
 	endErr    error
 	err       error
 	finished  bool
+
+	why    *StreamError
+	broken chan struct{}
 
 	wake     chan struct{}
 	progress time.Time
@@ -437,7 +452,7 @@ func (c *core) refuse(handle uint64, owner Owner, code wire.StreamCode) error {
 		return ErrNoStream
 	}
 	s.claimed = true
-	s.cancel(code)
+	s.cancel(code, "")
 	return nil
 }
 
@@ -473,7 +488,7 @@ func (s *recvStream) grant() {
 	s.c.pushControl(frame{build: func() *buffer {
 		s.granting = false
 		n := s.owed
-		waits := s.waits && s.buf.len() == 0
+		waits := s.waits && s.buf.len() == 0 && (!s.tells || s.empty())
 		s.waits = false
 		if s.terminal || s.cancelled || n == 0 && !waits {
 			return nil
@@ -489,8 +504,12 @@ func (s *recvStream) grant() {
 	}})
 }
 
+func (s *recvStream) empty() bool {
+	return !s.waiting.IsZero() && s.buf.len() == 0 && s.held == 0
+}
+
 func (s *recvStream) tellWaits() {
-	if s.c.handleBit != engineBit || !s.accepted || s.waits {
+	if s.c.handleBit != engineBit && !s.tells || !s.accepted || s.waits {
 		return
 	}
 	if s.hasTold && s.told == s.received {
@@ -498,6 +517,19 @@ func (s *recvStream) tellWaits() {
 	}
 	s.waits = true
 	s.grant()
+}
+
+func (r *RecvStream) TellWaits() {
+	s, c := r.s, r.s.c
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r.gen != s.gen {
+		return
+	}
+	s.tells = true
+	if s.empty() {
+		s.tellWaits()
+	}
 }
 
 func (r *RecvStream) Next(ctx context.Context) (*Chunk, error) {
@@ -555,6 +587,9 @@ func (k *Chunk) Release() {
 		if s.owed >= s.window/2 {
 			s.grant()
 		}
+		if s.tells && s.empty() {
+			s.tellWaits()
+		}
 	}
 	s.finish()
 }
@@ -576,7 +611,8 @@ func (s *recvStream) resize() {
 	if c.poolShort && c.pool >= c.lim.StreamPool/4 {
 		c.poolShort = false
 	}
-	if grow := min(s.window, c.lim.StreamWindow-s.window); grow > 0 && !c.poolShort {
+	heldUp := s.credit < c.lim.StreamFloor/2 && !s.granting
+	if grow := min(s.window, c.lim.StreamWindow-s.window); heldUp && grow > 0 && !c.poolShort {
 		if c.pool >= grow {
 			c.pool -= grow
 			s.window += grow
@@ -620,25 +656,61 @@ func (s *recvStream) abandon(err error) {
 	notify(s.wake)
 }
 
-func (s *recvStream) failLocked(err error) { s.abandon(err) }
+func (s *recvStream) failLocked(err error) {
+	s.broke(&StreamError{Code: wire.StreamCode_STREAM_CODE_DISCONNECTED, Message: err.Error()})
+	s.abandon(err)
+}
 
-func (r *RecvStream) Cancel(code wire.StreamCode) {
-	r.s.c.mu.Lock()
-	defer r.s.c.mu.Unlock()
-	if r.gen == r.s.gen {
-		r.s.cancel(code)
+func (s *recvStream) broke(why *StreamError) {
+	if s.why != nil || s.cancelled || s.finished {
+		return
+	}
+	s.why = why
+	if s.broken != nil {
+		close(s.broken)
 	}
 }
 
-func (s *recvStream) cancel(code wire.StreamCode) {
+func (r *RecvStream) Broken() <-chan struct{} {
+	s, c := r.s, r.s.c
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s.broken == nil {
+		s.broken = make(chan struct{})
+		if s.why != nil {
+			close(s.broken)
+		}
+	}
+	return s.broken
+}
+
+func (r *RecvStream) Why() *StreamError {
+	r.s.c.mu.Lock()
+	defer r.s.c.mu.Unlock()
+	return r.s.why
+}
+
+func (r *RecvStream) Cancel(code wire.StreamCode) { r.CancelWith(code, "") }
+
+func (r *RecvStream) CancelWith(code wire.StreamCode, text string) {
+	r.s.c.mu.Lock()
+	defer r.s.c.mu.Unlock()
+	if r.gen == r.s.gen {
+		r.s.cancel(code, text)
+	}
+}
+
+func (s *recvStream) cancel(code wire.StreamCode, text string) {
 	if s.cancelled || s.finished || s.c.err != nil {
 		return
 	}
 	s.cancelled = true
 	s.unbind()
-	s.abandon(&StreamError{Code: code})
+	s.abandon(&StreamError{Code: code, Message: text})
 	if !s.terminal {
-		s.c.pushControl(frame{buf: encodeStream(head{}, s.handle, frameCancel, &wire.StreamCancel{Code: code})})
+		s.c.pushControl(frame{
+			buf: encodeStream(head{}, s.handle, frameCancel, &wire.StreamCancel{Code: code, Message: cleanText(text)}),
+		})
 	}
 	s.finish()
 }
@@ -661,6 +733,9 @@ func (r *RecvStream) Transfer(to Owner) (*RecvStream, error) {
 	close(s.wake)
 	s.wake = make(chan struct{}, 1)
 	s.waiting = time.Time{}
+	if s.tells {
+		s.tells, s.waits = false, false
+	}
 	return &RecvStream{s, s.gen}, nil
 }
 
@@ -714,7 +789,8 @@ func (c *core) endStreams(code wire.StreamCode, handles []uint64) {
 		}
 		if s := c.recvs[h]; s != nil {
 			s.claimed = true
-			s.cancel(code)
+			s.broke(&StreamError{Code: code})
+			s.cancel(code, "")
 		}
 	}
 }
@@ -917,8 +993,10 @@ func (s *recvStream) file(k *Chunk) {
 }
 
 func (s *recvStream) mismatch(text string) {
-	s.cancel(wire.StreamCode_STREAM_CODE_LENGTH_MISMATCH)
-	s.err = &StreamError{Code: wire.StreamCode_STREAM_CODE_LENGTH_MISMATCH, Message: text, Remote: true}
+	why := &StreamError{Code: wire.StreamCode_STREAM_CODE_LENGTH_MISMATCH, Message: text, Remote: true}
+	s.broke(why)
+	s.cancel(why.Code, "")
+	s.err = why
 }
 
 func (s *recvStream) end(m proto.Message) {
@@ -927,11 +1005,14 @@ func (s *recvStream) end(m proto.Message) {
 	if s.endErr = io.EOF; s.length >= 0 && s.received != uint64(s.length) {
 		s.endErr = &StreamError{Code: wire.StreamCode_STREAM_CODE_LENGTH_MISMATCH, Message: "fewer bytes than declared", Remote: true}
 	}
-	if end, ok := m.(*wire.StreamEnd); ok && end.GetTicket() != nil && s.endErr == io.EOF && !s.cancelled {
+	if end, ok := m.(*wire.StreamEnd); ok && (end.GetTicket() != nil || s.tells) && s.endErr == io.EOF && !s.cancelled {
 		s.file(&Chunk{Ticket: end.GetTicket(), charge: ChunkOverhead})
 	}
 	if reset, ok := m.(*wire.StreamReset); ok {
 		s.endErr = &StreamError{Code: reset.GetCode(), Message: cleanText(reset.GetMessage()), Remote: true}
+	}
+	if why, ok := errors.AsType[*StreamError](s.endErr); ok {
+		s.broke(why)
 	}
 	notify(s.wake)
 	if s.cancelled {
@@ -960,7 +1041,7 @@ func (s *sendStream) control(m proto.Message) error {
 		}
 		s.reader = to
 	case *wire.StreamCancel:
-		err := &StreamError{Code: m.GetCode(), Remote: true, BeforeBody: s.sent == 0}
+		err := &StreamError{Code: m.GetCode(), Message: cleanText(m.GetMessage()), Remote: true, BeforeBody: s.sent == 0}
 		s.resetLocked(wire.StreamCode_STREAM_CODE_CANCELLED, "", err)
 		s.left()
 	case *wire.StreamDone:

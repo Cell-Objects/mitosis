@@ -1,3 +1,8 @@
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
 if (!__cellobjects.__buffer) (() => {
   const __kMaxLength = 2147483647;
   const __kStringMaxLength = 536870888;
@@ -110,6 +115,10 @@ if (!__cellobjects.__buffer) (() => {
         return n === out.length ? out : out.subarray(0, n);
       }
     }
+  };
+  __cellobjects.__fitsAText = (characters) => { // SHIELD
+    if (characters >= 128 * 1024 * 1024) // SHIELD
+      throw new RangeError("Invalid string length"); // SHIELD
   };
   const __decodeStr = (bytes, enc) => {
     switch (enc) {
@@ -308,6 +317,8 @@ if (!__cellobjects.__buffer) (() => {
       s = Math.min(Math.max(s, 0), len);
       e = Math.min(Math.max(e, s), len);
       if (e <= s) return "";
+      __cellobjects.__fitsAText((e - s) * (enc === "hex" ? 2 // SHIELD
+        : enc === "utf16le" ? 1 / 2 : enc.startsWith("base64") ? 4 / 3 : 1)); // SHIELD
       return __decodeStr(this.subarray(s, e), enc);
     }
     equals(other) {

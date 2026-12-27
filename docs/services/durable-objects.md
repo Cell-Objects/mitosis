@@ -12,8 +12,6 @@ The [counter example](../../examples/counter) keeps a counter in the key-value
 storage of a Durable Object, and it uses `idFromName()` to give each name a
 separate counter.
 
-<!-- cellobjects-example: counter -->
-
 ## API
 
 - `env.COUNTER.idFromName(name)` returns an id, and `env.COUNTER.get(id)`
@@ -37,17 +35,25 @@ separate counter.
 cellobjects creates the object at the first call on a stub, not at `get()`.
 
 `idFromName()` derives a 64-digit hexadecimal id with HMAC-SHA-256 over the
-name, under a key that cellobjects builds from the script name and the class name.
+name, under a key that cellobjects builds from the first name of the script and the
+class name.
 One name therefore reaches one object from every node. `ctx.id.name` holds the
 name when it is 1024 UTF-8 bytes or less, as on Cloudflare; a longer name still
 routes correctly.
+
+A `class_name` has ASCII letters, digits, `_` and `$`, at most 190 of them,
+because each object is stored under the name of its class. `cellobjects deploy`
+and `cellobjects dev` refuse another one. The code can keep its name: write
+`export { Räume as Rooms }`, and the `class_name` is `Rooms`.
 
 `newUniqueId()` draws random bytes, so keep its `toString()` form to reach the
 object again. `idFromString()` verifies the HMAC, so cellobjects refuses an id from a
 different namespace.
 
-A rename of the Worker script therefore reaches new, empty objects, and the old
-objects keep their storage under the old ids.
+A script that gets a new name with `cellobjects deploy --rename OLD` keeps its
+objects. With `--replace OLD` it begins with new, empty ones, and the old objects
+keep their storage. See
+[an application of several scripts](../README.md#an-application-of-several-scripts).
 
 ## Ownership and the single-threaded model
 
@@ -60,6 +66,32 @@ each stub call to the owner node.
 
 Inside the cell, one synchronous turn runs at a time. An event that awaits can
 overlap another event unless `blockConcurrencyWhile()` closes the input gate.
+
+Calls that one caller makes to one object without waiting between them, such as
+`stub.a(); stub.b()`, begin there in the order in which they were made:
+`fetch()` and methods alike, also through two stubs. The second does not wait
+for the end of the first, so the two overlap as soon as the first awaits. An
+object is one caller, whichever of its events makes the call: a chat room that
+passes each message on to another object passes them on in the order in which
+they came. In a stateless Worker, each request is a caller of its own.
+
+The order has two limits:
+
+- It holds when the caller runs on the object's own node. Calls that come from
+  another node can begin in another order. Where the order matters, `await` the
+  first call before the second. Between two events, send a number along.
+- A call that has reached the object waits at most about 5 seconds for an
+  earlier one that has not. Then it begins before that one, and nobody gets an
+  error: only the node's log says so (`call_order_given_up`).
+
+A deploy that forces an object onto the new code stops the calls that still wait
+for it ([README](../README.md), `CELLOBJECTS_DEPLOY_MAX_AGE_S`). The node makes
+such a call again, and the caller notices nothing. One kind of call fails
+instead: a `fetch()` with a streamed body, such as a `ReadableStream`, from the
+object's own node. It rejects with a `DurableObjectRoutingError` whose
+`retryable` is `true`. The object has seen nothing of it, so call it again with a
+new stream. If the body is small, send it as text or bytes, and the node repeats
+the call itself.
 
 An open `storage.transaction()` holds back everything that does not belong to
 it: new events, and also the events that already run, with their storage calls,
@@ -78,6 +110,32 @@ cellobjects holds a response until a durability proof covers every write that th
 response can reveal, as the Cloudflare
 [output gate](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/)
 does, so an application does not have to `await` a `put()`.
+
+Storage calls count in the order in which they are made, also when nobody
+awaits them: after `delete("k"); put("k", 1)` there is a `k`. The `put()` and
+`delete()` calls with no `await` between them are saved together, so a crash
+leaves all of them or none. `deleteAll()`, `setAlarm()`, `deleteAlarm()`,
+`storage.kv`, and a SQL statement that writes are each saved on their own,
+after the calls before them; so one of them between two `put()` calls parts
+them into two saves. On Cloudflare all of a turn is one save.
+
+A value that is too large fails only its own `put()`. If the database itself
+does not take what a storage call saves, for example because the disk is full,
+the object is reset, as on Cloudflare: its requests get an error, also when
+nobody awaited the call; what it sends after the call does not leave; and its
+next request finds a new instance, which reads what was saved before. A SQL
+statement that fails outside a transaction throws in the code that ran it, and
+the object goes on. If the write that ends an alarm's run is refused, the alarm
+runs again after 2 s, then after 4 s, and so on up to 128 s, and `retryCount`
+counts these runs.
+
+Each reset, also one by `ctx.abort()` or by a limit, closes the WebSockets that
+the object took with `accept()` or opened itself, with the code 1011 and the
+words `the Durable Object was reset`. The reason is in the node's log. Those of
+`ctx.acceptWebSocket()` stay open.
+
+What an object sends from inside `transactionSync()` leaves after the
+transaction, and waits for the proof of its writes.
 
 The output gate holds each WebSocket frame only for its own proof, so a
 `webSocketMessage()` handler that sends and then awaits delivers that frame
@@ -113,24 +171,50 @@ store.
 
 cellobjects does not answer a successful `setAlarm()` until a durable wake entry in
 the bucket covers the alarm. A hibernated cell fires its alarm on its owner
-node. One node holds the waker role, and it wakes only a cell whose owner
-stopped.
+node, which looks at its due entries every second. When a node stops or dies,
+another living node takes over its entries
+([guarantees](../guarantees.md#how-an-alarm-is-found-again)).
+
+## A new deployment
+
+An object that is not in memory starts with the new code. One that is in memory
+starts again at its first quiet moment: no request, no alarm handler, and no
+regular WebSocket is active in it. It keeps its storage and its hibernatable
+WebSockets, and loses what it had in memory. Until then it goes on with the old
+code, and new requests enter it.
+
+An object that is never quiet runs the old code for 50 to 60 seconds, and longer
+if more than 128 objects of a node are like that. Then its work is cancelled and
+its regular WebSockets close with code 1012. In that time the Worker is new and
+the object is old. So keep a method for one more deployment after its last
+caller is gone, and call a new method only one deployment after you have added
+it. An object with many visitors is quiet more often if its requests are short,
+and if its WebSockets hibernate (`ctx.acceptWebSocket()`).
+
+The [README](../README.md#deploy-an-application) has the settings.
 
 ## Differences from Cloudflare
 
 - cellobjects makes no placement, migration, or jurisdiction promise. A cell runs on
   a node of your fleet, and `newUniqueId({ jurisdiction })` and
   `namespace.jurisdiction()` throw.
-- The key of a namespace contains the script name, so a rename of the script
-  changes every id that `idFromName()` derives.
-- A `migrations` entry accepts `tag` and `new_sqlite_classes` only. A class
-  rename, a class delete, and a class transfer stop the deployment.
-- A Durable Object event keeps pending I/O active after the handler returns, so
-  a timer or a subrequest does not require `ctx.waitUntil()`.
+- A `migrations` entry accepts `tag` and `new_sqlite_classes` only. An entry that
+  renames, deletes or transfers a class stops the deployment.
+- Without such an entry, nothing stops you: a class that has another name in the
+  code is a new class, with new, empty objects, and the old ones stay in the
+  bucket. Cloudflare refuses a version that lacks a class which has objects. Keep
+  the names of your classes.
+- A Durable Object event keeps pending I/O active after the handler returns or
+  throws, so
+  a timer or a subrequest does not require `ctx.waitUntil()`. An upload that
+  still waits for bytes stays open, until the other server closes it or the
+  object is reset or stops.
 - The imported `waitUntil()` and `ctx.waitUntil()` can add work while previously
   registered background work remains active.
 - An RPC stub cannot cross an isolate boundary. See
   [RPC](../cloudflare-compat.md#rpc).
+- A method of an object cannot take or return a stream, or return a WebSocket.
+  Use `stub.fetch()` for both.
 - An outbound WebSocket does not continue after the object moves to another
   node.
 - `SqlStorage.Cursor.toArray()` gives a cellobjects-specific error near the V8 heap
@@ -166,9 +250,10 @@ stopped.
   can expose. A cellobjects-generated failure that exposes no object value returns
   immediately.
 - Outside an explicit transaction, a SQL write cursor must finish before a
-  response, an outbound effect, or `storage.sync()`. An unfinished `RETURNING`
-  cursor holds uncommitted writes, so cellobjects rejects that output with an error.
-  A read cursor can remain open.
+  response, an outbound effect, or `storage.sync()`. The first 1 MiB of the rows
+  of a `RETURNING` statement is read when it begins, so only a longer answer can
+  be left unfinished. Its writes are not committed then, and cellobjects rejects
+  that output with an error. A read cursor can remain open; `deleteAll()` ends it.
 
 The [Cloudflare compatibility](../cloudflare-compat.md#services) page
 lists the runtime APIs and the unsupported services.

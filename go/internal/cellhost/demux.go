@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/actor"
@@ -125,16 +126,33 @@ type Request struct {
 	cell       *cell
 	caller     *request
 	generation uint64
+	script     string
 	request    *conn.Request[*wire.FromEngine]
 }
 
 func (r *Request) Generation() uint64 { return r.generation }
+
+func (r *Request) Script() string { return r.script }
+
+func (r *Request) VisitorHost() string {
+	if r.caller == nil {
+		return ""
+	}
+	return r.caller.chain.Visitor
+}
 
 func (r *Request) Cell() string { return r.Message.GetCell() }
 
 func (r *Request) Epoch() uint64 { return r.Message.GetEpoch() }
 
 func (r *Request) ReqID() uint64 { return r.Message.GetReqId() }
+
+func (r *Request) CellGone() <-chan struct{} {
+	if r.cell == nil {
+		return nil
+	}
+	return r.cell.gone
+}
 
 func (r *Request) CallerLeft() bool {
 	r.host.mu.Lock()
@@ -148,7 +166,9 @@ func (r *Request) Owner() conn.Owner {
 
 var ErrAnswered = conn.ErrAnswered
 
-func (r *Request) Reply(m *wire.ToEngine) error { return r.request.Reply(m) }
+func (r *Request) Reply(m *wire.ToEngine, uploads ...*conn.Upload) error {
+	return r.request.Reply(m, uploads...)
+}
 
 func (r *Request) GiveSocket(id uint64, cell string) {
 	r.host.mu.Lock()
@@ -247,7 +267,7 @@ func channelOf(c wire.Channel) (core.Channel, bool) {
 	return 0, false
 }
 
-func (h *Host) Handle(ctx context.Context, node *conn.Node, m *wire.FromEngine) {
+func (h *Host) Handle(ctx context.Context, node *conn.Node, log *slog.Logger, m *wire.FromEngine) {
 	kind := kindOf(m)
 	switch kind {
 	case KindAlarmMoved:
@@ -261,9 +281,8 @@ func (h *Host) Handle(ctx context.Context, node *conn.Node, m *wire.FromEngine) 
 		return
 	case KindCancelEgress:
 		return
-	case KindFacet:
 	case KindPageRunRequest, KindHoldOutput, KindFetch, KindDoCall, KindSvcCall, KindSvcRpc, KindAssetCall,
-		KindQueueDispatch, KindR2, KindKvBlob, KindTcp, KindContainer, KindWsConnect, KindAnswered, KindRetired,
+		KindQueueDispatch, KindR2, KindKvBlob, KindFacet, KindTcp, KindContainer, KindWsConnect, KindAnswered, KindRetired,
 		KindWsOut, KindWsInStarted, KindCaptureDone, KindGenerationDrained, KindEngineMem, KindWsState,
 		KindWsAutoResponse, KindWsTaken:
 	}
@@ -275,13 +294,20 @@ func (h *Host) Handle(ctx context.Context, node *conn.Node, m *wire.FromEngine) 
 	case fault != nil:
 		h.dropped.Add(1)
 		traceRefused(m, fault)
-		h.log.Warn("dropped an engine event that names what the engine does not hold", "event", "cellhost_event_dropped",
-			"kind", int32(kind), "cell", m.GetCell(), "epoch", m.GetEpoch(), "req_id", m.GetReqId(), "reason", fault.GetMessage())
+		h.logOf(log).Warn("dropped an engine event that names what the engine does not hold", "event", "cellhost_event_dropped",
+			"kind", int32(kind), "claimed", m.GetCell(), "epoch", m.GetEpoch(), "req_id", m.GetReqId(), "reason", fault.GetMessage())
 	case route.event != nil:
 		route.event(ctx, &Event{Node: node, Message: m})
 	case kind != KindRetired:
 		h.dropped.Add(1)
 	}
+}
+
+func (h *Host) logOf(engine *slog.Logger) *slog.Logger {
+	if engine == nil {
+		return h.log
+	}
+	return engine
 }
 
 func (h *Host) turnReport(node *conn.Node, m *wire.FromEngine) {
@@ -308,20 +334,19 @@ func (h *Host) saved(c *cell, positions *wire.GatePositions, source string) {
 	}
 }
 
-func (h *Host) Serve(ctx context.Context, node *conn.Node, r *conn.Request[*wire.FromEngine]) func() {
+func (h *Host) Serve(ctx context.Context, node *conn.Node, log *slog.Logger, r *conn.Request[*wire.FromEngine]) func() {
 	m := r.Message
 	kind := kindOf(m)
 	h.mu.Lock()
 	route, routed := h.routes[kind]
 	c, fault := h.check(node, m, true, route.unchecked)
 	caller := h.requests[m.GetReqId()]
-	var app string
-	var generation uint64
+	var call WorkerCall
 	if fault == nil && !route.unchecked {
 		if c != nil {
-			app, generation = c.app, c.placement.Generation
+			call = WorkerCall{App: c.app, Generation: c.placement.Generation}
 		} else if caller != nil {
-			app, generation = caller.app, caller.generation
+			call = caller.call
 		}
 	}
 	h.mu.Unlock()
@@ -331,14 +356,23 @@ func (h *Host) Serve(ctx context.Context, node *conn.Node, r *conn.Request[*wire
 	if fault != nil {
 		h.refused.Add(1)
 		traceRefused(m, fault)
-		h.log.Warn("refused an engine request", "event", "cellhost_request_refused", "kind", int32(kind),
-			"cell", m.GetCell(), "epoch", m.GetEpoch(), "req_id", m.GetReqId(), logline.ErrorText(fault.GetKind().String()), "reason", fault.GetMessage())
+		level := slog.LevelWarn
+		if fault.GetKind() == wire.ErrorKind_ERROR_KIND_UNSUPPORTED && registry.FromEngine[registry.Number(kind)].Use == registry.Refused {
+			level = slog.LevelDebug
+		}
+		h.logOf(log).Log(ctx, level, "refused an engine request", "event", "cellhost_request_refused", "kind", int32(kind),
+			"claimed", m.GetCell(), "epoch", m.GetEpoch(), "req_id", m.GetReqId(), logline.ErrorText(fault.GetKind().String()), "reason", fault.GetMessage())
 		return func() { _ = r.Refuse(fault.GetKind(), fault.GetMessage()) }
 	}
 	h.work.Add(1)
 	return func() {
 		defer h.work.Done()
-		route.request.Serve(ctx, &Request{App: app, Node: node, Message: m, host: h, cell: c, caller: caller, generation: generation, request: r})
+		if caller != nil {
+			ctx = WithChain(ctx, caller.chain)
+		}
+		route.request.Serve(ctx, &Request{
+			App: call.App, Node: node, Message: m, host: h, cell: c, caller: caller, generation: call.Generation, script: call.Script, request: r,
+		})
 	}
 }
 
@@ -363,7 +397,8 @@ func (h *Host) check(node *conn.Node, m *wire.FromEngine, request, unchecked boo
 	}
 	id := m.GetReqId()
 	if id == 0 {
-		if request {
+		ofCell := c != nil && registry.FromEngine[registry.Number(kindOf(m))].Owner == registry.OfCell
+		if request && !ofCell {
 			return fault(wire.ErrorKind_ERROR_KIND_INVALID_ARGUMENT, "the request names no running request")
 		}
 		return c, nil

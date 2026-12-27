@@ -7,7 +7,7 @@ pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/cellobjects.engine.v1.rs"));
 }
 
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 pub const MAX_CONSOLE_TEXT: usize = 8 * 1024;
 
@@ -20,6 +20,7 @@ pub fn console_record(level: v1::ConsoleLevel, text: &str, at_ms: i64) -> v1::Co
         level: level as i32,
         text: text[..end].to_string(),
         at_ms,
+        ..Default::default()
     }
 }
 

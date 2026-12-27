@@ -11,21 +11,22 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/cli/common"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/r2"
 )
 
 type command struct {
-	verb   string
-	bucket string
-	keys   []string
-	path   *string
-	http   r2.HTTPMetadata
-	custom map[string]string
-	prefix string
-	bounds common.Bounds
-	direct bool
-	fleet  common.FleetFlags
-	json   bool
+	verb                  string
+	bucket, stored, place string
+	keys                  []string
+	path                  *string
+	http                  r2.HTTPMetadata
+	custom                map[string]string
+	prefix                string
+	bounds                common.Bounds
+	direct                bool
+	fleet                 common.AppFlags
+	json                  bool
 }
 
 type httpFlag struct {
@@ -57,7 +58,7 @@ func parse(env *common.Env, args []string) (c command, wantsHelp bool, err error
 		return command{}, false, common.Usagef("cellobjects r2 needs an r2 bucket name")
 	}
 	c.bucket = args[1]
-	if !validResourceName(c.bucket) {
+	if !scope.ValidResourceName(c.bucket) {
 		return command{}, false, common.Usagef("invalid r2 bucket name %s: use letters, digits, `-` and `_` "+
 			"(not starting with `-`), at most 64 characters", common.DebugString(c.bucket))
 	}
@@ -200,6 +201,9 @@ func (c *command) checkOther(pipe, writeFlags bool) error {
 }
 
 func (c *command) checkDirect(env *common.Env) error {
+	if c.fleet.App != (scope.App{}) {
+		return common.Usagef("cellobjects r2 --direct takes a bucket that no fleet is in, and so no --app")
+	}
 	if c.fleet.Bucket.IsNone() || c.fleet.Endpoint.IsNone() {
 		return common.Usagef("cellobjects r2 --direct needs --bucket s3://<bucket> and --endpoint https://<host> " +
 			"on the command line; it never takes CELLOBJECTS_BUCKET or S3_ENDPOINT, which name the fleet")
@@ -258,16 +262,4 @@ func parseMetadata(text string) (map[string]string, error) {
 		custom[name] = value
 	}
 	return custom, nil
-}
-
-func validResourceName(name string) bool {
-	if name == "" || len(name) > 64 || name[0] == '-' {
-		return false
-	}
-	for _, c := range []byte(name) {
-		if c != '-' && c != '_' && (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
-			return false
-		}
-	}
-	return true
 }

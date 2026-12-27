@@ -4,22 +4,6 @@ part of a file; the licence of the whole is in LICENSE and NOTICE.
 
 ==============================================================================
 
-Byte-compatible LZ4 block compression for `superfly/ltx` v0.5.2.
-
-This is a Rust port of `pierrec/lz4` v4.1.23's fast block compressor.
-`superfly/ltx` uses that implementation, and valid LZ4 encoders can choose
-different matches. The ordinary `lz4_flex` encoder is format-compatible but
-does not produce the same bytes, so the LTX writer needs this small pinned
-implementation to preserve an exact-file compatibility contract.
-
-Copyright (c) 2015, Pierre Curto. The source is available under the BSD
-3-Clause license. See `LICENSE.pierrec-lz4` in this crate.
-
-For:
-  crates/ltx/src/lz4_block.rs
-
-==============================================================================
-
 Copyright (c) 2017-2022 Cloudflare, Inc.
 Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
     https://opensource.org/licenses/Apache-2.0
@@ -198,7 +182,6 @@ For:
   crates/engine-logic/isolate.rs
   crates/engine-logic/kv.rs
   crates/engine-logic/lib.rs
-  crates/engine-logic/peer.rs
   crates/engine-logic/queue.rs
   crates/engine-logic/sqlite.rs
   crates/engine-logic/sweep.rs
@@ -208,29 +191,42 @@ For:
   crates/engine/runtime/cell_runtime.rs
   crates/engine/runtime/engine_api.rs
   crates/engine/runtime/env_vars.rs
+  crates/engine/runtime/facet_table.rs
   crates/engine/runtime/fleet_clock.rs
   crates/engine/runtime/generation.rs
+  crates/engine/runtime/holder.rs
   crates/engine/runtime/host_channels.rs
   crates/engine/runtime/host_services.rs
   crates/engine/runtime/http_streams.rs
   crates/engine/runtime/js.rs
   crates/engine/runtime/js/app_start.rs
+  crates/engine/runtime/js/array_buffers.rs
   crates/engine/runtime/js/bootstrap.rs
   crates/engine/runtime/js/crypto.rs
+  crates/engine/runtime/js/facet_proofs.rs
+  crates/engine/runtime/js/facet_runs.rs
   crates/engine/runtime/js/input_gate_lifecycle.rs
+  crates/engine/runtime/js/json_cut.rs
+  crates/engine/runtime/js/loader.rs
   crates/engine/runtime/js/modules.rs
   crates/engine/runtime/js/r2_ops.rs
   crates/engine/runtime/js/sections.rs
   crates/engine/runtime/js/services/kv.js
+  crates/engine/runtime/js/services/loader.js
+  crates/engine/runtime/js/services/workflows.js
+  crates/engine/runtime/js/shared_classes.rs
   crates/engine/runtime/js/storage_ops.rs
+  crates/engine/runtime/js/tcp.rs
   crates/engine/runtime/js/turn_watch.rs
   crates/engine/runtime/js/v8_strings.rs
   crates/engine/runtime/js/websocket.rs
+  crates/engine/runtime/js/workflows.rs
   crates/engine/runtime/js/zlib.rs
   crates/engine/runtime/kv_blob.rs
   crates/engine/runtime/lib.rs
   crates/engine/runtime/memory.rs
   crates/engine/runtime/pool.rs
+  crates/engine/runtime/pool/turnless.rs
   crates/engine/runtime/queue_batching.rs
   crates/engine/runtime/queue_policy.rs
   crates/engine/runtime/reserved.rs
@@ -325,7 +321,7 @@ For:
 
 ==============================================================================
 
-cellobjects-ltx: in-process SQLite→object-store replication for cellobjects.
+cellobjects-ltx: the engine's SQLite capture and its paged VFS.
 
 Vendored 2026-08-03 from rustyriver (github.com/mikenomitch/rustyriver,
 Apache-2.0), itself a Rust reimplementation of Litestream v0.5
@@ -405,6 +401,19 @@ bundles poke at.
 
 For:
   crates/engine/runtime/js/node_events.js
+
+==============================================================================
+
+node:net for cellobjects: `isIP`, `isIPv4` and `isIPv6`, which a database
+client asks before its TLS handshake.
+
+The two patterns are the ones of Node.js (`lib/internal/net.js`, Copyright
+Node.js contributors, MIT), so that the answers are the same.
+
+Injected lazily, so an isolate that never imports node:net pays nothing.
+
+For:
+  crates/engine/runtime/js/node_net.js
 
 ==============================================================================
 

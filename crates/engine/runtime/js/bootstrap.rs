@@ -19,6 +19,7 @@ struct BootstrapSource {
     source: &'static v8::OneByteConst,
 }
 
+static_source!(WEBASSEMBLY_SOURCE, "webassembly.js"); // SHIELD
 static_source!(TEXT_ENCODING_SOURCE, "text_encoding.js");
 static_source!(URL_SEARCH_PARAMS_SOURCE, "url_search_params.js");
 static_source!(URL_SOURCE, "url.js");
@@ -35,6 +36,10 @@ static_source!(HTML_REWRITER_SOURCE, "html_rewriter.js");
 static_source!(CRYPTO_SOURCE, "crypto.js");
 
 static PRELUDE: &[BootstrapSource] = &[
+    BootstrapSource {
+        name: "webassembly.js", // SHIELD
+        source: &WEBASSEMBLY_SOURCE, // SHIELD
+    }, // SHIELD
     BootstrapSource {
         name: "text_encoding.js",
         source: &TEXT_ENCODING_SOURCE,
@@ -99,7 +104,13 @@ static POST_HARNESS: &[BootstrapSource] = &[
 static HARNESS_SOURCE: v8::OneByteConst =
     v8::String::create_external_onebyte_const(HARNESS.as_bytes());
 
-const HARNESS: &str = concat!(include_str!("harness.js"), include_str!("services/kv.js"));
+const HARNESS: &str = concat!(
+    include_str!("json.js"), // SHIELD
+    include_str!("harness.js"), // SHIELD
+    include_str!("services/kv.js"), // SHIELD
+    include_str!("services/loader.js"), // SHIELD
+    include_str!("services/workflows.js"), // SHIELD
+);
 
 fn bootstrap_code_cache() -> &'static std::sync::Mutex<BootstrapCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<BootstrapCache>> =
@@ -232,9 +243,8 @@ pub(super) fn register_class(
     let clk = v8::String::new(scope, "classes").unwrap();
     let classes = cell
         .get(scope, clk.into())
-        .unwrap()
-        .to_object(scope)
-        .unwrap();
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing Durable Object class registry"))?;
     let nk = v8::String::new(scope, name).unwrap();
     classes.set(scope, nk.into(), cls);
     Ok(())
@@ -263,7 +273,7 @@ pub(super) fn populate_cf_exports(
         .get_own_property_names(scope, Default::default())
         .ok_or_else(|| anyhow!("no module export names"))?;
     for index in 0..names.length() {
-        let name_value = names.get_index(scope, index).unwrap();
+        let name_value = names.get_index(scope, index).ok_or_else(|| anyhow!("export {index}"))?; // SHIELD
         let name = name_value.to_rust_string_lossy(scope);
         if name == "default" {
             continue;
@@ -425,7 +435,6 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
 }
 
 pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
-    let script_name = config.script_name.as_str();
     let bindings = config.bindings.as_slice();
     let r2_bindings = config.r2_bindings.as_slice();
     let d1_bindings = config.d1_bindings.as_slice();
@@ -493,7 +502,8 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
         }
         for service in services {
             lines.push_str(&format!(
-                "e[{}] = __cellobjects.__makeConfiguredServiceBinding({}, {}, {});\n", // SHIELD
+                "e[{}] = __cellobjects.__makeConfiguredServiceBinding({}, {}, {}, {});\n", // SHIELD
+                serde_json::to_string(&service.name)?, // SHIELD
                 serde_json::to_string(&service.name)?, // SHIELD
                 serde_json::to_string(&service.script)?, // SHIELD
                 serde_json::to_string(&service.entrypoint)?, // SHIELD
@@ -505,8 +515,8 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
         }
         if let Some(name) = asset_binding {
             lines.push_str(&format!(
-                "e[{:?}] = __cellobjects.__makeAssetsBinding({:?});\n",
-                name, script_name
+                "e[{:?}] = __cellobjects.__makeAssetsBinding();\n", // SHIELD
+                name // SHIELD
             ));
         }
         for name in &config.loader_bindings {
@@ -515,27 +525,14 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
         lines
     };
     run_internal_snippet(scope, &src).ok_or_else(|| anyhow!("env install failed"))?;
-    if let Some(env) = &config.loader_env {
+    if let Some(values) = &config.loader_env { // SHIELD
         let installer = internal_function(scope, "__installLoaderEnv")?;
-        let routes = v8::Array::new(scope, env.routes.len().saturating_mul(3) as i32);
-        for (index, route) in env.routes.iter().enumerate() {
-            let offset = (index * 3) as u32;
-            let script = v8::String::new(scope, &route.script).unwrap();
-            routes.set_index(scope, offset, script.into());
-            let entrypoint: v8::Local<v8::Value> = match &route.entrypoint {
-                Some(name) => v8::String::new(scope, name).unwrap().into(),
-                None => v8::null(scope).into(),
-            };
-            routes.set_index(scope, offset + 1, entrypoint);
-            let props = super::bytes_value(scope, route.props.clone());
-            routes.set_index(scope, offset + 2, props);
-        }
-        let bytes = super::bytes_value(scope, env.bytes.clone());
+        let bytes = super::bytes_value(scope, values.clone()); // SHIELD
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let tc = &mut tc.init();
         let receiver = v8::undefined(tc).into();
         installer
-            .call(tc, receiver, &[bytes, routes.into()])
+            .call(tc, receiver, &[bytes])
             .ok_or_else(|| anyhow!("loader env install: {}", exc!(tc)))?;
     }
     Ok(())
@@ -707,31 +704,33 @@ pub(super) fn adopt_cell(
 }
 
 pub(super) struct EmbeddedStartup {
+    pub number: String, // SHIELD
+    pub heard: Arc<storage::Heard>, // SHIELD
+    pub file: storage::OpenFile, // SHIELD
+    pub made_with: Arc<MadeWith>, // SHIELD
+} // SHIELD
+
+pub(super) struct MadeWith { // SHIELD
     pub id_sc: Vec<u8>,
     pub props_sc: Vec<u8>,
-    pub path: std::path::PathBuf,
-    pub restored: bool,
 }
 
 pub(super) fn adopt_embedded_cell(
     tc: &mut v8::PinScope,
     cell: &str,
     parent: &storage::StorageIdentity,
-    name: &str,
     startup: EmbeddedStartup,
     compat: Compat,
 ) -> Result<Option<i64>> {
-    storage::open_embedded(
-        cell,
-        parent,
-        name,
-        &startup.path,
-        startup.restored,
-        compat.sqlite_vec,
-    )
-    .context("facet storage open failed")?;
+    storage::open_embedded(cell, parent, startup.heard, startup.number, startup.file, compat.sqlite_vec) // SHIELD
+        .context("facet storage open failed")?;
     let alarm = finish_cell_adoption(tc, cell, true)?;
-    let depth = parent.facet_path.len() + 1;
+    configure_facet(tc, cell, &startup.made_with)?; // SHIELD
+    Ok(alarm) // SHIELD
+} // SHIELD
+
+pub(super) fn configure_facet(tc: &mut v8::PinScope, cell: &str, made_with: &MadeWith) -> Result<()> { // SHIELD
+    let facet = storage::place_of(cell).context("the facet is not open")?; // SHIELD
     let cell_state = cell_state(tc)?;
     let configs_key = v8::String::new(tc, "facetConfigs").unwrap();
     let configs = cell_state
@@ -741,40 +740,44 @@ pub(super) fn adopt_embedded_cell(
     let config = v8::Object::new(tc);
     let id_key = v8::String::new(tc, "id").unwrap();
     let id_value =
-        storage_ops::deserialize_storage_value(tc, storage::StoredValue::V8(startup.id_sc))
+        storage_ops::deserialize_storage_value(tc, storage::StoredValue::V8(made_with.id_sc.clone())) // SHIELD
             .ok_or_else(|| anyhow!("decode facet identity"))?;
     config.set(tc, id_key.into(), id_value);
-    let props = if startup.props_sc.is_empty() {
+    let props = if made_with.props_sc.is_empty() { // SHIELD
         v8::undefined(tc).into()
     } else {
-        storage_ops::deserialize_storage_value(tc, storage::StoredValue::V8(startup.props_sc))
+        storage_ops::deserialize_storage_value(tc, storage::StoredValue::V8(made_with.props_sc.clone())) // SHIELD
             .ok_or_else(|| anyhow!("decode facet props"))?
     };
     let props_key = v8::String::new(tc, "props").unwrap();
     config.set(tc, props_key.into(), props);
     let depth_key = v8::String::new(tc, "depth").unwrap();
-    let depth_value = v8::Integer::new(tc, depth as i32);
+    let depth_value = v8::Integer::new(tc, facet.facet_path.len() as i32); // SHIELD
     config.set(tc, depth_key.into(), depth_value.into());
+    let room_key = v8::String::new(tc, "room").unwrap(); // SHIELD
+    let room = v8::String::new(tc, &facet.root_scope).unwrap(); // SHIELD
+    config.set(tc, room_key.into(), room.into()); // SHIELD
     let cell_key = v8::String::new(tc, cell).unwrap();
     configs.set(tc, cell_key.into(), config.into());
-    Ok(alarm)
+    Ok(())
 }
 
-fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Result<Option<i64>> {
+pub(super) fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Result<Option<i64>> {
     let state = actor_runtime_state(tc);
+    if !owned {
+        release_facets(tc, &state, cell); // SHIELD
+    } // SHIELD
     if let Some(open) = turn_watch::open_instance(&state, cell) { // SHIELD
         open.begin_end(&state); // SHIELD
         turn_watch::forget(&state, &open); // SHIELD
+        state.tcp.end_of_object(open.id(), STOPPING); // SHIELD
+        if !owned { // SHIELD
+            turn_watch::end_released(&state, &open, &released()); // SHIELD
+        } // SHIELD
     } // SHIELD
     let source = format!("__cellobjects.__cell.release({cell:?});");
     run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("adopt failed"))?;
     if !owned {
-        for facet in storage::embedded_facets(cell) {
-            let source = format!("__cellobjects.__cell.release({facet:?});");
-            run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("release failed"))?;
-            storage::close(&facet);
-            crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");
-        }
         storage::close(cell);
         return Ok(None);
     }
@@ -784,18 +787,22 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
 }
 
 pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Compat) -> Result<()> {
+    let by_fetcher = matches!(actor_runtime_state(scope).egress, EgressPolicy::Broker(_)); // SHIELD
     let source = format!(
         "const c = __cellobjects.__cell;\n\
+         c.fetchesByFetcher = {by_fetcher};\n\
          c.deleteAllDeletesAlarm = {};\n\
          c.compat.jsRpc = {};\n\
          c.compat.fetcherGetPutDelete = {};\n\
          c.compat.websocketStandardBinaryType = {};\n\
-         c.compat.queueJsonMessages = {};",
+         c.compat.queueJsonMessages = {};\n\
+         c.compat.rpcParamsDupStubs = {};", // SHIELD for lines 793, 798-799
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
         compat.fetcher_get_put_delete,
         compat.websocket_standard_binary_type,
         compat.queue_json_messages,
+        compat.rpc_params_dup_stubs, // SHIELD
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;
     Ok(())

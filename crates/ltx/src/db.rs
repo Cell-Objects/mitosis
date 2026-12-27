@@ -3,8 +3,8 @@
 // only: see LICENSE at the top of the repository. The other lines stay under the
 // licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
 
-use crate::error::{new_ltx_error, Error, Result};
-use crate::ltx::{self, lock_pgno, Crc64};
+use crate::error::{Error, LTXError, Result}; // SHIELD
+use crate::ltx::{self, lock_pgno}; // SHIELD
 use crate::sums::Sums; // SHIELD
 use crate::wal::{WalError, WalReader};
 use crate::{
@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 fn sql_err(e: rusqlite::Error) -> Error {
     Error::Other(Box::new(e))
@@ -142,9 +142,7 @@ pub struct SyncTiming {
     pub encode_write_us: u64,
     pub pos_us: u64,
     pub wal_read_us: u64,
-    pub map_collect_us: u64,
     pub ltx_encode_us: u64,
-    pub file_write_us: u64,
     pub wal_len_bytes: u64,
     pub pages: u64, // SHIELD
     pub snapshot: bool,
@@ -180,7 +178,6 @@ pub struct Db {
     pub min_checkpoint_page_n: u32,
     pub truncate_page_n: u32,
     pub checkpoint_interval: Duration,
-    pub busy_timeout: Duration,
 
     synced_since_checkpoint: bool,
     unsealed: bool, // SHIELD
@@ -193,7 +190,6 @@ pub struct Db {
     pos_cache: Option<Pos>,
     l0_dir_ready: bool,
     wal_file: Option<crate::HostFile>,
-    max_l0_file_info: Option<ltx::FileInfo>,
     sums: Option<Sums>, // SHIELD
     tracks_sums: bool, // SHIELD
 }
@@ -282,7 +278,6 @@ impl Db {
             min_checkpoint_page_n: Self::DEFAULT_MIN_CHECKPOINT_PAGE_N,
             truncate_page_n: Self::DEFAULT_TRUNCATE_PAGE_N,
             checkpoint_interval: Self::DEFAULT_CHECKPOINT_INTERVAL,
-            busy_timeout: Self::DEFAULT_BUSY_TIMEOUT,
             synced_since_checkpoint: false,
             unsealed: true, // SHIELD
             last_synced_wal_offset: 0,
@@ -293,7 +288,6 @@ impl Db {
             pos_cache: None,
             l0_dir_ready: false,
             wal_file: None,
-            max_l0_file_info: None,
             sums: None,
             tracks_sums: true, // SHIELD
         };
@@ -339,14 +333,6 @@ impl Db {
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn meta_path(&self) -> &Path {
-        &self.meta_path
-    }
-
     pub fn wal_path(&self) -> PathBuf {
         let mut s = self.path.clone().into_os_string();
         s.push("-wal");
@@ -368,10 +354,6 @@ impl Db {
     pub fn read_ltx_file(&self, level: u32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>> {
         let path = self.ltx_path(level, min_txid, max_txid);
         Ok(self.host.read(Path::new(&path))?)
-    }
-
-    pub fn page_size(&self) -> u32 {
-        self.page_size
     }
 
     fn acquire_read_lock(&mut self) -> Result<()> {
@@ -632,28 +614,14 @@ impl Db {
         let bytes = match self.host.read(Path::new(&ltx_path)) {
             Ok(b) => b,
             Err(e) => {
-                return Err(Error::Ltx(Box::new(new_ltx_error(
-                    "open",
-                    &ltx_path,
-                    0,
-                    min_txid.0,
-                    max_txid.0,
-                    e.into(),
-                ))));
+                return Err(LTXError::error("open", &ltx_path, e)); // SHIELD
             }
         };
 
         let decoded = match ltx::decode_file(&bytes) {
             Ok(d) => d,
             Err(_e) => {
-                return Err(Error::Ltx(Box::new(new_ltx_error(
-                    "verify",
-                    &ltx_path,
-                    0,
-                    min_txid.0,
-                    max_txid.0,
-                    Error::LTXCorrupted,
-                ))));
+                return Err(LTXError::error("verify", &ltx_path, Error::LTXCorrupted)); // SHIELD
             }
         };
 
@@ -672,7 +640,6 @@ impl Db {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        self.max_l0_file_info = None;
         self.sums = None; // SHIELD
         self.invalidate_pos_cache();
         self.unsealed = true; // SHIELD
@@ -688,7 +655,6 @@ impl Db {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        self.max_l0_file_info = None;
         self.invalidate_pos_cache();
         self.host.create_dir_all(Path::new(&l0_dir))?;
 
@@ -823,10 +789,6 @@ impl Db {
     }
 
     pub fn sync(&mut self) -> Result<()> {
-        self.sync_with_verify_hook(None)
-    }
-
-    fn sync_with_verify_hook(&mut self, hook: Option<Box<dyn FnOnce()>>) -> Result<()> {
         self.last_sync_timing = SyncTiming::default();
         let phase = crate::host::telemetry_us();
         self.prepare()?; // SHIELD
@@ -851,7 +813,7 @@ impl Db {
         self.last_sync_timing.prepare_us = crate::host::telemetry_us().saturating_sub(phase);
 
         let initial_start = crate::host::telemetry_us(); // SHIELD
-        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook)?;
+        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync()?; // SHIELD
         self.last_sync_timing.initial_sync_us = // SHIELD
             crate::host::telemetry_us().saturating_sub(initial_start); // SHIELD
         self.last_sync_timing.initial_fsync_us = self.last_sync_timing.fsync_us; // SHIELD
@@ -879,28 +841,24 @@ impl Db {
             let mut info = self.sync_info(self.log_index()?, WAL_HEADER_SIZE as i64); // SHIELD
             info.reason = "log emptied while a transaction is open".to_string(); // SHIELD
             if self.sync_inner(info)? == Copied::StartedOver { // SHIELD
-                self.verify_and_sync(None)?;
+                self.verify_and_sync()?; // SHIELD
             }
         }
         Ok(())
     }
 
-    fn verify_and_sync(&mut self, between: Option<Box<dyn FnOnce()>>) -> Result<(i64, i64, bool)> {
+    fn verify_and_sync(&mut self) -> Result<(i64, i64, bool)> {
         let mut orig_wal_size = self.last_synced_wal_offset;
         if orig_wal_size == 0 {
             orig_wal_size = self.wal_file_size()?;
         }
 
-        let mut between = between; // SHIELD
         let mut copied = Copied::StartedOver; // SHIELD
         let mut phase = 0; // SHIELD
         for _ in 0..2 { // SHIELD
             phase = crate::host::telemetry_us();
             let info = self.verify()?;
             self.last_sync_timing.verify_us = crate::host::telemetry_us().saturating_sub(phase);
-            if let Some(between) = between.take() { // SHIELD
-                between(); // SHIELD
-            } // SHIELD
             step("copy: verified")?; // SHIELD
             phase = crate::host::telemetry_us();
             copied = self.sync_inner(info)?; // SHIELD
@@ -953,27 +911,13 @@ impl Db {
             let ltx_bytes = match self.host.read(Path::new(&ltx_path)) {
                 Ok(b) => b,
                 Err(e) => {
-                    return Err(Error::Ltx(Box::new(new_ltx_error(
-                        "open",
-                        &ltx_path,
-                        0,
-                        pos.txid.0,
-                        pos.txid.0,
-                        e.into(),
-                    ))));
+                    return Err(LTXError::error("open", &ltx_path, e)); // SHIELD
                 }
             };
             let parsed = match ltx::Header::parse(&ltx_bytes) {
                 Ok(h) => h,
                 Err(_) => {
-                    return Err(Error::Ltx(Box::new(new_ltx_error(
-                        "decode",
-                        &ltx_path,
-                        0,
-                        pos.txid.0,
-                        pos.txid.0,
-                        Error::LTXCorrupted,
-                    ))));
+                    return Err(LTXError::error("decode", &ltx_path, Error::LTXCorrupted)); // SHIELD
                 }
             };
             (
@@ -1305,7 +1249,7 @@ impl Db {
             let mut changed: Vec<(u32, Checksum)> = Vec::new(); // SHIELD
             let mut encoder = crate::codec::Encoder::new_legacy(std::io::BufWriter::with_capacity( // SHIELD
                 256 << 10, // SHIELD
-                PackageFile { file, size: 0 }, // SHIELD
+                PackageFile(file), // SHIELD
             )); // SHIELD
             encoder.encode_header(header)?; // SHIELD
             for &pgno in &numbers { // SHIELD
@@ -1327,15 +1271,13 @@ impl Db {
                 .into_inner()
                 .map_err(|failure| Error::Io(failure.into_error()))?; // SHIELD
             let phase = crate::host::telemetry_us();
-            out.file.sync_all()?; // SHIELD
+            out.0.sync_all()?; // SHIELD
             let fsync_us = crate::host::telemetry_us().saturating_sub(phase);
-            let size = out.size; // SHIELD
-            drop(out); // SHIELD
-            self.host // SHIELD
+            drop(out);
+            self.host
                 .rename(Path::new(&tmp_filename), Path::new(&filename))?; // SHIELD
             Ok(Some(Written { // SHIELD
                 post, // SHIELD
-                size, // SHIELD
                 fsync_us, // SHIELD
                 changed, // SHIELD
             })) // SHIELD
@@ -1362,15 +1304,6 @@ impl Db {
         let last = last_l0_header(&wal, &info, sz, salts, commit, max_offset, self.page_size); // SHIELD
         self.last_l0_header = Some((tx_id, last)); // SHIELD
 
-        self.max_l0_file_info = Some(ltx::FileInfo {
-            level: 0,
-            min_txid: tx_id,
-            max_txid: tx_id,
-            pre_apply_checksum: pre, // SHIELD
-            post_apply_checksum: written.post, // SHIELD
-            size: written.size as i64, // SHIELD
-            created_at: Some(system_time_from_unix_millis(self.host.now_unix_millis())),
-        });
         self.pos_cache = Some(Pos::new(tx_id, written.post)); // SHIELD
 
         self.last_synced_wal_offset = info.offset + sz; // SHIELD
@@ -1522,7 +1455,7 @@ impl Db {
         let hdr = self.wal_header_bytes()?;
         step("checkpoint: header read")?; // SHIELD
 
-        let pre_sync = self.verify_and_sync(None); // SHIELD
+        let pre_sync = self.verify_and_sync(); // SHIELD
         self.last_sync_timing.checkpoint_pre_sync_us += // SHIELD
             crate::host::telemetry_us().saturating_sub(pre_sync_start); // SHIELD
         pre_sync?; // SHIELD
@@ -1571,7 +1504,7 @@ impl Db {
         let lock_end = crate::host::telemetry_us(); // SHIELD
         self.last_sync_timing.checkpoint_restart_lock_us += lock_end.saturating_sub(lock_start); // SHIELD
         locked?; // SHIELD
-        let copied = step("checkpoint: started over").and_then(|()| self.verify_and_sync(None)); // SHIELD
+        let copied = step("checkpoint: started over").and_then(|()| self.verify_and_sync()); // SHIELD
         self.last_sync_timing.checkpoint_restart_sync_us += // SHIELD
             crate::host::telemetry_us().saturating_sub(lock_end); // SHIELD
         let rolled_back = rollback(&self.conn); // SHIELD
@@ -1591,7 +1524,7 @@ impl Db {
 
         let result = (|| -> Result<CheckpointPragma> {
             step("passive: barrier held")?; // SHIELD
-            self.verify_and_sync(None)?;
+            self.verify_and_sync()?; // SHIELD
             self.last_sync_timing.passive_seal_us += // SHIELD
                 crate::host::telemetry_us().saturating_sub(lock_end); // SHIELD
             step("passive: sealed")?; // SHIELD
@@ -1629,19 +1562,6 @@ impl Db {
             (Ok(_), Err(e)) => Err(e),
             (Err(e), _) => Err(e),
         }
-    }
-
-    pub fn crc64(&mut self) -> Result<(u64, Pos)> {
-        self.checkpoint(CheckpointMode::Restart)?;
-
-        let pos = self.pos()?;
-
-        let pages = self.db_file_size()? / i64::from(self.page_size);
-        let mut h = Crc64::new();
-        for pgno in 1..=u32::try_from(pages).expect("page count") {
-            h.update(&self.read_db_page(pgno)?);
-        }
-        Ok((h.sum64(), pos))
     }
 
     pub fn snapshot_to_writer<W: std::io::Write>(&mut self, w: &mut W) -> Result<Pos> {
@@ -1791,15 +1711,6 @@ fn is_sqlite_busy_error(err: &Error) -> bool {
     s.contains("database is locked") || s.contains("SQLITE_BUSY")
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn is_disk_full_error(err_msg: &str) -> bool {
-    let s = err_msg.to_lowercase();
-    s.contains("no space left on device")
-        || s.contains("disk quota exceeded")
-        || s.contains("enospc")
-        || s.contains("edquot")
-}
-
 fn rollback(conn: &Connection) -> Result<()> {
     match conn
         .prepare_cached("ROLLBACK")
@@ -1818,14 +1729,6 @@ fn rollback(conn: &Connection) -> Result<()> {
             }
         }
     }
-}
-
-fn read_wal_header(host: &crate::LtxHost, path: &Path) -> Result<[u8; WAL_HEADER_SIZE]> {
-    let mut file = host.open(path)?;
-    let bytes = file.read_exact_at(0, WAL_HEADER_SIZE)?;
-    Ok(bytes
-        .try_into()
-        .expect("the exact read has the header size"))
 }
 
 struct WalImage {
@@ -1934,20 +1837,15 @@ fn last_l0_header( // SHIELD
 
 struct Written { // SHIELD
     post: Checksum, // SHIELD
-    size: u64, // SHIELD
     fsync_us: u64,
     changed: Vec<(u32, Checksum)>, // SHIELD
 } // SHIELD
 
-struct PackageFile { // SHIELD
-    file: crate::HostFile, // SHIELD
-    size: u64, // SHIELD
-} // SHIELD
+struct PackageFile(crate::HostFile); // SHIELD
 
 impl std::io::Write for PackageFile { // SHIELD
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.file.write_all(bytes)?; // SHIELD
-        self.size += bytes.len() as u64; // SHIELD
+        self.0.write_all(bytes)?;
         Ok(bytes.len())
     }
 
@@ -1997,14 +1895,6 @@ fn remove_tmp_files(host: &crate::LtxHost, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn system_time_from_unix_millis(milliseconds: i64) -> SystemTime {
-    if milliseconds >= 0 {
-        UNIX_EPOCH + Duration::from_millis(milliseconds as u64)
-    } else {
-        UNIX_EPOCH - Duration::from_millis(milliseconds.unsigned_abs())
-    }
-}
-
 #[inline]
 fn be_u32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
@@ -2012,111 +1902,19 @@ fn be_u32(b: &[u8]) -> u32 {
 
 #[doc(hidden)]
 pub mod internal {
-    pub fn lookaside_used_while_preparing(db: &super::Db) -> super::Result<(i32, i32)> {
-        fn current(conn: &rusqlite::Connection) -> super::Result<i32> {
-            let mut statement = std::ptr::null_mut();
-            let result = unsafe {
-                rusqlite::ffi::sqlite3_prepare_v2(
-                    conn.handle(),
-                    c"SELECT 1".as_ptr(),
-                    -1,
-                    &mut statement,
-                    std::ptr::null_mut(),
-                )
-            };
-            if result != rusqlite::ffi::SQLITE_OK {
-                return Err(super::Error::Other(
-                    "failed to prepare lookaside probe".into(),
-                ));
-            }
-
-            let mut active = 0;
-            let mut highwater = 0;
-            let result = unsafe {
-                rusqlite::ffi::sqlite3_db_status(
-                    conn.handle(),
-                    rusqlite::ffi::SQLITE_DBSTATUS_LOOKASIDE_USED,
-                    &mut active,
-                    &mut highwater,
-                    0,
-                )
-            };
-            unsafe { rusqlite::ffi::sqlite3_finalize(statement) };
-            if result != rusqlite::ffi::SQLITE_OK {
-                return Err(super::Error::Other(
-                    "failed to read SQLite lookaside status".into(),
-                ));
-            }
-            Ok(active)
-        }
-
-        Ok((current(&db.conn)?, current(&db.rtx_conn)?))
-    }
-
-    pub fn count_sql_compilations(db: &super::Db) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
-        use rusqlite::hooks::{AuthContext, Authorization};
-        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        for conn in [&db.conn, &db.rtx_conn] {
-            let counter = counter.clone();
-            conn.authorizer(Some(move |_: AuthContext<'_>| {
-                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Authorization::Allow
-            }));
-        }
-        counter
-    }
-
     use super::*;
-
-    pub struct VerifyInfo {
-        inner: SyncInfo,
-        pub offset: i64,
-        pub prev_commit: u32,
-        pub snapshotting: bool,
-        pub reason: String,
-    }
-
-    pub fn calc_wal_size(page_size: u32, page_n: u32) -> i64 {
-        super::calc_wal_size(page_size, page_n)
-    }
 
     pub fn is_sqlite_busy_error(error: &Error) -> bool {
         super::is_sqlite_busy_error(error)
-    }
-
-    pub fn is_disk_full_error(message: &str) -> bool {
-        super::is_disk_full_error(message)
     }
 
     pub fn read_lock_held(db: &Db) -> bool {
         db.read_lock_held
     }
 
-    pub fn sync_with_verify_hook(db: &mut Db, hook: impl FnOnce() + 'static) -> Result<()> {
-        db.sync_with_verify_hook(Some(Box::new(hook)))
-    }
-
-    pub fn wal_journal_mode(db: &Db) -> Result<String> {
-        db.conn
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-            .map_err(sql_err)
-    }
-
     pub fn wal_autocheckpoint(db: &Db) -> Result<i64> {
         db.conn
             .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
-            .map_err(sql_err)
-    }
-
-    pub fn writer_cache_size(db: &Db) -> Result<i64> {
-        db.conn
-            .query_row("PRAGMA cache_size", [], |row| row.get(0))
-            .map_err(sql_err)
-    }
-
-    pub fn read_lock_connection_cache_size(db: &Db) -> Result<i64> {
-        db.rtx_conn
-            .query_row("PRAGMA cache_size", [], |row| row.get(0))
             .map_err(sql_err)
     }
 
@@ -2130,29 +1928,6 @@ pub mod internal {
 
     pub fn acquire_read_lock(db: &mut Db) -> Result<()> {
         db.acquire_read_lock()
-    }
-
-    pub fn verify(db: &mut Db) -> Result<VerifyInfo> {
-        let inner = db.verify()?;
-        Ok(VerifyInfo {
-            offset: inner.offset,
-            prev_commit: inner.prev_commit,
-            snapshotting: inner.snapshotting,
-            reason: inner.reason.clone(),
-            inner,
-        })
-    }
-
-    pub fn sync_inner(db: &mut Db, info: VerifyInfo) -> Result<bool> {
-        Ok(db.sync_inner(info.inner)? == Copied::File) // SHIELD
-    }
-
-    pub fn read_wal_header(db: &Db) -> Result<[u8; WAL_HEADER_SIZE]> {
-        super::read_wal_header(&db.host, &db.wal_path())
-    }
-
-    pub fn invalidate_pos_cache(db: &mut Db) {
-        db.invalidate_pos_cache();
     }
 
     pub fn ltx_level_dir(db: &Db, level: u32) -> String {
@@ -2178,17 +1953,6 @@ pub mod internal {
     } // SHIELD
 
     #[cfg(debug_assertions)]
-    pub fn checkpoint_passive_with_unlocked_hook(
-        db: &mut Db,
-        hook: Box<dyn FnOnce() + Send>,
-    ) -> Result<()> {
-        once_at(vec![("checkpoint: end copied", hook)]); // SHIELD
-        let done = db.checkpoint(CheckpointMode::Passive); // SHIELD
-        at_steps(None); // SHIELD
-        done // SHIELD
-    } // SHIELD
-
-    #[cfg(debug_assertions)]
     pub fn checkpoint_truncate_with_hooks( // SHIELD
         db: &mut Db, // SHIELD
         before: Box<dyn FnOnce() + Send>, // SHIELD
@@ -2206,13 +1970,5 @@ pub mod internal {
     #[cfg(debug_assertions)]
     pub fn after_next_truncate(_db: &mut Db, hook: Box<dyn FnOnce() + Send>) { // SHIELD
         once_at(vec![("checkpoint: done", hook)]); // SHIELD
-    }
-
-    pub fn be_u32(bytes: &[u8]) -> u32 {
-        super::be_u32(bytes)
-    }
-}
-
-pub fn continued_epoch(header: &ltx::Header) -> Option<u64> { // SHIELD
-    std::num::NonZeroU64::new(header.node_id).map(std::num::NonZeroU64::get) // SHIELD
+    } // SHIELD
 } // SHIELD

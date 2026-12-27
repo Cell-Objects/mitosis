@@ -10,7 +10,6 @@ pub mod db;
 pub mod error;
 pub mod host;
 pub mod ltx;
-mod lz4_block;
 pub mod paged;
 pub mod paged_vfs;
 mod save_position; // SHIELD
@@ -20,22 +19,18 @@ pub mod wal;
 #[doc(hidden)]
 pub mod internal {
     pub use crate::db::internal as db;
-    pub use crate::lz4_block::internal as lz4_block;
 }
 
-pub use error::{new_ltx_error, Error, LTXError, Result};
+pub use error::{Error, Result}; // SHIELD
 pub use host::{
-    DirectFileSystem, FileSystem, HostDirEntry, HostFile, HostFileIo, HostMetadata, HostTaskError,
-    LtxHost,
-};
+    DirectFileSystem, FileSystem, HostDirEntry, HostFile, HostFileIo, HostMetadata, LtxHost, // SHIELD
+}; // SHIELD
 
 pub use save_position::SavePosition; // SHIELD
 
 pub use db::Db;
 
 pub use db::CheckpointMode;
-
-pub use ltx::FileInfo;
 
 pub const META_DIR_SUFFIX: &str = "-litestream";
 
@@ -47,10 +42,6 @@ pub const CHECKPOINT_MODE_TRUNCATE: &str = "TRUNCATE";
 pub const WAL_HEADER_SIZE: usize = 32;
 
 pub const WAL_FRAME_HEADER_SIZE: usize = 24;
-
-pub const WAL_HEADER_CHECKSUM_OFFSET: usize = 24;
-
-pub const WAL_FRAME_HEADER_CHECKSUM_OFFSET: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct TXID(pub u64);
@@ -68,22 +59,6 @@ impl std::fmt::Display for TXID {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:016x}", self.0)
     }
-}
-
-pub fn parse_txid(s: &str) -> Result<TXID> {
-    if s.len() != 16 {
-        return Err(Error::Other(
-            format!("invalid formatted transaction id length: {:?}", s).into(),
-        ));
-    }
-    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::Other(
-            format!("invalid transaction id format: {:?}", s).into(),
-        ));
-    }
-    let v = u64::from_str_radix(s, 16)
-        .map_err(|_| Error::Other(format!("invalid transaction id format: {:?}", s).into()))?;
-    Ok(TXID(v))
 }
 
 impl From<u64> for TXID {
@@ -120,44 +95,12 @@ impl Pos {
             post_apply_checksum,
         }
     }
-
-    pub fn is_zero(self) -> bool {
-        self == Pos::ZERO
-    }
 }
 
 impl std::fmt::Display for Pos {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/{:016x}", self.txid, self.post_apply_checksum)
     }
-}
-
-pub fn parse_pos(s: &str) -> Result<Pos> {
-    if s.len() != 33 {
-        return Err(Error::Other(
-            format!("invalid formatted position length: {:?}", s).into(),
-        ));
-    }
-    let txid = parse_txid(&s[..16])
-        .map_err(|_| Error::Other(format!("invalid position txid: {:?}", &s[..16]).into()))?;
-    if s.as_bytes()[16] != b'/' {
-        return Err(Error::Other(
-            format!("invalid formatted position (missing /): {:?}", s).into(),
-        ));
-    }
-    let checksum_str = &s[17..];
-    if !checksum_str.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::Other(
-            format!("invalid position checksum: {:?}", checksum_str).into(),
-        ));
-    }
-    let checksum = u64::from_str_radix(checksum_str, 16).map_err(|_| {
-        Error::Other(format!("invalid position checksum: {:?}", checksum_str).into())
-    })?;
-    Ok(Pos {
-        txid,
-        post_apply_checksum: checksum,
-    })
 }
 
 pub fn wal_checksum(big_endian: bool, s0: u32, s1: u32, b: &[u8]) -> (u32, u32) {
@@ -185,7 +128,7 @@ pub fn wal_checksum(big_endian: bool, s0: u32, s1: u32, b: &[u8]) -> (u32, u32) 
     (s0, s1)
 }
 
-pub(crate) fn path_clean(path: &str) -> String {
+fn path_clean(path: &str) -> String {
     if path.is_empty() {
         return ".".to_string();
     }

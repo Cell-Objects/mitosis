@@ -52,7 +52,6 @@ type S3Options struct {
 	NoProxy     bool
 	Dial        DialFunc `optional:"a plain connection: the node's own buckets go wherever the operator says"`
 	Remote      bool
-	NoRedirects bool
 	Env         Environment `optional:"the process's environment"`
 	Timeouts    Timeouts
 }
@@ -116,7 +115,7 @@ func OpenS3(o S3Options) (*S3, error) {
 	provider := credentialsProvider(o.Credentials, env, region, timeouts, o.NoProxy)
 	for l := laneBounded; l < laneCount; l++ {
 		client := newClient(timeouts, l, clientOptions{
-			noProxy: o.NoProxy, dial: o.Dial, httpsOnly: o.Remote, noRedirects: o.NoRedirects, steps: o.Remote,
+			noProxy: o.NoProxy, dial: o.Dial, remote: o.Remote,
 		})
 		b.closers = append(b.closers, client.CloseIdleConnections)
 		var retryer aws.Retryer = aws.NopRetryer{}
@@ -271,6 +270,9 @@ func s3Error(op, key string, err error) *Error {
 	if errors.As(err, &re) {
 		e.Status = re.HTTPStatusCode()
 		e.Kind = kindForStatus(e.Status)
+		if e.Status/100 == 3 {
+			e.Err = sentOn(re.Response, err)
+		}
 	}
 	var api smithy.APIError
 	if errors.As(err, &api) {
@@ -280,6 +282,16 @@ func s3Error(op, key string, err error) *Error {
 		e.Kind = KindNoBucket
 	}
 	return e
+}
+
+func sentOn(answer *smithyhttp.Response, err error) error {
+	to, no := answer.Location()
+	if no != nil {
+		return err
+	}
+	bucket, _, _ := strings.Cut(strings.TrimPrefix(answer.Request.URL.Path, "/"), "/")
+	endpoint := to.Scheme + "://" + strings.TrimPrefix(to.Host, bucket+".")
+	return fmt.Errorf("%w; the store sends this on to %s: name that as the endpoint", err, endpoint)
 }
 
 func (b *S3) Backend() Backend { return BackendS3 }

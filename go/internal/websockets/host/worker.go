@@ -171,41 +171,27 @@ func (h *Host) workerClosed(ctx context.Context, s wshub.Socket, end wshub.Close
 }
 
 func (h *Host) workerSend(ctx context.Context, node *conn.Node, m *wire.ToEngine, data []byte) error {
-	ctx, done := h.untilBoth(ctx, node)
+	sending, done := h.untilBoth(ctx, node)
 	defer done()
-	var upload *conn.SendStream
+	options := conn.Options[*wire.FromEngine]{Queue: sending}
 	if large := m.GetWsIn().GetLarge(); large != nil {
-		var err error
-		if upload, err = node.OpenStream(conn.Owner{}, int64(len(data))); err != nil {
-			return err
-		}
-		large.Stream = upload.Handle()
-	}
-	answered := make(chan error, 1)
-	if _, err := node.AskThen(ctx, m, func(o conn.Outcome[*wire.FromEngine]) {
-		reply, err := conn.SaidOf(o)
-		if err == nil {
-			if in := reply.GetWsInReply(); in != nil {
-				err = conn.ErrorOf(in.GetError())
-			} else if closed := reply.GetWsClosedReply(); closed != nil {
-				err = conn.ErrorOf(closed.GetError())
+		upload := &conn.Upload{Length: int64(len(data)), Name: func(handle uint64) { large.Stream = handle }}
+		options.Uploads, options.Sent = []*conn.Upload{upload}, func(uint64) {
+			if _, err := upload.Stream().Write(sending, data); err != nil {
+				upload.Stream().Reset(wire.StreamCode_STREAM_CODE_CANCELLED, "the message was not taken")
+				return
 			}
+			_ = upload.Stream().End()
 		}
-		answered <- err
-	}); err != nil {
-		if upload != nil {
-			upload.Reset(wire.StreamCode_STREAM_CODE_CANCELLED, "the message was not sent")
-		}
+	}
+	reply, err := conn.SaidOf(node.AskWith(context.WithoutCancel(ctx), m, options))
+	if err != nil {
 		return err
 	}
-	if upload != nil {
-		if _, err := upload.Write(ctx, data); err != nil {
-			upload.Reset(wire.StreamCode_STREAM_CODE_CANCELLED, "the message was not taken")
-		} else {
-			_ = upload.End()
-		}
+	if in := reply.GetWsInReply(); in != nil {
+		return conn.ErrorOf(in.GetError())
 	}
-	return <-answered
+	return conn.ErrorOf(reply.GetWsClosedReply().GetError())
 }
 
 func (h *Host) untilBoth(ctx context.Context, node *conn.Node) (context.Context, func()) {

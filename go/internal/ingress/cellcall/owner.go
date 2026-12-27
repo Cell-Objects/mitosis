@@ -3,10 +3,12 @@ package cellcall
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/reply"
+	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/peertunnel"
 	wshub "github.com/Cell-Objects/mitosis-go/go/internal/websockets/hub"
 	wstunnel "github.com/Cell-Objects/mitosis-go/go/internal/websockets/tunnel"
@@ -18,6 +20,7 @@ type Owner struct {
 	Router  Router            `required:"runs the calls of other nodes"`
 	Sockets Sockets           `required:"releases a WebSocket that no client gets"`
 	Splices *wstunnel.Splices `optional:"a passed-on socket's splice lasts until the tunnel's stop cuts it"`
+	Log     *slog.Logger      `required:"has the words of a handler's error that the caller's node does not get"`
 }
 
 var _ peertunnel.Owner = (*Owner)(nil)
@@ -32,6 +35,10 @@ func notRun() *peertunnel.Answer {
 	answer := stale(ErrNotRun.Error())
 	answer.Header.Set(peertunnel.NotRunHeader, "1")
 	return answer
+}
+
+func Full(status int, header http.Header) bool {
+	return status == http.StatusServiceUnavailable && header.Get(overloadHeader) == "cell"
 }
 
 func Overloaded() *peertunnel.Answer {
@@ -53,11 +60,11 @@ func (o *Owner) Fetch(ctx context.Context, forwarded *peertunnel.Fetch) *peertun
 	response, route, err := o.Router.Fetch(ctx, &Call{
 		Scope: forwarded.Scope, Name: forwarded.Name, RequestID: forwarded.RequestID,
 		Method: forwarded.Method, URL: forwarded.URL, Header: forwarded.Header, Body: forwarded.Body,
-		Forwarded: true, CapacityHandoff: forwarded.CapacityHandoff,
+		Forwarded: true, CapacityHandoff: forwarded.CapacityHandoff, Visitor: forwarded.Visitor,
 	})
 	switch {
 	case err != nil:
-		return fetchError(err)
+		return o.fetchError(forwarded.Scope, err)
 	case route != nil:
 		return stale("stale route")
 	case response.WebSocket != nil:
@@ -68,12 +75,12 @@ func (o *Owner) Fetch(ctx context.Context, forwarded *peertunnel.Fetch) *peertun
 	return plainAnswer(response, forwarded.Method == http.MethodHead)
 }
 
-func fetchError(err error) *peertunnel.Answer {
+func (o *Owner) fetchError(scope string, err error) *peertunnel.Answer {
 	var route *RouteError
 	var gate *GateError
 	switch {
 	case errors.As(err, &gate):
-		return gateAnswer(gate)
+		return o.gateAnswer(scope, gate)
 	case errors.As(err, &route):
 		if route.Reason == CapacityExhausted {
 			return stale("capacity exhausted")
@@ -91,12 +98,12 @@ func fetchError(err error) *peertunnel.Answer {
 	return answer
 }
 
-func gateAnswer(gate *GateError) *peertunnel.Answer {
-	detail := ""
+func (o *Owner) gateAnswer(scope string, gate *GateError) *peertunnel.Answer {
 	if gate.Handler != nil {
-		detail = "; the handler failed: " + Words(gate.Handler)
+		o.Log.Warn("a handler failed, and its save is not proven", "event", "cell_answer_withheld",
+			"cell", scope, "verdict", gate.Verdict, logline.ErrorText(Words(gate.Handler)))
 	}
-	return peertunnel.Text(http.StatusInternalServerError, "durability unproven: "+gate.Verdict+detail)
+	return peertunnel.Text(http.StatusInternalServerError, "durability unproven: "+gate.Verdict)
 }
 
 func plainAnswer(response *Response, head bool) *peertunnel.Answer {
@@ -134,7 +141,7 @@ func (o *Owner) upgrade(ctx context.Context, forwarded *peertunnel.Fetch, respon
 	ctx = context.WithoutCancel(ctx)
 	if !asksForWebSocket(forwarded.Header) {
 		o.Sockets.Reject(ctx, socket, errWithoutUpgrade.Error())
-		return fetchError(errWithoutUpgrade)
+		return o.fetchError(forwarded.Scope, errWithoutUpgrade)
 	}
 	return &peertunnel.Answer{Status: http.StatusSwitchingProtocols, Header: upgradeHeader(response), Upgrade: func(stream net.Conn) {
 		conn, err := wshub.UpgradeStream(stream)
@@ -164,7 +171,7 @@ func (o *Owner) passOn(forwarded *peertunnel.Fetch, response *Response) *peertun
 	response.Close()
 	if !asksForWebSocket(forwarded.Header) {
 		_ = upgraded.Close()
-		return fetchError(errWithoutUpgrade)
+		return o.fetchError(forwarded.Scope, errWithoutUpgrade)
 	}
 	return &peertunnel.Answer{Status: http.StatusSwitchingProtocols, Header: upgradeHeader(response), Upgrade: func(stream net.Conn) {
 		if o.Splices == nil {
@@ -181,7 +188,7 @@ func (o *Owner) RPC(ctx context.Context, call *peertunnel.RPC) *peertunnel.Answe
 		var gate *GateError
 		switch {
 		case errors.As(err, &gate):
-			return gateAnswer(gate)
+			return o.gateAnswer(call.Scope, gate)
 		case errors.Is(err, ErrNotRun):
 			return notRun()
 		case Overload(err):

@@ -2,7 +2,9 @@ package protocol
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/fleetjson"
@@ -153,10 +155,33 @@ func (c *ContainerSpec) UnmarshalJSON(data []byte) error {
 }
 
 type DeployPointer struct {
-	ScriptName option.Opt[string] `json:"-"`
-	Version    string             `json:"version"`
-	Prefix     string             `json:"prefix"`
-	Rollout    Rollout            `json:"rollout"`
+	ScriptName   option.Opt[string]        `json:"-"`
+	Version      string                    `json:"version"`
+	Prefix       string                    `json:"prefix"`
+	Rollout      Rollout                   `json:"rollout"`
+	OtherScripts map[string]DeployedScript `json:"other_scripts,omitempty"`
+	IDs          map[string]string         `json:"-"`
+}
+
+func (p DeployPointer) ID(name string) string {
+	if id, other := p.IDs[name]; other {
+		return id
+	}
+	return name
+}
+
+type DeployedScript struct {
+	Version string `json:"version"`
+	Prefix  string `json:"prefix"`
+}
+
+func (p DeployPointer) Scripts() map[string]DeployedScript {
+	all := make(map[string]DeployedScript, len(p.OtherScripts)+1)
+	maps.Copy(all, p.OtherScripts)
+	if primary, named := p.ScriptName.Get(); named {
+		all[primary] = DeployedScript{Version: p.Version, Prefix: p.Prefix}
+	}
+	return all
 }
 
 type Rollout struct {
@@ -167,14 +192,23 @@ type deployPointerFields DeployPointer
 
 type deployPointerWire struct {
 	deployPointerFields
-	ScriptName *string `json:"script_name,omitempty"`
+	ScriptName *string           `json:"script_name,omitempty"`
+	Names      map[string]string `json:"script_names,omitempty"`
 }
 
 func (p DeployPointer) MarshalJSON() ([]byte, error) {
-	return fleetjson.Marshal(deployPointerWire{
-		deployPointerFields: deployPointerFields(p),
-		ScriptName:          fleetjson.Ptr(p.ScriptName),
-	})
+	wire := deployPointerWire{deployPointerFields: deployPointerFields(p), Names: map[string]string{}}
+	if primary, named := p.ScriptName.Get(); named {
+		wire.ScriptName = new(p.ID(primary))
+	}
+	wire.OtherScripts = map[string]DeployedScript{}
+	for name, script := range p.OtherScripts {
+		wire.OtherScripts[p.ID(name)] = script
+	}
+	for name, id := range p.IDs {
+		wire.Names[id] = name
+	}
+	return fleetjson.Marshal(wire)
 }
 
 func (p *DeployPointer) UnmarshalJSON(data []byte) error {
@@ -184,8 +218,44 @@ func (p *DeployPointer) UnmarshalJSON(data []byte) error {
 	}
 	*p = DeployPointer(wire.deployPointerFields)
 	p.ScriptName = fleetjson.Opt(wire.ScriptName)
+	if len(wire.Names) == 0 {
+		return nil
+	}
+	p.IDs, p.OtherScripts = map[string]string{}, map[string]DeployedScript{}
+	for id, name := range wire.Names {
+		if _, twice := p.IDs[name]; twice {
+			return twoOfAName(name)
+		}
+		p.IDs[name] = id
+	}
+	nameOf := func(id string) (string, error) {
+		name, listed := wire.Names[id]
+		if !listed {
+			name = id
+		}
+		if p.ID(name) != id {
+			return "", twoOfAName(name)
+		}
+		return name, nil
+	}
+	if primary, named := p.ScriptName.Get(); named {
+		name, err := nameOf(primary)
+		if err != nil {
+			return err
+		}
+		p.ScriptName = option.Some(name)
+	}
+	for id, script := range wire.OtherScripts {
+		name, err := nameOf(id)
+		if err != nil {
+			return err
+		}
+		p.OtherScripts[name] = script
+	}
 	return nil
 }
+
+func twoOfAName(name string) error { return fmt.Errorf("two scripts have the name %s", debug(name)) }
 
 func (r *Rollout) UnmarshalJSON(data []byte) error {
 	type plain Rollout
@@ -193,5 +263,16 @@ func (r *Rollout) UnmarshalJSON(data []byte) error {
 }
 
 func DecodeDeployPointer(data []byte) (DeployPointer, error) {
-	return decode.JSON[DeployPointer](data, decode.Open)
+	pointer, err := decode.JSON[DeployPointer](data, decode.Open)
+	if err != nil || len(pointer.OtherScripts) == 0 {
+		return pointer, err
+	}
+	primary, named := pointer.ScriptName.Get()
+	if !named {
+		return DeployPointer{}, errors.New("it has `other_scripts` and no `script_name`")
+	}
+	if _, twice := pointer.OtherScripts[primary]; twice {
+		return DeployPointer{}, fmt.Errorf("its primary script %s is also in `other_scripts`", debug(primary))
+	}
+	return pointer, nil
 }

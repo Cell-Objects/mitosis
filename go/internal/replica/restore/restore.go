@@ -32,20 +32,27 @@ type Files interface {
 	OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID) ([]byte, error)
 }
 
-type Slots chan struct{}
+type Slots []chan struct{}
 
-func NewSlots(n int) Slots { return make(Slots, n) }
+func NewSlots(n int) Slots { return Slots{make(chan struct{}, n)} }
 
 func (s Slots) acquire(ctx context.Context) error {
-	select {
-	case s <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	for taken, slot := range s {
+		select {
+		case slot <- struct{}{}:
+		case <-ctx.Done():
+			s[:taken].release()
+			return ctx.Err()
+		}
 	}
+	return nil
 }
 
-func (s Slots) release() { <-s }
+func (s Slots) release() {
+	for _, slot := range s {
+		<-slot
+	}
+}
 
 func (s Slots) Do(ctx context.Context, request func()) error {
 	if err := s.acquire(ctx); err != nil {

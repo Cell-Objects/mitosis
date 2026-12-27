@@ -13,8 +13,8 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/alarm/fleetclock"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
-	"github.com/Cell-Objects/mitosis-go/go/internal/policy/parts"
 )
 
 const (
@@ -23,14 +23,14 @@ const (
 )
 
 type Options struct {
-	Fleet      *bucket.Store `optional:"every binding to the fleet's bucket answers with an error"`
-	Direct     *bucket.Store `optional:"names are looked up, not served from one bucket (cellobjects r2 --direct)"`
-	NoFleet    error
-	OpenRemote func(ctx context.Context, config RemoteConfig) (*bucket.Store, error) `optional:"OpenRemote of this package"`
-	Dial       bucket.DialFunc                                                       `optional:"a bucket that a Worker opens can't be opened: nothing says where it may reach"`
-	OpenOpened func(ctx context.Context, config RemoteConfig) (*bucket.Store, error) `optional:"OpenRemote of this package, through Dial"`
-	Logger     *slog.Logger
-	Now        func() time.Time `optional:"the system's clock"`
+	Fleet   *bucket.Store `optional:"every binding to the fleet's bucket answers with an error"`
+	Direct  *bucket.Store `optional:"names are looked up, not served from one bucket (cellobjects r2 --direct)"`
+	NoFleet error
+	Dial    func(app string) bucket.DialFunc                                      `optional:"a bucket of an application's own can't be opened: nothing says where it may reach"`
+	Open    func(ctx context.Context, config RemoteConfig) (*bucket.Store, error) `optional:"OpenRemote of this package"`
+	Logger  *slog.Logger
+	LogOf   func(app string) *slog.Logger `optional:"Logger gets them too"`
+	Now     func() time.Time              `optional:"the system's clock"`
 }
 
 type Store struct {
@@ -45,16 +45,14 @@ type Store struct {
 }
 
 func New(options Options) *Store {
-	if options.OpenRemote == nil {
-		options.OpenRemote = OpenRemote
-	}
-	if options.OpenOpened == nil {
+	if options.Open == nil {
 		dial := options.Dial
-		options.OpenOpened = func(ctx context.Context, config RemoteConfig) (*bucket.Store, error) {
-			if dial == nil {
-				return nil, parts.Cannot("open a bucket that a Worker names", "nothing here says where it may reach")
+		options.Open = func(ctx context.Context, config RemoteConfig) (*bucket.Store, error) {
+			var way bucket.DialFunc
+			if dial != nil {
+				way = dial(config.App)
 			}
-			return openRemote(ctx, config, dial, true)
+			return OpenRemote(ctx, config, way)
 		}
 	}
 	if options.NoFleet == nil {
@@ -62,6 +60,9 @@ func New(options Options) *Store {
 	}
 	if options.Logger == nil {
 		options.Logger = slog.Default()
+	}
+	if options.LogOf == nil {
+		options.LogOf = func(string) *slog.Logger { return options.Logger }
 	}
 	dates := options.Now
 	if options.Now == nil {
@@ -80,7 +81,12 @@ type target struct {
 
 const tenantNamePrefix = "@tenant/"
 
-func TenantBucket(app, bucket string) string { return tenantNamePrefix + app + "/" + bucket }
+func TenantBucket(app, bucket string) string {
+	if app == "" {
+		return bucket
+	}
+	return tenantNamePrefix + app + "/" + bucket
+}
 
 func NodeBucket(name string) bool {
 	return strings.HasPrefix(name, remoteNamePrefix) || strings.HasPrefix(name, openedNamePrefix)
@@ -88,14 +94,15 @@ func NodeBucket(name string) bool {
 
 func (s *Store) target(ctx context.Context, bucketName string) (target, error) {
 	if rest, tenant := strings.CutPrefix(bucketName, tenantNamePrefix); tenant {
-		app, name, found := strings.Cut(rest, "/")
-		if !found || app == "" || name == "" || strings.Contains(name, "/") {
+		key, name, _ := strings.Cut(rest, "/")
+		app, err := scope.AppOf(key)
+		if err != nil || name == "" || strings.Contains(name, "/") {
 			return target{}, fmt.Errorf("R2 bucket %s is not an app's", strconv.Quote(bucketName))
 		}
 		if s.options.Fleet == nil {
 			return target{}, s.options.NoFleet
 		}
-		return target{store: s.options.Fleet, scope: "tenants/" + app + "/" + blobKey(name, "")}, nil
+		return target{store: s.options.Fleet, scope: app.Folder() + blobKey(name, "")}, nil
 	}
 	if s.options.Direct != nil {
 		return target{store: s.options.Direct}, nil
@@ -126,6 +133,9 @@ func (e *opError) Error() string { return e.text }
 func (e *opError) Unwrap() error { return e.cause }
 
 func (t *target) failed(err error) error {
+	if refused, ok := errors.AsType[*bucket.Error](err); ok && refused.Kind == bucket.KindInvalidKey {
+		return &opError{text: refused.Err.Error(), cause: err}
+	}
 	if t.remote != nil {
 		return t.remote.failed(err)
 	}
@@ -294,7 +304,7 @@ func (t *target) failedList(prefix string, err error) error {
 	if t.remote != nil {
 		return t.failed(err)
 	}
-	place := bucket.BlobPath(t.store.Prefix(), prefix[:max(strings.LastIndexByte(prefix, '/'), 0)])
+	place := t.store.Prefix() + prefix[:max(strings.LastIndexByte(prefix, '/'), 0)]
 	var own *bucket.Error
 	if errors.As(err, &own) && own.Kind == bucket.KindInvalidKey {
 		place = own.Key + ": the key is not UTF-8"

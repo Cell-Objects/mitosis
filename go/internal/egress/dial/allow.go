@@ -23,7 +23,7 @@ func FromSettings(mode string, modeSet bool, allow string) (Policy, error) {
 		return nil, err
 	}
 	if !modeSet {
-		mode = "open"
+		mode = "public"
 	}
 	switch mode {
 	case "open":
@@ -67,9 +67,6 @@ func Warnings(p Policy) []string {
 	for _, e := range policy.Entries {
 		prefix := e.Prefix
 		switch {
-		case !prefix.IsValid() && !e.Endpoint.isAddr():
-			warnings = append(warnings, fmt.Sprintf("%s entry %s is a host name: it applies to connect() and WebSockets only; "+
-				"fetch() matches a host:port entry only for an IP-literal URL, so write the address", celldAllowVar, e))
 		case !prefix.IsValid():
 		case prefix.Bits() == 0:
 			family := "IPv6"
@@ -78,8 +75,8 @@ func Warnings(p Policy) []string {
 			}
 			warnings = append(warnings, fmt.Sprintf("%s entry %s admits every %s address: the policy is off for that family", celldAllowVar, e, family))
 		case prefix.Contains(loopback[0]) || prefix.Contains(loopback[1]):
-			warnings = append(warnings, fmt.Sprintf("%s entry %s admits every port of the loopback, the node's internal listener "+
-				"included; list ip:port entries instead", celldAllowVar, e))
+			warnings = append(warnings, fmt.Sprintf("%s entry %s admits every port of the loopback but the node's own internal "+
+				"listener; list ip:port entries instead", celldAllowVar, e))
 		case prefix.Contains(metadata):
 			warnings = append(warnings, fmt.Sprintf("%s entry %s admits the cloud metadata address 169.254.169.254", celldAllowVar, e))
 		}

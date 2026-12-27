@@ -18,7 +18,7 @@ import (
 
 type Recoverer interface {
 	EnsureRecovered(ctx context.Context, prior string) error
-	FoldCell(ctx context.Context, cell string) error
+	FoldCells(ctx context.Context, cells []string) error
 }
 
 var _ Recoverer = (*takeover.Recoverer)(nil)
@@ -97,8 +97,8 @@ func (s LogSink) FetchBundleRange(ctx context.Context, row client.LocatedRow, of
 	return s.Manager.FetchBundleRange(ctx, row, offset, length)
 }
 
-func (s LogSink) FoldCell(ctx context.Context, cell string) error {
-	return s.Recoverer.FoldCell(ctx, cell)
+func (s LogSink) FoldCells(ctx context.Context, cells []string) error {
+	return s.Recoverer.FoldCells(ctx, cells)
 }
 
 type logRound struct{ round *leader.Round }

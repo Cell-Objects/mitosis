@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	facetplace "github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logtier"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
@@ -195,12 +197,18 @@ type retained struct {
 	broken error
 }
 
+type loss struct {
+	reason  string
+	rows    []bundle.Row
+	partial bool
+}
+
 func (r *Recoverer) BundlesCovered(ctx context.Context) (bool, error) {
-	uncovered, err := r.uncoveredRows(ctx, "")
+	uncovered, err := r.uncoveredRows(ctx, nil)
 	return err == nil && len(uncovered) == 0, err
 }
 
-func (r *Recoverer) uncoveredRows(ctx context.Context, only string) (rows, error) {
+func (r *Recoverer) uncoveredRows(ctx context.Context, only cellSet) (rows, error) {
 	candidates, err := r.scanCandidates(ctx, only)
 	if err != nil {
 		return nil, err
@@ -213,10 +221,6 @@ func (r *Recoverer) uncoveredRows(ctx context.Context, only string) (rows, error
 		return body, found, nil
 	}
 	var bundles []retained
-	type loss struct {
-		reason string
-		rows   []bundle.Row
-	}
 	lost := map[string]*loss{}
 	err = unordered(ctx, nil, coverageConcurrency, candidates,
 		func(ctx context.Context, candidate RetainedBundle) (*retained, error) {
@@ -228,16 +232,19 @@ func (r *Recoverer) uncoveredRows(ctx context.Context, only string) (rows, error
 				return nil, err
 			}
 			located, err := bundle.DecodeRows(body)
+			if err == nil {
+				err = bundle.NamesAll(body, located)
+			}
 			return &retained{candidate.Key, located, body, err}, nil
 		},
 		func(one *retained, err error) error {
-			switch {
-			case err != nil:
+			if err != nil || one == nil {
 				return err
-			case one == nil:
-			case one.broken != nil:
-				lost[one.key] = &loss{reason: one.broken.Error()}
-			default:
+			}
+			if one.broken != nil {
+				lost[one.key] = &loss{reason: one.broken.Error(), partial: true}
+			}
+			if len(one.rows) > 0 {
 				bundles = append(bundles, *one)
 			}
 			return nil
@@ -249,7 +256,7 @@ func (r *Recoverer) uncoveredRows(ctx context.Context, only string) (rows, error
 	needed := map[cellEpoch]uint64{}
 	for _, one := range bundles {
 		for _, row := range one.rows {
-			if only == "" || only == row.Cell {
+			if only.has(row.Cell) && facetplace.Check(row.Cell) == nil {
 				cell := cellEpoch{row.Cell, row.CellEpoch}
 				needed[cell] = max(needed[cell], row.TXID)
 			}
@@ -263,7 +270,7 @@ func (r *Recoverer) uncoveredRows(ctx context.Context, only string) (rows, error
 	uncovered := rows{}
 	for _, one := range bundles {
 		for _, row := range one.rows {
-			if only != "" && only != row.Cell {
+			if !only.has(row.Cell) {
 				continue
 			}
 			through := covered[cellEpoch{row.Cell, row.CellEpoch}]
@@ -280,7 +287,7 @@ func (r *Recoverer) uncoveredRows(ctx context.Context, only string) (rows, error
 				}
 				one.body = body
 			}
-			data, err := bundle.Slice(one.body, row)
+			data, err := rowOf(one.body, row)
 			if err != nil {
 				if lost[one.key] == nil {
 					lost[one.key] = &loss{reason: err.Error()}
@@ -299,12 +306,27 @@ func (r *Recoverer) uncoveredRows(ctx context.Context, only string) (rows, error
 			return nil, err
 		}
 	}
+	if len(lost) > 0 {
+		if err := r.keepAfterBundles(ctx, r.lostBelow(lost, only)); err != nil {
+			return nil, err
+		}
+	}
 	return uncovered, nil
 }
 
-func (r *Recoverer) scanCandidates(ctx context.Context, only string) ([]RetainedBundle, error) {
-	if only != "" {
-		return r.Bundles.BundlesFor(only), nil
+func (r *Recoverer) scanCandidates(ctx context.Context, only cellSet) ([]RetainedBundle, error) {
+	if only != nil {
+		byKey := map[string]RetainedBundle{}
+		for cell := range only {
+			for _, one := range r.Bundles.BundlesFor(cell) {
+				byKey[one.Key] = one
+			}
+		}
+		var candidates []RetainedBundle
+		for _, key := range slices.Sorted(maps.Keys(byKey)) {
+			candidates = append(candidates, byKey[key])
+		}
+		return candidates, nil
 	}
 	listed, err := r.Bucket.List(ctx, "log/"+r.Session+"/bundle/")
 	if err != nil {

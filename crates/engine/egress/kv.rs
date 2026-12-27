@@ -1,14 +1,12 @@
 use bytes::Bytes;
 use cellobjects::host_channels::KvBlobAnswer;
 use cellobjects::host_channels::KvBlobReq;
-use cellobjects::js::RequestBody;
-use cellobjects::js::RequestBodyGuard;
 use cellobjects_engine_wire::v1;
 use cellobjects_engine_wire::v1::from_engine::Msg as FromMsg;
 use cellobjects_engine_wire::v1::to_engine::Msg as ToMsg;
 
 use super::do_call::asked;
-use super::do_call::request_body;
+use super::do_call::whole_body;
 use super::Bridge;
 
 const MAX_VALUE: usize = 25 * 1024 * 1024;
@@ -50,15 +48,9 @@ async fn run(
     };
     let owner = caller.owner.clone();
     let mode = mode_of(&mode);
-    let value = match value {
-        None => None,
-        Some(bytes) => {
-            let body = RequestBody::Bytes(Bytes::from(bytes));
-            match request_body(bridge, &owner, body, RequestBodyGuard::of(&RequestBody::Bytes(Bytes::new())), true) {
-                Ok(kind) => Some(v1::Body { kind }),
-                Err(failure) => return Some(Err(format!("the value: {failure}"))),
-            }
-        }
+    let (value, upload) = match value {
+        None => (None, None),
+        Some(bytes) => whole_body(bytes),
     };
     let working = caller.lane.as_ref().map(|lane| lane.work.enter());
     let message = v1::FromEngine {
@@ -72,7 +64,7 @@ async fn run(
         })),
         ..Default::default()
     };
-    let answer = asked(bridge, &caller, message, None, closed).await;
+    let answer = asked(bridge, &caller, message, upload, None, closed).await;
     drop(working);
     let answer = match answer? {
         Ok(answer) => answer,

@@ -295,6 +295,7 @@ message HttpResponse {
 message Entrypoint {
   string name = 1;
   bytes props = 2;
+  string props_json = 3;
 }
 
 message RpcOperation {
@@ -401,6 +402,7 @@ message Compat {
   bool sqlite_vec = 4;
   bool websocket_standard_binary_type = 5;
   bool queue_json_messages = 6;
+  bool rpc_params_dup_stubs = 7;
 }
 
 message Binding {
@@ -471,6 +473,7 @@ message Worker {
   uint64 src_stream = 15;
   repeated ServiceBinding services = 16;
   string assets_binding = 17;
+  repeated string loaders = 18;
   Limits limits = 21;
   repeated string r2_remote_openers = 23;
 }
@@ -586,6 +589,7 @@ message FetchWorker {
   HttpRequestHead head = 5;
   Body body = 6;
   TraceContext parent = 7;
+  string cf_json = 8;
 }
 
 message FetchWorkerReply {
@@ -797,6 +801,7 @@ message RpcCell {
   optional string name = 1;
   string method = 2;
   RpcData args = 3;
+  CallOrder order = 4;
 }
 
 message RpcCellReply {
@@ -1023,6 +1028,8 @@ message ConsoleRecord {
   ConsoleLevel level = 1;
   string text = 2;
   int64 at_ms = 3;
+  string loaded_worker = 4;
+  string script = 5;
 }
 
 enum InvocationKind {
@@ -1041,6 +1048,7 @@ message CpuLimitHit {
   uint64 used_ms = 3;
   uint64 limit_ms = 4;
   string cell = 5;
+  string loaded_worker = 6;
 }
 
 message CancelEgress {
@@ -1100,13 +1108,21 @@ message DoCallReply {
   }
 }
 
+message ServiceTarget {
+  oneof target {
+    string binding = 1;
+    Entrypoint own_export = 2;
+  }
+}
+
 message SvcCall {
   Ticket ticket = 1;
   uint64 generation = 2;
-  string script = 3;
-  Entrypoint entrypoint = 4;
+  reserved 3, 4;
   HttpRequestHead head = 5;
   Body body = 6;
+  ServiceTarget target = 7;
+  string cf_json = 8;
 }
 
 message SvcCallReply {
@@ -1117,9 +1133,9 @@ message SvcCallReply {
 message SvcRpc {
   Ticket ticket = 1;
   uint64 generation = 2;
-  string script = 3;
-  Entrypoint entrypoint = 4;
+  reserved 3, 4;
   RpcOperation operation = 5;
+  ServiceTarget target = 6;
 }
 
 message SvcRpcReply {
@@ -1129,7 +1145,7 @@ message SvcRpcReply {
 
 message AssetCall {
   uint64 generation = 1;
-  string script = 2;
+  reserved 2;
   HttpRequestHead head = 3;
 }
 
@@ -1259,12 +1275,9 @@ message KvBlobReply {
 }
 
 message Tcp {
-  Ticket ticket = 1;
   oneof op {
-    TcpConnect connect = 2;
-    TcpStartTls start_tls = 3;
-    TcpShutdown shutdown = 4;
-    TcpClose close = 5;
+    TcpConnect connect = 1;
+    TcpStartTls start_tls = 2;
   }
 }
 
@@ -1272,21 +1285,13 @@ message TcpConnect {
   string hostname = 1;
   uint32 port = 2;
   bool secure = 3;
-  optional string expected_host = 4;
-  uint64 write_stream = 5;
+  uint64 write_stream = 4;
 }
 
 message TcpStartTls {
   uint64 socket = 1;
-  string host = 2;
-}
-
-message TcpShutdown {
-  uint64 socket = 1;
-}
-
-message TcpClose {
-  uint64 socket = 1;
+  string server_name = 2;
+  uint64 write_stream = 3;
 }
 
 message TcpReply {
@@ -1374,25 +1379,41 @@ message Facet {
     FacetOpen open = 1;
     FacetDelete delete = 2;
     FacetProve prove = 3;
+    FacetList list = 4;
   }
 }
 
 message FacetOpen {
-  repeated string names = 1;
+  reserved 1;
+  reserved "names";
+  string parent = 2;
+  string number = 3;
 }
 
 message FacetDelete {
-  repeated string names = 1;
+  reserved 1;
+  reserved "names";
+  string parent = 2;
+  repeated string numbers = 3;
 }
 
 message FacetProve {
-  string stream = 1;
+  reserved 1;
+  reserved "stream";
+  string place = 2;
+}
+
+message FacetList {
+  string parent = 1;
 }
 
 message FacetReply {
+  reserved 3;
+  reserved "restored";
   Error error = 1;
   string path = 2;
-  bool restored = 3;
+  string place = 4;
+  repeated string numbers = 5;
 }
 
 message WsConnect {
@@ -1470,6 +1491,7 @@ message StreamReset {
 
 message StreamCancel {
   StreamCode code = 1;
+  string message = 2;
 }
 
 message StreamTransfer {

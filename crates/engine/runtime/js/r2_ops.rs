@@ -54,7 +54,7 @@ pub(super) fn op_r2_get(
             let stream_id = answers // SHIELD
                 .register(HttpStreamSource::Stream(body)) // SHIELD
                 .ok_or_else(|| format!("R2 get: {HTTP_STREAM_REGISTRATION_CLOSED}"))?;
-            json["streamId"] = serde_json::json!(stream_id); // SHIELD
+            json["streamId"] = serde_json::json!(stream_id.number()); // SHIELD
             Ok(json.to_string()) // SHIELD
         });
         rv.set(promise_for(scope, id));
@@ -94,7 +94,7 @@ pub(super) fn op_r2_remote_open( // SHIELD
             rv.set(name.into()); // SHIELD
         } // SHIELD
         Err(message) => { // SHIELD
-            let message = v8::String::new(scope, &message).unwrap();
+            let message = v8_strings::words(scope, &message); // SHIELD
             let exception = v8::Exception::type_error(scope, message);
             scope.throw_exception(exception);
         }
@@ -105,7 +105,7 @@ fn remote_open( // SHIELD
     opener: String, // SHIELD
     settings: &str, // SHIELD
 ) -> std::result::Result<crate::host_channels::OpenedR2Bucket, String> { // SHIELD
-    let settings: OpenSettings = serde_json::from_str(settings).map_err(|_| { // SHIELD
+    let settings: OpenSettings = from_js::text(settings).map_err(|_| { // SHIELD
         "open(): the settings are binding, endpoint, bucket, region (optional), \
          access_key_id and secret_access_key, each a string" // SHIELD for lines 109-110
             .to_string()
@@ -175,7 +175,7 @@ pub(super) fn op_r2_delete(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
-    let keys = serde_json::from_str::<Vec<String>>(&args.get(1).to_rust_string_lossy(scope))
+    let keys = from_js::value::<Vec<String>>(scope, args.get(1)) // SHIELD
         .map_err(|error| format!("invalid R2 delete key list: {error}"));
     if let Some(host) = R2_TX.get() { // SHIELD
         let event = event_context(scope); // SHIELD
@@ -264,6 +264,7 @@ pub(super) fn op_r2_put_begin(
         let event = event_context(scope); // SHIELD
         let caller = event.host_request(); // SHIELD
         let gate = egress_gate_request(&event, cellobjects_engine_logic::Channel::R2); // SHIELD
+        let holder = holder(scope); // SHIELD
         let id = asyncrt::enqueue(async move {
             reap_host_puts(); // SHIELD
             await_egress_gate(gate).await?;
@@ -288,10 +289,10 @@ pub(super) fn op_r2_put_begin(
                 outcome: None, // SHIELD
                 touched: Instant::now(),
             };
-            host_puts()
-                .lock()
-                .unwrap()
-                .insert(put_id, Arc::new(tokio::sync::Mutex::new(put)));
+            host_puts().lock().unwrap().insert( // SHIELD
+                Handle::new(holder, put_id), // SHIELD
+                Arc::new(tokio::sync::Mutex::new(put)), // SHIELD
+            );
             Ok(put_id.to_string())
         });
         rv.set(promise_for(scope, id));
@@ -305,7 +306,7 @@ pub(super) fn op_r2_put_chunk(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let put_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let put = handle(scope, args.get(0)); // SHIELD
     let chunk = view_bytes(args.get(1));
     let gate = egress_gate_request(&event_context(scope), cellobjects_engine_logic::Channel::R2); // SHIELD
     if R2_TX.get().is_some() { // SHIELD
@@ -317,9 +318,9 @@ pub(super) fn op_r2_put_chunk(
             let put = host_puts() // SHIELD
                 .lock()
                 .unwrap()
-                .get(&put_id)
+                .get(&put)
                 .cloned()
-                .ok_or_else(|| format!("R2 streaming write {put_id} is not open"))?;
+                .ok_or_else(|| format!("R2 streaming write {put} is not open"))?; // SHIELD
             let mut put = put.lock().await;
             put.touched = Instant::now();
             put.push(chunk).await.map(|()| String::new())
@@ -335,19 +336,19 @@ pub(super) fn op_r2_put_end(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let put_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let put = handle(scope, args.get(0)); // SHIELD
     let abort = args.get(1).boolean_value(scope);
-    let gate = egress_gate_request(&event_context(scope), cellobjects_engine_logic::Channel::R2); // SHIELD
+    let gate = (!abort).then(|| egress_gate_request(&event_context(scope), cellobjects_engine_logic::Channel::R2)); // SHIELD
     if R2_TX.get().is_some() { // SHIELD
         let id = asyncrt::enqueue(async move {
-            let put = host_puts().lock().unwrap().remove(&put_id); // SHIELD
-            let Some(put) = put else {
-                return Err(format!("R2 streaming write {put_id} is not open"));
+            let open = host_puts().lock().unwrap().remove(&put); // SHIELD
+            let Some(put) = open else { // SHIELD
+                return Err(format!("R2 streaming write {put} is not open")); // SHIELD
             };
             let mut put = put.lock().await;
-            let refused = match abort { // SHIELD
-                true => None, // SHIELD
-                false => await_egress_gate(gate).await.err(), // SHIELD
+            let refused = match gate { // SHIELD
+                None => None, // SHIELD
+                Some(gate) => await_egress_gate(gate).await.err(), // SHIELD
             }; // SHIELD
             if abort || refused.is_some() { // SHIELD
                 put.chunks = None; // SHIELD
@@ -365,6 +366,8 @@ pub(super) fn op_r2_put_end(
     rv.set(rejected_promise(scope, "the R2 channel is closed")); // SHIELD
 } // SHIELD
 
+type UploadId = (Application, u64); // SHIELD
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn op_r2_mp_begin(
@@ -374,6 +377,7 @@ pub(super) fn op_r2_mp_begin(
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
+    let application = application(scope); // SHIELD
     if let Some(host) = R2_TX.get() { // SHIELD
         let options = args.get(2).to_rust_string_lossy(scope); // SHIELD
         let event = event_context(scope); // SHIELD
@@ -386,7 +390,7 @@ pub(super) fn op_r2_mp_begin(
                 options, // SHIELD
             }; // SHIELD
             let answer = ask_host(host, caller, bucket_name.clone(), call).await?; // SHIELD
-            remember_upload(&answer.json, bucket_name, key) // SHIELD
+            remember_upload(application, &answer.json, bucket_name, key) // SHIELD
         });
         rv.set(promise_for(scope, id));
         return;
@@ -402,6 +406,7 @@ pub(super) fn op_r2_mp_resume(
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
     let upload_id = args.get(2).to_rust_string_lossy(scope);
+    let application = application(scope); // SHIELD
     if let Some(host) = R2_TX.get() { // SHIELD
         let caller = event_context(scope).host_request(); // SHIELD
         let id = asyncrt::enqueue(async move {
@@ -410,7 +415,7 @@ pub(super) fn op_r2_mp_resume(
                 upload_id, // SHIELD
             }; // SHIELD
             let answer = ask_host(host, caller, bucket_name.clone(), call).await?; // SHIELD
-            remember_upload(&answer.json, bucket_name, key) // SHIELD
+            remember_upload(application, &answer.json, bucket_name, key) // SHIELD
         });
         rv.set(promise_for(scope, id));
         return;
@@ -424,6 +429,7 @@ pub(super) fn op_r2_mp_part(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let upload: UploadId = (application(scope), upload_id); // SHIELD
     let part_number = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u32;
     let bytes = view_bytes(args.get(2));
     let gate = egress_gate_request(&event_context(scope), cellobjects_engine_logic::Channel::R2); // SHIELD
@@ -436,7 +442,7 @@ pub(super) fn op_r2_mp_part(
                 ));
             };
             await_egress_gate(gate).await?;
-            let (bucket_name, key) = upload_of(upload_id)?; // SHIELD
+            let (bucket_name, key) = upload_of(&upload)?; // SHIELD
             let call = R2Call::MultipartPart { // SHIELD
                 key, // SHIELD
                 upload_id: upload_id.to_string(), // SHIELD
@@ -457,7 +463,8 @@ pub(super) fn op_r2_mp_complete(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let claimed = serde_json::from_str::<Vec<u32>>(&args.get(1).to_rust_string_lossy(scope))
+    let upload: UploadId = (application(scope), upload_id); // SHIELD
+    let claimed = from_js::value::<Vec<u32>>(scope, args.get(1)) // SHIELD
         .map_err(|error| format!("invalid R2 multipart part list: {error}"));
     let gate = egress_gate_request(&event_context(scope), cellobjects_engine_logic::Channel::R2); // SHIELD
     if let Some(host) = R2_TX.get() { // SHIELD
@@ -465,14 +472,14 @@ pub(super) fn op_r2_mp_complete(
         let id = asyncrt::enqueue(async move {
             let claimed = claimed?;
             await_egress_gate(gate).await?;
-            let (bucket_name, key) = upload_of(upload_id)?; // SHIELD
+            let (bucket_name, key) = upload_of(&upload)?; // SHIELD
             let call = R2Call::MultipartComplete { // SHIELD
                 key, // SHIELD
                 upload_id: upload_id.to_string(), // SHIELD
                 part_numbers: claimed, // SHIELD
             }; // SHIELD
             let answer = ask_host(host, caller, bucket_name, call).await?; // SHIELD
-            forget_upload(upload_id); // SHIELD
+            forget_upload(&upload); // SHIELD
             Ok(answer.json) // SHIELD
         });
         rv.set(promise_for(scope, id));
@@ -487,8 +494,9 @@ pub(super) fn op_r2_mp_abort(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let upload: UploadId = (application(scope), upload_id); // SHIELD
     if let Some(host) = R2_TX.get() { // SHIELD
-        let known = host_uploads().lock().unwrap().contains_key(&upload_id); // SHIELD
+        let known = host_uploads().lock().unwrap().contains_key(&upload); // SHIELD
         let event = event_context(scope); // SHIELD
         let caller = event.host_request(); // SHIELD
         let gate = // SHIELD
@@ -498,7 +506,7 @@ pub(super) fn op_r2_mp_abort(
                 return Ok(String::new());
             };
             await_egress_gate(gate).await?;
-            let Ok((bucket_name, key)) = upload_of(upload_id) else { // SHIELD
+            let Ok((bucket_name, key)) = upload_of(&upload) else { // SHIELD
                 return Ok(String::new());
             };
             let call = R2Call::MultipartAbort { // SHIELD
@@ -506,7 +514,7 @@ pub(super) fn op_r2_mp_abort(
                 upload_id: upload_id.to_string(), // SHIELD
             }; // SHIELD
             ask_host(host, caller, bucket_name, call).await?; // SHIELD
-            forget_upload(upload_id); // SHIELD
+            forget_upload(&upload); // SHIELD
             Ok(String::new())
         });
         rv.set(promise_for(scope, id));
@@ -594,9 +602,9 @@ impl HostPut { // SHIELD
     } // SHIELD
 } // SHIELD
 
-static HOST_PUTS: OnceLock<Open<HostPut>> = OnceLock::new(); // SHIELD
+static HOST_PUTS: OnceLock<Open<Handle, HostPut>> = OnceLock::new(); // SHIELD
 
-fn host_puts() -> &'static Open<HostPut> { // SHIELD
+fn host_puts() -> &'static Open<Handle, HostPut> { // SHIELD
     HOST_PUTS.get_or_init(|| std::sync::Mutex::new(HashMap::new())) // SHIELD
 }
 
@@ -613,13 +621,18 @@ struct HostUpload { // SHIELD
     touched: Instant,
 }
 
-static HOST_UPLOADS: OnceLock<std::sync::Mutex<HashMap<u64, HostUpload>>> = OnceLock::new(); // SHIELD
+static HOST_UPLOADS: OnceLock<std::sync::Mutex<HashMap<UploadId, HostUpload>>> = OnceLock::new(); // SHIELD
 
-fn host_uploads() -> &'static std::sync::Mutex<HashMap<u64, HostUpload>> { // SHIELD
+fn host_uploads() -> &'static std::sync::Mutex<HashMap<UploadId, HostUpload>> { // SHIELD
     HOST_UPLOADS.get_or_init(|| std::sync::Mutex::new(HashMap::new())) // SHIELD
 }
 
-fn remember_upload(answer: &str, bucket_name: String, key: String) -> Result<String, String> { // SHIELD
+fn remember_upload( // SHIELD
+    application: Application, // SHIELD
+    answer: &str, // SHIELD
+    bucket_name: String,
+    key: String,
+) -> Result<String, String> {
     let upload_id = answer.trim(); // SHIELD
     let number = upload_id // SHIELD
         .parse::<u64>()
@@ -627,7 +640,7 @@ fn remember_upload(answer: &str, bucket_name: String, key: String) -> Result<Str
     let mut uploads = host_uploads().lock().unwrap(); // SHIELD
     uploads.retain(|_, upload| upload.touched.elapsed() < IDLE); // SHIELD
     uploads.insert( // SHIELD
-        number, // SHIELD
+        (application, number), // SHIELD
         HostUpload { // SHIELD
             bucket_name,
             key,
@@ -637,17 +650,17 @@ fn remember_upload(answer: &str, bucket_name: String, key: String) -> Result<Str
     Ok(upload_id.to_string())
 }
 
-fn upload_of(upload_id: u64) -> Result<(String, String), String> { // SHIELD
+fn upload_of(id: &UploadId) -> Result<(String, String), String> { // SHIELD
     let mut uploads = host_uploads().lock().unwrap(); // SHIELD
     let upload = uploads // SHIELD
-        .get_mut(&upload_id) // SHIELD
-        .ok_or_else(|| format!("R2 multipart upload {upload_id} is not open"))?;
+        .get_mut(id)
+        .ok_or_else(|| format!("R2 multipart upload {} is not open", id.1))?; // SHIELD
     upload.touched = Instant::now(); // SHIELD
     Ok((upload.bucket_name.clone(), upload.key.clone())) // SHIELD
 } // SHIELD
 
-fn forget_upload(upload_id: u64) { // SHIELD
-    host_uploads().lock().unwrap().remove(&upload_id); // SHIELD
+fn forget_upload(id: &UploadId) { // SHIELD
+    host_uploads().lock().unwrap().remove(id); // SHIELD
 }
 
 pub(crate) fn https_endpoint(endpoint: &str) -> bool {
@@ -682,4 +695,4 @@ pub(crate) fn valid_r2_bucket(name: &str) -> bool {
         && name.ends_with(ok)
 }
 
-pub(crate) type Open<T> = std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<T>>>>;
+pub(crate) type Open<K, T> = std::sync::Mutex<HashMap<K, Arc<tokio::sync::Mutex<T>>>>; // SHIELD

@@ -53,6 +53,7 @@ type Engine interface {
 	Stop(ctx context.Context, cell string, epoch uint64, mode StopMode) (option.Opt[uint64], error)
 	FireAlarm(ctx context.Context, op core.OpId, cell string, epoch uint64, scheduledMs int64) (core.AlarmFinishedOutcome, error)
 
+	StopComes(cell string)
 	AbortAlarm(cell string, op core.OpId, reason CancelReason)
 	AbortRequest(id ClientRequestID, reason CancelReason)
 }
@@ -101,8 +102,7 @@ type CloseRequest struct {
 
 var ErrEvictionAbandoned = errors.New("eviction abandoned for a waiting request")
 
-var ErrStopLostItsProof = errors.New("the stop lost its proof: the activation ended with its engine, and some of its " +
-	"acknowledged rows are only in the node log")
+var ErrStopLostItsProof = errors.New("the stop lost its proof: the activation, or a facet of it, has ended, and not all of its saves are in the bucket for sure")
 
 var ErrReported = errors.New("reported by its port")
 

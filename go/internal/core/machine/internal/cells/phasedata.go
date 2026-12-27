@@ -71,9 +71,10 @@ type Eviction struct {
 }
 
 type Run struct {
-	Epoch   core.Epoch
-	Heap    option.Opt[core.HeapId]
-	Version uint64
+	Epoch     core.Epoch
+	Heap      option.Opt[core.HeapId]
+	Version   uint64
+	StopComes bool
 }
 
 type Running struct {

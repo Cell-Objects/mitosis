@@ -75,32 +75,71 @@ func byKey[K uint64 | string](list *ordered.OrderedMap[K, core.CellId]) (ids []c
 	return ids
 }
 
-func (t *Table) OldVersions(want func(version uint64) uint64, limit uint) (ids []core.CellId) {
-	var old []*ordered.OrderedSet[core.CellId]
+func (t *Table) NextToRenew(want func(version uint64) uint64) (next core.CellId, some bool) {
 	for version, rooms := range t.lists.versions.Range() {
-		if wanted := want(version); wanted != 0 && wanted != version {
-			old = append(old, rooms)
+		if wanted := want(version); wanted == 0 || wanted == version {
+			continue
+		}
+		if id, _ := rooms.First(); !some || id < next {
+			next, some = id, true
 		}
 	}
-	from := ""
-	for uint(len(ids)) < limit {
-		next := option.None[core.CellId]()
-		for _, rooms := range old {
-			for id := range rooms.RangeFrom(from) {
-				if lowest, some := next.Get(); !some || id < lowest {
-					next = option.Some(id)
-				}
-				break
+	return next, some
+}
+
+func (t *Table) NextToClose(closes func(version uint64) (all bool, classes []string)) (next core.CellId, some bool) {
+	next, some = t.lists.stopComes.First()
+	for rooms := range t.oldRooms(closes) {
+		for id := range rooms {
+			if !some || id < next {
+				next, some = id, true
 			}
-		}
-		id, some := next.Get()
-		if !some {
 			break
 		}
-		ids = append(ids, id)
-		from = id + "\x00"
 	}
-	return ids
+	return next, some
+}
+
+func (t *Table) Overdue(over func(version uint64) (all bool, classes []string)) (ids []core.CellId) {
+	for rooms := range t.oldRooms(over) {
+		ids = slices.AppendSeq(ids, rooms)
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+func (t *Table) oldRooms(which func(version uint64) (all bool, classes []string)) iter.Seq[iter.Seq[core.CellId]] {
+	return func(yield func(iter.Seq[core.CellId]) bool) {
+		for _, list := range []*byVersion{&t.lists.versions, &t.lists.passedOver} {
+			for version, rooms := range list.Range() {
+				all, classes := which(version)
+				if all {
+					classes = nil
+					if !yield(rooms.Range()) {
+						return
+					}
+				}
+				for _, class := range classes {
+					if !yield(ofClass(rooms, class)) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+func ofClass(rooms *ordered.OrderedSet[core.CellId], class string) iter.Seq[core.CellId] {
+	return func(yield func(core.CellId) bool) {
+		if rooms.Has(class) && !yield(class) {
+			return
+		}
+		for id := range rooms.RangeFrom(class + ":") {
+			if !strings.HasPrefix(id, class+":") || !yield(id) {
+				return
+			}
+		}
+	}
 }
 
 func (t *Table) NextToDrain() (core.CellId, bool) { return first(&t.lists.drainOrder) }
@@ -155,9 +194,22 @@ func (r Room) mayLend() bool {
 }
 
 func (t *Table) ToShed(busy func(core.CellId) bool) (core.CellId, bool) {
-	return t.shedWhere(func(heap *ordered.OrderedMap[string, core.CellId]) (string, core.CellId, bool) {
-		return firstIdle(heap.Range(), busy)
-	})
+	var best core.CellId
+	bestRooms, bestKey, found := uint(math.MaxUint), "", false
+	for _, h := range t.lists.heaps.Range() {
+		if found && h.rooms > bestRooms {
+			continue
+		}
+		key, id, some := firstIdle(h.mayLeave.Range(), busy)
+		if some && (!found || h.rooms < bestRooms || key < bestKey) {
+			best, bestRooms, bestKey, found = id, h.rooms, key, true
+		}
+	}
+	if found {
+		return best, true
+	}
+	_, best, found = firstIdle(t.lists.noHeap.Range(), busy)
+	return best, found
 }
 
 func (t *Table) ToShedLast(busy func(core.CellId) bool) (core.CellId, bool) {
@@ -167,7 +219,7 @@ func (t *Table) ToShedLast(busy func(core.CellId) bool) (core.CellId, bool) {
 
 func (t *Table) ToEvictIdle(busy func(core.CellId) bool, nowMonoMs, idleMs uint64) (core.CellId, bool) {
 	longAgo := func(then uint64) bool { return arith.SatSubU64(nowMonoMs, then) >= idleMs }
-	return t.shedWhere(func(heap *ordered.OrderedMap[string, core.CellId]) (string, core.CellId, bool) {
+	pick := func(heap *ordered.OrderedMap[string, core.CellId]) (string, core.CellId, bool) {
 		for key, id := range heap.Range() {
 			room, _ := t.Room(id)
 			if room.Use.RefusedMonoMs.IsSome() || !longAgo(room.Use.LastMonoMs) {
@@ -177,12 +229,24 @@ func (t *Table) ToEvictIdle(busy func(core.CellId) bool, nowMonoMs, idleMs uint6
 				return key, id, true
 			}
 		}
-		return firstIdle(heap.RangeFrom(sortKey("", 1)), func(id core.CellId) bool {
+		for key, id := range heap.RangeFrom(sortKey("", 1)) {
 			room, _ := t.Room(id)
-			refused, _ := room.Use.RefusedMonoMs.Get()
-			return busy(id) || !longAgo(room.Use.LastMonoMs) || !longAgo(refused)
-		})
-	})
+			if refused, _ := room.Use.RefusedMonoMs.Get(); !longAgo(refused) || refused == nowMonoMs {
+				break
+			}
+			if !busy(id) && longAgo(room.Use.LastMonoMs) {
+				return key, id, true
+			}
+		}
+		return "", "", false
+	}
+	bestKey, best, found := pick(&t.lists.noHeap)
+	for _, h := range t.lists.heaps.Range() {
+		if key, id, some := pick(&h.mayLeave); some && (!found || key < bestKey) {
+			bestKey, best, found = key, id, true
+		}
+	}
+	return best, found
 }
 
 func firstIdle(heap iter.Seq2[string, core.CellId], stay func(core.CellId) bool) (string, core.CellId, bool) {
@@ -192,25 +256,6 @@ func firstIdle(heap iter.Seq2[string, core.CellId], stay func(core.CellId) bool)
 		}
 	}
 	return "", "", false
-}
-
-func (t *Table) shedWhere(pick func(*ordered.OrderedMap[string, core.CellId]) (string, core.CellId, bool)) (core.CellId, bool) {
-	var best core.CellId
-	bestRooms, bestKey, found := uint(math.MaxUint), "", false
-	for _, h := range t.lists.heaps.Range() {
-		if found && h.rooms > bestRooms {
-			continue
-		}
-		key, id, some := pick(&h.mayLeave)
-		if some && (!found || h.rooms < bestRooms || key < bestKey) {
-			best, bestRooms, bestKey, found = id, h.rooms, key, true
-		}
-	}
-	if found {
-		return best, true
-	}
-	_, best, found = pick(&t.lists.noHeap)
-	return best, found
 }
 
 func (t *Table) CanEmptyAHeap(busy iter.Seq[core.CellId]) bool {

@@ -1,15 +1,19 @@
 package actorport
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/actor"
 	"github.com/Cell-Objects/mitosis-go/go/internal/core"
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
+	"github.com/Cell-Objects/mitosis-go/go/internal/facets/streams"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/parts"
 	"github.com/Cell-Objects/mitosis-go/go/internal/replica/replicator"
 	"github.com/Cell-Objects/mitosis-go/go/internal/testhooks"
@@ -20,6 +24,8 @@ const abandonPoll = 2 * time.Millisecond
 type FacetStreams interface {
 	Register(cell string, spec core.RestoreSpec)
 	Resident(cell string, epoch uint64) []string
+	LeaveRoot(ctx context.Context, cell string, epoch uint64, rootResident bool,
+		bring func(ctx context.Context, stream string) (streams.Brought, error)) error
 	StopRoot(ctx context.Context, cell string, epoch uint64, rootResident bool,
 		stopRoot func(context.Context) error, stopFacet func(ctx context.Context, stream string) error) error
 }
@@ -32,11 +38,11 @@ type Options struct {
 	Slot   *Slot           `required:"the replicator of the engine that runs now"`
 	Facets FacetStreams    `required:"the streams of a cell's facets"`
 	Alarms PersistedAlarms `required:"reports the alarm a restored cell holds"`
-	Tails  Tails           `required:"says that a dead engine left confirmed saves outside the bucket (rule F1-R)"`
+	Tails  Tails           `required:"says that saves of a room or its facets are unproved for good (rule F1-R)"`
 }
 
 type Tails interface {
-	HasTail(stream string, epoch uint64) bool
+	Unproved(room string, epoch uint64) bool
 }
 
 type Replicated struct {
@@ -111,12 +117,43 @@ func (p *Replicated) EnsureDurable(ctx context.Context, cell string, epoch uint6
 	if err != nil {
 		return err
 	}
+	err = p.ensureDurable(ctx, r, cell, epoch, revocable)
+	if r.GivenUp(cell, epoch) {
+		return lostItsProof(cell, epoch)
+	}
+	return err
+}
+
+func (p *Replicated) ensureDurable(ctx context.Context, r Replication, cell string, epoch uint64, revocable bool) error {
 	for _, facet := range p.o.Facets.Resident(cell, epoch) {
-		if err := r.HandoffGate(ctx, facet, epoch, revocable); err != nil {
+		err := r.HandoffGate(ctx, facet, epoch, revocable)
+		if !r.Resident(facet, epoch) {
+			if err := p.ended(r, cell, facet, epoch, err); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
 			return err
 		}
 	}
-	return r.HandoffGate(ctx, cell, epoch, revocable)
+	if err := r.HandoffGate(ctx, cell, epoch, revocable); err != nil {
+		return err
+	}
+	if p.o.Tails.Unproved(cell, epoch) {
+		return lostItsProof(cell, epoch)
+	}
+	return nil
+}
+
+func (p *Replicated) ended(r Replication, cell, facet string, epoch uint64, gate error) error {
+	switch {
+	case !slices.Contains(p.o.Facets.Resident(cell, epoch), facet):
+		return nil
+	case !r.Resident(cell, epoch):
+		return cmp.Or(gate, notResident(cell, epoch))
+	}
+	return lostItsProof(facet, epoch)
 }
 
 func (p *Replicated) AwaitDurable(ctx context.Context, cell string, epoch, position uint64) (uint64, core.ProofSource, error) {
@@ -133,40 +170,97 @@ func (p *Replicated) Close(ctx context.Context, request actor.CloseRequest) erro
 	proves := mode == actor.StopEvict || mode == actor.StopRebase
 	r, _, err := p.o.Slot.get()
 	if err != nil {
-		if proves && p.hasTail(cell, epoch) {
+		if proves && p.o.Tails.Unproved(cell, epoch) {
 			return lostItsProof(cell, epoch)
 		}
 		return err
 	}
 	r.Settle(ctx)
-	rootResident := r.Resident(cell, epoch)
-	if proves && !rootResident && p.hasTail(cell, epoch) {
-		return lostItsProof(cell, epoch)
+	if proves && (p.o.Tails.Unproved(cell, epoch) || r.GivenUp(cell, epoch)) {
+		return p.lose(ctx, r, cell, epoch)
 	}
-	stopRoot := func(ctx context.Context) error {
-		if mode == actor.StopRebase && request.FailedStart {
-			return r.ReleaseUnstarted(ctx, cell, epoch)
-		}
-		return stopStream(ctx, r, cell, epoch, mode, request.PreserveLocal, request.Abandon)
+	if proves {
+		err = p.leave(ctx, r, request)
+	} else {
+		err = p.o.Facets.StopRoot(ctx, cell, epoch, r.Resident(cell, epoch),
+			func(ctx context.Context) error { return stopStream(ctx, r, cell, epoch, mode) },
+			func(ctx context.Context, stream string) error {
+				if !r.Resident(stream, epoch) {
+					return nil
+				}
+				return stopStream(ctx, r, stream, epoch, mode)
+			})
 	}
-	stopFacet := func(ctx context.Context, stream string) error {
-		if !r.Resident(stream, epoch) {
-			if proves && p.hasTail(stream, epoch) {
-				return lostItsProof(stream, epoch)
-			}
-			return nil
-		}
-		return stopStream(ctx, r, stream, epoch, mode, false, nil)
-	}
-	if err := p.o.Facets.StopRoot(ctx, cell, epoch, rootResident, stopRoot, stopFacet); err != nil {
+	if err != nil {
 		return err
 	}
+	p.forget(cell, epoch)
+	return nil
+}
+
+func (p *Replicated) leave(ctx context.Context, r Replication, request actor.CloseRequest) error {
+	cell, epoch := request.Cell, request.Epoch
+	var facets atomic.Bool
+	var mu sync.Mutex
+	var streamsBrought []*replicator.Brought
+	brought := func(b *replicator.Brought, err error) (streams.Brought, error) {
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		streamsBrought = append(streamsBrought, b)
+		return b, nil
+	}
+	bring := func(ctx context.Context, stream string) (streams.Brought, error) {
+		preserve := request.PreserveLocal
+		if stream != cell {
+			if !r.Resident(stream, epoch) {
+				if p.o.Tails.Unproved(stream, epoch) {
+					return nil, lostItsProof(stream, epoch)
+				}
+				return nil, streams.ErrGone
+			}
+			facets.Store(true)
+			preserve = false
+		}
+		switch {
+		case request.Mode == actor.StopEvict:
+			return brought(bringToEvict(ctx, r, stream, epoch, preserve, request.Abandon))
+		case request.FailedStart:
+			return brought(r.BringUnstarted(ctx, stream, epoch))
+		default:
+			return brought(r.BringToRelease(ctx, stream, epoch))
+		}
+	}
+	err := p.o.Facets.LeaveRoot(ctx, cell, epoch, r.Resident(cell, epoch), bring)
+	switch {
+	case errors.Is(err, actor.ErrStopLostItsProof), r.GivenUp(cell, epoch):
+		return p.lose(ctx, r, cell, epoch)
+	case err == nil && (facets.Load() && p.o.Tails.Unproved(cell, epoch) || slices.ContainsFunc(streamsBrought, (*replicator.Brought).LeftMore)):
+		return p.lose(ctx, r, cell, epoch)
+	}
+	return err
+}
+
+func (p *Replicated) lose(ctx context.Context, r Replication, cell string, epoch uint64) error {
+	discard := func(stream string) error { r.Discard(stream, epoch); return nil }
+	err := p.o.Facets.StopRoot(ctx, cell, epoch, r.Resident(cell, epoch),
+		func(context.Context) error { return discard(cell) },
+		func(_ context.Context, stream string) error { return discard(stream) })
+	if err != nil {
+		return err
+	}
+	p.forget(cell, epoch)
+	return lostItsProof(cell, epoch)
+}
+
+func (p *Replicated) forget(cell string, epoch uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if at, ok := p.active[cell]; ok && at.epoch == epoch {
 		delete(p.active, cell)
 	}
-	return nil
 }
 
 func (p *Replicated) LostItsProof(cell string, epoch uint64) bool {
@@ -176,17 +270,14 @@ func (p *Replicated) LostItsProof(cell string, epoch uint64) bool {
 		r.Settle(ctx)
 		cancel()
 	}
-	if !p.hasTail(cell, epoch) {
+	if !p.o.Tails.Unproved(cell, epoch) {
 		return false
 	}
-	return err != nil || !r.Resident(cell, epoch)
+	return err != nil || !r.Resident(cell, epoch) &&
+		!slices.ContainsFunc(p.o.Facets.Resident(cell, epoch), func(facet string) bool { return r.Resident(facet, epoch) })
 }
 
 const settleWait = 5 * time.Second
-
-func (p *Replicated) hasTail(stream string, epoch uint64) bool {
-	return p.o.Tails.HasTail(stream, epoch)
-}
 
 type stopLostItsProof struct {
 	stream string
@@ -203,22 +294,20 @@ func (e stopLostItsProof) Is(target error) bool {
 	return target == actor.ErrStopLostItsProof || target == replicator.ErrEngineLost
 }
 
-func stopStream(ctx context.Context, r Replication, stream string, epoch uint64, mode actor.StopMode, preserve bool, abandon *actor.EvictionAbandon) error {
+func stopStream(ctx context.Context, r Replication, stream string, epoch uint64, mode actor.StopMode) error {
 	switch mode {
-	case actor.StopEvict:
-		return evict(ctx, r, stream, epoch, preserve, abandon)
-	case actor.StopRebase:
-		return r.Release(ctx, stream, epoch)
 	case actor.StopCloseInPlace:
 		return r.CloseInPlace(ctx, stream, epoch)
 	case actor.StopDiscard:
 		r.Discard(stream, epoch)
 		return nil
+	case actor.StopEvict, actor.StopRebase:
+		return fmt.Errorf("the stop mode %s needs a proof", mode)
 	}
 	return fmt.Errorf("unknown stop mode %d", mode)
 }
 
-func evict(ctx context.Context, r Replication, stream string, epoch uint64, preserve bool, signal *actor.EvictionAbandon) error {
+func bringToEvict(ctx context.Context, r Replication, stream string, epoch uint64, preserve bool, signal *actor.EvictionAbandon) (*replicator.Brought, error) {
 	var abandon *replicator.Abandon
 	if signal != nil {
 		abandon = new(replicator.Abandon)
@@ -245,9 +334,9 @@ func evict(ctx context.Context, r Replication, stream string, epoch uint64, pres
 			defer func() { close(stop); <-stopped }()
 		}
 	}
-	err := r.Evict(ctx, stream, epoch, preserve, abandon)
+	b, err := r.BringToEvict(ctx, stream, epoch, preserve, abandon)
 	if errors.Is(err, replicator.ErrAbandoned) {
-		return fmt.Errorf("%w: %w", actor.ErrEvictionAbandoned, err)
+		return nil, fmt.Errorf("%w: %w", actor.ErrEvictionAbandoned, err)
 	}
-	return err
+	return b, err
 }

@@ -3,6 +3,7 @@ package ingress
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -21,18 +22,25 @@ func (x *exchange) markPeer() {
 }
 
 func (s *Server) verified(x *exchange, what string, limit int64) (body []byte, ok bool) {
-	body, err := x.collect(limit)
-	if err != nil {
-		x.refuseBody(what, err)
+	body, err := s.config.Verifier.Open(x.r.Method, x.r.RequestURI, x.header, s.config.Verifier.Source(), demanded{x.body}, limit)
+	x.opened = peerauth.Signed(err)
+	if err == nil {
+		return body, true
+	}
+	if broken := (*peerauth.BodyError)(nil); errors.As(err, &broken) {
+		x.refuseBody(what, broken.Err)
 		return nil, false
 	}
-	if err := s.config.Verifier.Verify(x.r.Method, x.r.RequestURI, x.header, body, s.config.Verifier.Source()); err != nil {
-		x.traceRefused("peer signature: " + err.Error())
-		x.beforeHead()
-		peertunnel.Deny(x.w, err)
-		return nil, false
+	x.traceRefused("peer signature: " + err.Error())
+	status := http.StatusUnauthorized
+	if refusal := peerauth.VerifyError(0); errors.As(err, &refusal) {
+		status = refusal.Status()
+		if refusal == peerauth.WrongTarget {
+			x.w.Header().Set(peertunnel.StaleRouteHeader, peertunnel.StaleRouteValue)
+		}
 	}
-	return body, true
+	x.coded(status, peerauth.CodeOf(err), err.Error())
+	return nil, false
 }
 
 func (s *Server) meant(x *exchange) bool {
@@ -54,16 +62,9 @@ func (s *Server) meant(x *exchange) bool {
 	if other == "" {
 		return true
 	}
-	s.signedText(x, http.StatusConflict, peerauth.CodeNotMe, fmt.Sprintf("not me: the request means %s; this node %s is %s",
+	x.coded(http.StatusConflict, peerauth.CodeNotMe, fmt.Sprintf("not me: the request means %s; this node %s is %s",
 		other, s.config.Verifier.Source(), here))
 	return false
-}
-
-func (s *Server) signedText(x *exchange, status int, code peerauth.Code, body string) {
-	for name, values := range s.config.Verifier.SignAnswer(x.header, x.r.Method, x.r.RequestURI, status, code, []byte(body)) {
-		x.w.Header()[name] = values
-	}
-	x.text(status, body)
 }
 
 func (s *Server) peerProbe(x *exchange) {
@@ -110,7 +111,7 @@ func (s *Server) peerHandoff(x *exchange) {
 		x.text(http.StatusBadRequest, fmt.Sprintf("invalid handoff JSON: %v", err))
 		return
 	}
-	if request.Cell == "" || request.ReleasedEpoch == 0 {
+	if !cellscope.ValidCellScope(request.Cell) || request.ReleasedEpoch == 0 {
 		x.text(http.StatusBadRequest, "invalid handoff cell or epoch")
 		return
 	}
@@ -140,21 +141,21 @@ func (s *Server) peerAlarmNote(x *exchange) {
 		return
 	}
 	if x.r.Method != http.MethodPost {
-		s.signedText(x, http.StatusMethodNotAllowed, peerauth.NoCode, "method not allowed")
+		x.text(http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	var request protocol.AlarmNoteRequest
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil || decoder.More() || !cellscope.ValidCellScope(request.Cell) {
-		s.signedText(x, http.StatusBadRequest, peerauth.NoCode, fmt.Sprintf("invalid alarm note: %v", err))
+		x.text(http.StatusBadRequest, fmt.Sprintf("invalid alarm note: %v", err))
 		return
 	}
 	if err := s.config.Node.TakeAlarmNote(x.ctx, request.Cell, request.AtMs); err != nil {
-		s.signedText(x, http.StatusServiceUnavailable, peerauth.NoCode, fmt.Sprintf("the note was not written: %v", err))
+		x.text(http.StatusServiceUnavailable, fmt.Sprintf("the note was not written: %v", err))
 		return
 	}
-	s.signedText(x, http.StatusOK, peerauth.NoCode, `{"ok":true}`)
+	x.text(http.StatusOK, `{"ok":true}`)
 }
 
 func (s *Server) peerAbort(x *exchange, rest string) {
@@ -187,11 +188,16 @@ func (s *Server) peerAbort(x *exchange, rest string) {
 	}
 	s.config.Aborts.Abort(scope, id, cellcall.AbortCause(x.query))
 	x.beforeHead()
+	x.sign(http.StatusNoContent, peerauth.NoCode, nil)
 	x.w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) peerLog(x *exchange) {
-	s.config.NodeLog.ServeHTTP(x.w, x.passThrough())
+	r := x.passThrough()
+	if x.path != "/peer/log/stream" {
+		r.Body = demanded{x.body}
+	}
+	s.config.NodeLog.ServeHTTP(x.w, r)
 }
 
 func visibleASCII(value string) bool {

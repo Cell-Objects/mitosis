@@ -8,38 +8,25 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/deploy"
 	"github.com/Cell-Objects/mitosis-go/go/internal/engine/wire"
-	policyoutcome "github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/protocol"
 	"github.com/Cell-Objects/mitosis-go/go/internal/r2"
 )
 
-func r2Bindings(worker *wire.Worker, bindings []json.RawMessage) ([]r2.RemoteConfig, error) {
+func r2Bindings(worker *wire.Worker, bindings []protocol.Binding) ([]r2.RemoteConfig, error) {
 	vars := map[string]string{}
 	var remotes []map[string]any
-	for _, raw := range bindings {
-		var b map[string]json.RawMessage
-		if json.Unmarshal(raw, &b) != nil {
-			continue
-		}
-		text := func(field string) string {
-			value, _, err := policyoutcome.Get(bindingString(b, field))
-			if err != nil {
-				return ""
-			}
-			return value
-		}
-		kind, name := text("type"), text("name")
-		switch kind {
-		case "plain_text":
-			if strings.HasPrefix(name, remoteKeyPrefix) {
-				vars[name] = text("text")
-			}
-		case "r2_remote_bucket":
+	for _, b := range bindings {
+		name, _ := b.Text("name")
+		switch kind := b.Type(); {
+		case kind == protocol.BindingPlainText && strings.HasPrefix(name, remoteKeyPrefix):
+			vars[name], _ = b.Text("text")
+		case kind == protocol.BindingR2RemoteBucket:
 			var remote map[string]any
-			if err := json.Unmarshal(raw, &remote); err != nil {
+			if err := json.Unmarshal(b.Raw, &remote); err != nil {
 				return nil, err
 			}
 			remotes = append(remotes, remote)
-		case "r2_remote_opener":
+		case kind == protocol.BindingR2RemoteOpener:
 			if !deploy.ValidBinding(name) {
 				return nil, errors.New("an r2_remote_opener binding has no valid name")
 			}
@@ -58,10 +45,13 @@ func r2Bindings(worker *wire.Worker, bindings []json.RawMessage) ([]r2.RemoteCon
 }
 
 func (n *Node) bindRemotes(d *deployment) {
-	for _, config := range d.remotes {
-		bound := slices.ContainsFunc(d.worker.R2Bindings, func(b *wire.Binding) bool { return b.GetName() == config.Binding })
-		if !bound {
-			d.worker.R2Bindings = append(d.worker.R2Bindings, &wire.Binding{Name: config.Binding, Value: n.buckets.RegisterRemote(config)})
+	for _, s := range d.scripts {
+		for _, config := range s.remotes {
+			bound := slices.ContainsFunc(s.worker.R2Bindings, func(b *wire.Binding) bool { return b.GetName() == config.Binding })
+			if !bound {
+				config.App = s.worker.GetTenant()
+				s.worker.R2Bindings = append(s.worker.R2Bindings, &wire.Binding{Name: config.Binding, Value: n.buckets.RegisterRemote(config)})
+			}
 		}
 	}
 }

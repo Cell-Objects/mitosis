@@ -206,6 +206,8 @@ func checkWorkerFirstRoutes(routes []string) error {
 	return nil
 }
 
+var assetSettings = []string{"_headers", "_redirects", assetsIgnoreFile}
+
 func readAssetDirective(directory, name string) outcome.Read[string] {
 
 	path := joinPath(directory, name)
@@ -246,9 +248,12 @@ func (d Deployer) buildAssets(project projectAssets) (*BuiltAssets, error) {
 	if err != nil {
 		return nil, err
 	}
-	files, err := collectAssetFiles(nil, project.directory, "")
+	files, private, err := publishedFiles(project.directory)
 	if err != nil {
 		return nil, err
+	}
+	if len(private) > 0 {
+		d.warn(privateNote(project.directory, private))
 	}
 	slices.SortFunc(files, func(a, b assetFile) int { return strings.Compare(a.relative, b.relative) })
 	if len(files) > maxAssetFiles {
@@ -305,54 +310,88 @@ func checkAssetFileSize(path string, size, limit uint64) error {
 	return nil
 }
 
-func collectAssetFiles(files []assetFile, directory, relative string) ([]assetFile, error) {
+func publishedFiles(directory string) (files []assetFile, private []string, err error) {
+	rules, err := readIgnoreRules(directory)
+	if err != nil {
+		return nil, nil, err
+	}
+	w := assetWalk{rules: rules}
+	err = w.enter(directory, "")
+	return w.files, w.private, err
+}
+
+type assetWalk struct {
+	rules   ignoreRules
+	files   []assetFile
+	private []string
+}
+
+func (w *assetWalk) enter(directory, relative string) error {
 	entries, err := os.ReadDir(directory)
 	if err != nil {
-		return nil, fmt.Errorf("read asset directory %s: %w", directory, oserror.Rust(err))
+		return fmt.Errorf("read asset directory %s: %w", directory, oserror.Rust(err))
 	}
 	for _, entry := range entries {
 		name := entry.Name()
 		path := joinPath(directory, name)
 		if !utf8.ValidString(name) {
-			return nil, errors.New("asset path contains a non-UTF-8 name under " + directory)
+			return errors.New("asset path contains a non-UTF-8 name under " + directory)
 		}
-		if relative == "" {
-			switch name {
-			case ".assetsignore":
-				return nil, errors.New(path + " is not supported by `cellobjects deploy`; remove it or deploy with Wrangler")
-			case "_worker.js":
-				return nil, errors.New("refusing to publish reserved Worker source as an asset: " + path)
-			case "_headers", "_redirects":
-				continue
-			}
-		}
-		if strings.Contains(name, `\`) {
-			return nil, errors.New("invalid asset path component: " + quoted(name))
+		if relative == "" && slices.Contains(assetSettings, name) {
+			continue
 		}
 		child := name
 		if relative != "" {
 			child = relative + "/" + name
 		}
+		if w.rules.private(child, entry.IsDir()) {
+			if entry.IsDir() {
+				child += "/"
+			}
+			w.private = append(w.private, child)
+			continue
+		}
+		if child == "_worker.js" {
+			return errors.New("refusing to publish reserved Worker source as an asset: " + path)
+		}
+		if strings.Contains(name, `\`) {
+			return errors.New("invalid asset path component: " + quoted(name))
+		}
 		if len(child)+1 > maxAssetPathBytes {
-			return nil, errors.New("asset path exceeds 1024 bytes: /" + child)
+			return errors.New("asset path exceeds 1024 bytes: /" + child)
 		}
 		if !isCanonicalAssetPath("/" + child) {
-			return nil, errors.New("asset path is not canonical: " + quoted("/"+child))
+			return errors.New("asset path is not canonical: " + quoted("/"+child))
 		}
 		switch {
 		case entry.Type()&fs.ModeSymlink != 0:
-			return nil, errors.New("asset tree contains a symbolic link: " + path)
+			return errors.New("asset tree contains a symbolic link: " + path)
 		case entry.IsDir():
-			if files, err = collectAssetFiles(files, path, child); err != nil {
-				return nil, err
+			if err := w.enter(path, child); err != nil {
+				return err
 			}
 		case entry.Type().IsRegular():
-			files = append(files, assetFile{relative: child, path: path})
+			w.files = append(w.files, assetFile{relative: child, path: path})
 		default:
-			return nil, errors.New("asset tree contains a special file: " + path)
+			return errors.New("asset tree contains a special file: " + path)
 		}
 	}
-	return files, nil
+	return nil
+}
+
+const maxPrivateNames = 10
+
+func privateNote(directory string, names []string) string {
+	var shown []string
+	for _, name := range names[:min(len(names), maxPrivateNames)] {
+		shown = append(shown, quoted(name))
+	}
+	list := strings.Join(shown, ", ")
+	if more := len(names) - len(shown); more > 0 {
+		list += fmt.Sprintf(" and %d more", more)
+	}
+	return "not published: " + list + ": a name that begins with a dot stays private, and so does what .assetsignore names. " +
+		"To publish one of them, add the line !/NAME to " + joinPath(directory, assetsIgnoreFile)
 }
 
 func isCanonicalAssetPath(path string) bool {

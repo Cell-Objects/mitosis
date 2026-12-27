@@ -12,7 +12,6 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/cli/common"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/operator"
-	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/cellscope"
 )
 
@@ -59,8 +58,8 @@ func Run(ctx context.Context, env *common.Env, args []string) error {
 	}
 	storage.UnsafePublicAdvertise = command.unsafePublicAdvertise
 	queue, err := env.OpenOperator(ctx, storage,
-		operator.Subject{Noun: "queue", Source: "queue", Timeout: 60 * time.Second},
-		scope.QueueCell(command.queue), &command.queue)
+		operator.Subject{Noun: "queue", Source: "queue", Timeout: 60 * time.Second, Writes: command.op != "info" && command.op != "peek"},
+		storage.App.QueueCell(command.queue), &command.queue)
 	if err != nil {
 		return err
 	}
@@ -93,22 +92,22 @@ func (r reply) JSON() any {
 	return value
 }
 
-func (r reply) Text() string {
+func (r reply) Lines() []string {
 	var text strings.Builder
 	encoder := json.NewEncoder(&text)
 	encoder.SetEscapeHTML(false)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(r.JSON()); err != nil {
-		return string(r)
+		return []string{string(r)}
 	}
-	return strings.TrimSuffix(text.String(), "\n")
+	return strings.Split(strings.TrimSuffix(text.String(), "\n"), "\n")
 }
 
 type command struct {
 	op                    string
 	queue                 string
 	limit                 *int64
-	fleet                 common.FleetFlags
+	fleet                 common.AppFlags
 	format                common.Format
 	unsafePublicAdvertise bool
 }

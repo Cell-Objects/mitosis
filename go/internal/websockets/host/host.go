@@ -13,6 +13,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/cellhost"
 	"github.com/Cell-Objects/mitosis-go/go/internal/engine/conn"
 	"github.com/Cell-Objects/mitosis-go/go/internal/engine/wire"
+	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/parts"
 	wshub "github.com/Cell-Objects/mitosis-go/go/internal/websockets/hub"
@@ -43,6 +44,8 @@ type Options struct {
 	Now                  func() time.Time `optional:"the system's clock"`
 	Unclaimed            time.Duration
 	FlushWait, CloseWait time.Duration
+	Unfinished           *line.Unfinished `required:"bounds what the messages of all clients take that have not reached their object"`
+	Unread               *line.Unfinished `required:"bounds what waits for all clients that do not read"`
 }
 
 type Host struct {
@@ -120,7 +123,7 @@ func New(options Options) *Host {
 	h.hub = wshub.NewHub(wshub.Options{
 		Events: h, Log: options.Log, MaxMessage: options.MaxMessage, Backlog: options.Backlog,
 		Unattached: options.Unclaimed, FlushWait: options.FlushWait, CloseWait: options.CloseWait,
-		AutoResponded: h.autoResponded,
+		AutoResponded: h.autoResponded, Unfinished: options.Unfinished, Unread: options.Unread,
 	})
 	host := options.Host
 	host.HandleEvents(cellhost.KindWsOut, h.onOut)
@@ -330,7 +333,7 @@ func (h *Host) until(node *conn.Node) (context.Context, func()) {
 	return ctx, func() { cancel(nil) }
 }
 
-func (h *Host) Lost(node *conn.Node, cause error) {
+func (h *Host) Lost(node *conn.Node) (closed, kept int) {
 	h.mu.Lock()
 	for id, holder := range h.detached {
 		if holder == node {
@@ -339,7 +342,6 @@ func (h *Host) Lost(node *conn.Node, cause error) {
 	}
 	var closing []uint64
 	var workers []*socket
-	kept := 0
 	delete(h.ranges, node)
 	for _, sock := range h.sockets {
 		switch {
@@ -364,10 +366,7 @@ func (h *Host) Lost(node *conn.Node, cause error) {
 	for _, id := range closing {
 		h.hub.Close(id, 1011, "the engine behind this WebSocket restarted")
 	}
-	if len(closing)+kept > 0 {
-		h.log.Warn("an engine with WebSockets is gone", "event", "wshost_engine_lost",
-			"closed", len(closing), "kept", kept, "cause", cause)
-	}
+	return len(closing), kept
 }
 
 func (h *Host) Adopt(ctx context.Context, cell string, epoch uint64) error {

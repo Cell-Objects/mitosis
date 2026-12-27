@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -19,11 +20,12 @@ import (
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/cellhost"
 	"github.com/Cell-Objects/mitosis-go/go/internal/core"
-	"github.com/Cell-Objects/mitosis-go/go/internal/deploy"
 	"github.com/Cell-Objects/mitosis-go/go/internal/enginehost"
+	facetplace "github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress"
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/assets"
+	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 	policyoutcome "github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/tenancy"
 )
@@ -70,16 +72,20 @@ func ReadDedicatedApps(path string) (AppsFile, error) {
 
 type appSlot struct {
 	*engineSlot
+	log          *slog.Logger
+	cpuLimits    cpuLimits
 	id, hostname string
 	customer     string
+	app          scope.App
 	index        uint64
 	bucket       Bucket
 	reloading    sync.Mutex
 	loading      sync.Mutex
 	deployed     *deployment
 	files        *assets.Store
-	before       *assets.Resolver
-	failed       *ingress.Reload
+	before       []*assets.Resolver
+	failed       *refusedDeployment
+	warned       string
 	current      atomic.Pointer[generation]
 	lastID       uint64
 	surface      *surface
@@ -87,6 +93,11 @@ type appSlot struct {
 }
 
 type engineSlot struct {
+	whose     []slog.Attr
+	log       *slog.Logger
+	cpuLimits cpuLimits
+	busy      busy
+
 	admission   sync.RWMutex
 	idle        time.Duration
 	lastUse     atomic.Int64
@@ -101,10 +112,12 @@ type engineSlot struct {
 	rssHigh     uint64
 	pressured   atomic.Pointer[enginehost.Instance]
 	heaps       atomic.Pointer[engineHeaps]
+	uploads     *line.Unfinished
 }
 
 type appSlots struct {
 	servesCustomers bool
+	log             *slog.Logger
 	owners          *cellOwners
 	ensure          func(context.Context, *appSlot) error
 	engines         []*engineSlot
@@ -116,18 +129,27 @@ type appSlots struct {
 var slotName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
-func configuredSlots(config Config, main *appSlot) (*appSlots, error) {
-	p := &appSlots{hosts: make(map[string]*appSlot), apps: make(map[string]*appSlot)}
-	main.surface = newSurface()
+func (p *appSlots) boundUploads(places int, rests time.Duration) {
+	for _, engine := range p.engines {
+		engine.uploads = line.NewPlaces("uploads to engine "+engine.name, places, rests, engine.log)
+	}
+}
+
+func configuredSlots(config Config) (*appSlots, error) {
+	if config.Log == nil {
+		config.Log = slog.Default()
+	}
+	p := &appSlots{log: config.Log, hosts: make(map[string]*appSlot), apps: make(map[string]*appSlot)}
 	if len(config.DedicatedApps) == 0 {
-		main.engineSlot = &engineSlot{name: engineID, class: config.Engine.Class, members: []*appSlot{main}}
-		p.engines = []*engineSlot{main.engineSlot}
-		main.id, main.bucket = engineID, config.Bucket
-		p.ordered = []*appSlot{main}
+		engine := &engineSlot{name: engineID, class: config.Engine.Class, log: config.Log}
+		app := &appSlot{engineSlot: engine, id: engineID, log: config.Log, bucket: config.Bucket, surface: newSurface()}
+		engine.members = []*appSlot{app}
+		p.engines, p.ordered = []*engineSlot{engine}, []*appSlot{app}
 		return p, nil
 	}
 
 	p.owners = &cellOwners{seed: maphash.MakeSeed()}
+	p.log = slog.New(ownerLog{Handler: config.Log.Handler(), root: config.Log.Handler(), slots: p})
 	shards := map[string]*engineSlot{}
 	customers := make([]string, 0, len(config.DedicatedApps))
 	for i, a := range config.DedicatedApps {
@@ -146,11 +168,11 @@ func configuredSlots(config Config, main *appSlot) (*appSlots, error) {
 			}
 		}
 
-		s := main
-		if i > 0 {
-			s = &appSlot{surface: newSurface()}
+		app, err := scope.AppOf(key)
+		if err != nil {
+			return nil, err
 		}
-		s.id, s.customer, s.hostname, s.index = key, a.Customer, host, uint64(i+1)
+		s := &appSlot{id: key, app: app, customer: a.Customer, hostname: host, index: uint64(i + 1), surface: newSurface()}
 		physical := &engineSlot{name: key, relativeDir: filepath.Join("dedicated", key), rssHigh: a.RSSHighBytes}
 		if a.Quarantine && a.Shard != "" {
 			return nil, fmt.Errorf("quarantined app %s cannot share a shard", key)
@@ -173,6 +195,9 @@ func configuredSlots(config Config, main *appSlot) (*appSlots, error) {
 			}
 			if existing := shards[a.Shard]; existing != nil {
 				physical = existing
+				if err := s.sharesWith(existing.members[0], a.Shard); err != nil {
+					return nil, err
+				}
 				if physical.idle != idle {
 					return nil, fmt.Errorf("conflicting idle times for shard %q", a.Shard)
 				}
@@ -191,13 +216,30 @@ func configuredSlots(config Config, main *appSlot) (*appSlots, error) {
 		}
 		physical.members = append(physical.members, s)
 		s.engineSlot = physical
-		s.bucket = appBucket{config.Bucket, "tenants/" + key + "/"}
+		s.bucket = appBucket{config.Bucket, s.app.Folder()}
 		p.apps[key] = s
 		p.hosts[host] = s
 		p.ordered = append(p.ordered, s)
 	}
 	p.servesCustomers = config.ServesCustomers || tenancy.ServesCustomers(customers)
+	p.nameLogs()
 	return p, nil
+}
+
+func (s *appSlot) sharesWith(first *appSlot, shard string) error {
+	if s.customer == first.customer {
+		return nil
+	}
+	return fmt.Errorf("app %s of %s cannot be in shard %q, which holds app %s of %s: a shard holds the apps of one customer. "+
+		`Give the app another shard, or leave "shard" out, and it gets an engine of its own`,
+		s.id, owner(s.customer), shard, first.id, owner(first.customer))
+}
+
+func owner(customer string) string {
+	if customer == "" {
+		return "the operator"
+	}
+	return "customer " + customer
 }
 
 type appBucket struct {
@@ -220,77 +262,73 @@ func (p *appSlots) host(authority string) *appSlot {
 	}
 	return p.hosts[strings.TrimSuffix(strings.ToLower(authority), ".")]
 }
+
+func (p *appSlots) ofGeneration(id uint64) *appSlot {
+	if !p.dedicated() {
+		return p.ordered[0]
+	}
+	index := id >> 32
+	if index == 0 || index > uint64(len(p.ordered)) {
+		return nil
+	}
+	return p.ordered[index-1]
+}
+
 func (s *engineSlot) dir(mainDir string) string {
 	if s.relativeDir == "" {
 		return mainDir
 	}
 	return filepath.Join(filepath.Dir(mainDir), s.relativeDir)
 }
-func ownsObject(app, cell string) bool {
-	root, _, _ := strings.Cut(cell, "/facets/")
-	class, id, ok := strings.Cut(root, ":")
-	parsed, valid := scope.ParseObjectID(id)
-	return ok && valid && appClass(class) && parsed.InNamespace(scope.AppNamespaceKey(app, class))
-}
-
-func appClass(class string) bool {
-	return class != "" && (!deploy.IsReservedClass(class) || deploy.IsSharedReservedClass(class))
+func ownsObject(app scope.App, cell string) bool {
+	root := facetplace.Room(cell)
+	class, _, _ := strings.Cut(root, ":")
+	return scope.AppClass(class) && app.Owns(root)
 }
 
 func (p *appSlots) forCell(cell string) (*appSlot, error) {
 	if !p.dedicated() {
 		return p.ordered[0], nil
 	}
-	root, _, _ := strings.Cut(cell, "/facets/")
+	root := facetplace.Room(cell)
 	if owner := p.owners.lookup(root); owner != nil {
 		return owner, nil
 	}
 	class, id, ok := strings.Cut(root, ":")
 	parsed, valid := scope.ParseObjectID(id)
-	if ok && valid && appClass(class) {
+	if ok && valid && scope.AppClass(class) {
 		for _, s := range p.ordered {
-			if parsed.InNamespace(scope.AppNamespaceKey(s.id, class)) {
+			if parsed.InNamespace(s.app.Namespace("", class)) {
 				p.owners.remember(root, s)
 				return s, nil
 			}
 		}
 	}
-	return nil, fmt.Errorf("no dedicated app owns cell %q", cell)
+	return nil, fmt.Errorf("%w: no dedicated app owns cell %q", ingress.ErrUnknownObject, cell)
 }
-func (s *appSlot) configure(d *deployment) error {
+
+func (s *appSlot) own(d *deployment) {
 	if s.hostname == "" {
-		return nil
+		return
 	}
-	w := d.worker
-	switch {
-	case len(w.WorkflowBindings) != 0:
-		return fmt.Errorf("dedicated app %s binds Workflows, which the engine pool does not scope to an app yet", s.id)
-	case len(cronsOf(w)) != 0:
-		return fmt.Errorf("dedicated app %s has cron triggers, which the engine pool does not scope to an app yet", s.id)
-	}
-	for _, b := range w.R2Bindings {
-		if !deploy.ValidResourceName(b.GetValue()) {
-			return fmt.Errorf("dedicated app %s binds R2 bucket %q, which is not a valid bucket name", s.id, b.GetValue())
-		}
-	}
-	for _, class := range w.DoClasses {
-		if !appClass(class) {
-			return fmt.Errorf("dedicated app %s declares reserved class %s", s.id, class)
-		}
-	}
+	w := d.primary.worker
 	for _, service := range w.Services {
 		if service.GetScript() == w.ScriptName {
 			service.Script = s.id
 		}
 	}
-	w.ScriptName, w.Tenant = s.id, s.id
-	return nil
+	w.ScriptName, w.Tenant, d.primary.name = s.id, s.id, s.id
 }
-func (n *Node) publicDeployment(ctx context.Context, authority string) (ingress.Deployment, error) {
+func (n *Node) publicDeployment(ctx context.Context, authority string) (ingress.Deployment, *slog.Logger, error) {
 	slot := n.slots.host(authority)
 	if slot == nil {
-		return nil, ingress.ErrUnknownApp
+		return nil, n.log, ingress.ErrUnknownApp
 	}
+	deployment, err := n.admitted(ctx, slot)
+	return deployment, slot.log, err
+}
+
+func (n *Node) admitted(ctx context.Context, slot *appSlot) (ingress.Deployment, error) {
 	if !n.slots.dedicated() {
 		return n.deployment(), nil
 	}
@@ -348,12 +386,16 @@ func (n *Node) appHealthy(ctx context.Context, authority string) bool {
 		if !s.process.Cold() && !s.available() {
 			return false
 		}
-		pointer, err := readPointer(ctx, s.bucket)
-		if err != nil || !s.loading.TryLock() {
-			return false
+		if !s.loading.TryLock() {
+			return true
 		}
-		defer s.loading.Unlock()
-		return s.failed == nil || s.failed.Version != pointer.Version || s.failed.Prefix != pointer.Prefix
+		failed := s.failed
+		s.loading.Unlock()
+		if failed == nil {
+			return true
+		}
+		pointer, err := readPointer(ctx, s.bucket)
+		return err == nil && pointer.text != failed.pointer
 	}
 	_, err := s.serving()
 	return err == nil
@@ -376,14 +418,14 @@ func (c *cells) dedicatedScope(caller *cellhost.Request, target string) (string,
 	if g == nil || g.instance.Node != caller.Node {
 		return "", errors.New("unknown calling engine")
 	}
-	root, _, _ := strings.Cut(target, "/facets/")
+	root := facetplace.Room(target)
 	if owner := c.slots.owners.lookup(root); owner != nil {
 		if owner == slot {
 			return target, nil
 		}
 		return "", errors.New("cell belongs to another dedicated app")
 	}
-	if !ownsObject(caller.App, target) {
+	if !ownsObject(slot.app, target) {
 		return "", errors.New("cell belongs to another dedicated app")
 	}
 	c.slots.owners.remember(root, slot)

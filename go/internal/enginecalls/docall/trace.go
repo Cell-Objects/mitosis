@@ -15,7 +15,7 @@ func traceDecision(r *cellhost.Request, ev, outcome string, fault *wire.Error, a
 	}
 	attrs = append(attrs, trace.Outcome(outcome))
 	if r != nil {
-		attrs = append(attrs, trace.Cell(r.Cell()), trace.Epoch(r.Epoch()), trace.ReqID(r.ReqID()))
+		attrs = append(attrs, trace.Cell(r.Cell()), trace.Epoch(r.Epoch()), trace.ReqID(r.ReqID()), trace.Op(r.Message.GetOp()))
 	}
 	if fault != nil {
 		attrs = append(attrs, slog.String("kind", fault.GetKind().String()), slog.String("message", fault.GetMessage()))

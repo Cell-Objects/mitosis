@@ -5,6 +5,7 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use crate::holder::Handle; // SHIELD
 use crate::host_services::HostServices;
 use rand::RngCore;
 use std::cell::RefCell;
@@ -240,9 +241,14 @@ pub(crate) fn runtime_services() -> Arc<HostServices> {
     if let Some(domain) = PROCESS_DOMAIN.get() {
         return domain.services.clone();
     }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return services();
-    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => services_of(handle), // SHIELD
+        Err(_) => services(), // SHIELD
+    } // SHIELD
+} // SHIELD
+
+
+pub(crate) fn services_of(handle: tokio::runtime::Handle) -> Arc<HostServices> { // SHIELD
     let mut runtimes = RUNTIME_SERVICES
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -285,6 +291,7 @@ pub fn sleep(duration: Duration) -> Sleep {
 pub enum OpOut {
     Str(String),
     Bytes(Vec<u8>),
+    Heard(tokio::sync::oneshot::Sender<()>), // SHIELD
 }
 
 impl From<String> for OpOut {
@@ -305,7 +312,9 @@ pub type OpFuture = Pin<Box<dyn Future<Output = Result<OpOut, String>> + Send>>;
 pub enum OpLifetime {
     Handler,
     IoContext,
+    Invocation,
     Unrefed,
+    FacetEvent,
 }
 
 struct Spawn {
@@ -314,17 +323,14 @@ struct Spawn {
     future: OpFuture,
     lifetime: OpLifetime,
     owner: Option<u64>,
-    timer: Option<u64>, // SHIELD
+    timer: Option<Handle>, // SHIELD
 }
 
 fn enqueue_with_lifetime<T: Into<OpOut>>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,
     lifetime: OpLifetime,
 ) -> u64 {
-    let id = current_domain()
-        .next_async_op
-        .fetch_add(1, Ordering::Relaxed);
-    let future: OpFuture = Box::pin(async move { future.await.map(Into::into) });
+    let (id, future) = operation(future); // SHIELD
     SPAWNS.with(|spawns| {
         spawns.borrow_mut().push(Spawn {
             binding_traced: false, // SHIELD
@@ -333,9 +339,18 @@ fn enqueue_with_lifetime<T: Into<OpOut>>(
             lifetime, // SHIELD
             owner: None, // SHIELD
             timer: None, // SHIELD
-        })
-    });
-    id
+        }) // SHIELD
+    }); // SHIELD
+    id // SHIELD
+} // SHIELD
+
+pub(crate) fn operation<T: Into<OpOut>>( // SHIELD
+    future: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> (u64, OpFuture) { // SHIELD
+    let id = current_domain()
+        .next_async_op
+        .fetch_add(1, Ordering::Relaxed);
+    (id, Box::pin(async move { future.await.map(Into::into) })) // SHIELD
 }
 
 pub fn spawn_count() -> usize {
@@ -363,23 +378,80 @@ pub fn attribute_spawns(from: usize, owner: u64) {
     });
 }
 
+pub(crate) fn take_unowned(from: usize) -> Vec<(u64, OpFuture)> { // SHIELD
+    SPAWNS.with_borrow_mut(|spawns| { // SHIELD
+        let added = spawns.split_off(from); // SHIELD
+        let (owned, unowned): (Vec<_>, Vec<_>) = added.into_iter().partition(|spawn| spawn.owner.is_some()); // SHIELD
+        spawns.extend(owned); // SHIELD
+        unowned.into_iter().map(|spawn| (spawn.id, spawn.future)).collect() // SHIELD
+    }) // SHIELD
+}
+
 pub fn enqueue<T: Into<OpOut>>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> u64 {
     enqueue_with_lifetime(future, OpLifetime::Handler)
 }
 
-pub(crate) fn enqueue_timer<T: Into<OpOut>>( // SHIELD
-    timer: u64, // SHIELD
+pub(crate) fn enqueue_on_own_task<T: Into<OpOut> + Send + 'static>( // SHIELD
     future: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> u64 {
-    let id = enqueue(future); // SHIELD
+    enqueue(on_own_task(future, None)) // SHIELD
+} // SHIELD
+
+pub(crate) fn enqueue_on_own_task_at_most<T: Into<OpOut> + Send + 'static>( // SHIELD
+    at_most: Duration, // SHIELD
+    why: String, // SHIELD
+    future: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> u64 {
+    enqueue(on_own_task(future, Some((at_most, why)))) // SHIELD
+} // SHIELD
+
+async fn on_own_task<T: Send + 'static>( // SHIELD
+    future: impl Future<Output = Result<T, String>> + Send + 'static,
+    at_most: Option<(Duration, String)>, // SHIELD
+) -> Result<T, String> { // SHIELD
+    struct EndsWithTheOperation(Option<tokio::task::AbortHandle>); // SHIELD
+    impl Drop for EndsWithTheOperation { // SHIELD
+        fn drop(&mut self) {
+            if let Some(task) = &self.0 { // SHIELD
+                task.abort(); // SHIELD
+            } // SHIELD
+        } // SHIELD
+    } // SHIELD
+    let mut task = spawn(future); // SHIELD
+    let mut ends = EndsWithTheOperation(Some(task.inner.abort_handle())); // SHIELD
+    let done = match at_most { // SHIELD
+        None => task.await, // SHIELD
+        Some((at_most, why)) => match tokio::time::timeout(at_most, &mut task).await { // SHIELD
+            Ok(done) => done, // SHIELD
+            Err(_) => { // SHIELD
+                ends.0 = None; // SHIELD
+                return Err(why); // SHIELD
+            } // SHIELD
+        }, // SHIELD
+    }; // SHIELD
+    done.unwrap_or_else(|died| Err(died.to_string())) // SHIELD
+} // SHIELD
+
+pub(crate) fn enqueue_timer<T: Into<OpOut>>( // SHIELD
+    timer: Handle, // SHIELD
+    lifetime: OpLifetime,
+    future: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> u64 {
+    let id = enqueue_with_lifetime(future, lifetime); // SHIELD
     SPAWNS.with_borrow_mut(|spawns| { // SHIELD
         if let Some(spawn) = spawns.last_mut() { // SHIELD
             spawn.timer = Some(timer); // SHIELD
         } // SHIELD
     }); // SHIELD
     id // SHIELD
+} // SHIELD
+
+pub(crate) fn enqueue_invocation<T: Into<OpOut>>( // SHIELD
+    future: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> u64 {
+    enqueue_with_lifetime(future, OpLifetime::Invocation) // SHIELD
 }
 
 pub(crate) fn enqueue_io_context<T: Into<OpOut>>(
@@ -394,9 +466,32 @@ pub(crate) fn enqueue_unrefed<T: Into<OpOut>>(
     enqueue_with_lifetime(future, OpLifetime::Unrefed)
 }
 
-pub(crate) fn drop_spawns() -> Vec<(u64, Option<u64>)> { // SHIELD
-    let dropped = SPAWNS.with_borrow_mut(std::mem::take); // SHIELD
-    dropped.iter().map(|spawn| (spawn.id, spawn.timer)).collect() // SHIELD
+pub(crate) fn enqueue_facet_event( // SHIELD
+    caller: Option<u64>, // SHIELD
+    at_most: Option<Duration>, // SHIELD
+) -> tokio::sync::watch::Sender<()> { // SHIELD
+    let (runs, mut over) = tokio::sync::watch::channel(()); // SHIELD
+    let from = spawn_count(); // SHIELD
+    let over = async move { // SHIELD
+        let _ = over.changed().await; // SHIELD
+        Ok(Vec::new())
+    };
+    match at_most { // SHIELD
+        None => enqueue_with_lifetime(over, OpLifetime::FacetEvent), // SHIELD
+        Some(at_most) => { // SHIELD
+            let over = on_own_task(over, Some((at_most, String::new()))); // SHIELD
+            enqueue_with_lifetime(over, OpLifetime::FacetEvent) // SHIELD
+        } // SHIELD
+    }; // SHIELD
+    if let Some(caller) = caller { // SHIELD
+        attribute_spawns(from, caller); // SHIELD
+    } // SHIELD
+    runs // SHIELD
+} // SHIELD
+
+pub(crate) fn take_spawns() -> Vec<(u64, Option<Handle>, OpFuture)> { // SHIELD
+    let taken = SPAWNS.with_borrow_mut(std::mem::take); // SHIELD
+    taken.into_iter().map(|spawn| (spawn.id, spawn.timer, spawn.future)).collect() // SHIELD
 }
 
 pub fn drain_spawns() -> Vec<(u64, OpFuture, OpLifetime, Option<u64>)> {

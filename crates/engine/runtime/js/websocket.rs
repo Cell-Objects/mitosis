@@ -12,11 +12,102 @@ pub(super) struct WsCapture {
     promise: Option<v8::Global<v8::Promise>>,
 }
 
-fn prepare_worker_websocket_handoff(id: u64) {
+const NO_SOCKET: &str = "this WebSocket is not open"; // SHIELD
+
+#[derive(Default)]
+pub(super) struct SocketIds(Mutex<GivenIds>); // SHIELD
+
+#[derive(Default)]
+struct GivenIds { // SHIELD
+    blocks: Vec<std::ops::Range<u64>>, // SHIELD
+    next: u64, // SHIELD
+} // SHIELD
+
+impl SocketIds { // SHIELD
+    const BLOCK: u64 = 64; // SHIELD
+
+    fn next(&self) -> u64 { // SHIELD
+        let mut given = self.0.lock().unwrap(); // SHIELD
+        let used_up = given.blocks.last().is_none_or(|last| last.end == given.next); // SHIELD
+        if used_up { // SHIELD
+            let block = ws_next_ids(Self::BLOCK); // SHIELD
+            given.next = block.start; // SHIELD
+            match given.blocks.last_mut() { // SHIELD
+                Some(last) if last.end == block.start => last.end = block.end, // SHIELD
+                _ => given.blocks.push(block), // SHIELD
+            } // SHIELD
+        } // SHIELD
+        given.next += 1; // SHIELD
+        given.next - 1 // SHIELD
+    } // SHIELD
+
+    fn gave(&self, id: u64) -> bool { // SHIELD
+        let given = self.0.lock().unwrap(); // SHIELD
+        let later = given.blocks.partition_point(|block| block.start <= id); // SHIELD
+        let block = given.blocks[..later].last(); // SHIELD
+        id < given.next && block.is_some_and(|block| block.contains(&id)) // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn socket_made(scope: &mut v8::PinScope, id: v8::Local<v8::Value>) -> Option<u64> { // SHIELD
+    let id = id.integer_value(scope).unwrap_or(0).max(0) as u64; // SHIELD
+    actor_runtime_state(scope)
+        .socket_ids
+        .gave(id)
+        .then_some(id) // SHIELD
+        .or_else(|| socket_of(scope, id).filter(|held| *held).map(|_| id)) // SHIELD
+} // SHIELD
+
+fn socket_held(scope: &mut v8::PinScope, id: v8::Local<v8::Value>) -> Option<u64> { // SHIELD
+    let id = id.integer_value(scope).unwrap_or(0).max(0) as u64; // SHIELD
+    let held = match socket_of(scope, id) { // SHIELD
+        Some(held) => held, // SHIELD
+        None => actor_runtime_state(scope).socket_ids.gave(id), // SHIELD
+    }; // SHIELD
+    if !held { // SHIELD
+        tracing::debug!(ws_id = id, "dropped a call on a closed WebSocket"); // SHIELD
+    } // SHIELD
+    held.then_some(id) // SHIELD
+} // SHIELD
+
+fn socket_used( // SHIELD
+    scope: &mut v8::PinScope,
+    id: v8::Local<v8::Value>,
+) -> Result<Option<u64>, &'static str> { // SHIELD
+    let named = id.integer_value(scope).unwrap_or(0).max(0) as u64; // SHIELD
+    ws_used_by_its_own(scope, named)?; // SHIELD
+    Ok(socket_held(scope, id)) // SHIELD
+} // SHIELD
+
+fn socket_of(scope: &mut v8::PinScope, id: u64) -> Option<bool> { // SHIELD
+    let owner = { // SHIELD
+        let registry = ws_registry();
+        let registry = registry.lock().unwrap();
+        registry.metadata.get(&id)?.scope.clone() // SHIELD
+    }; // SHIELD
+    Some(if owner.is_empty() { // SHIELD
+        actor_runtime_state(scope).socket_ids.gave(id) // SHIELD
+    } else { // SHIELD
+        running_instance(scope).is_some_and(|own| own.scope == owner) // SHIELD
+    }) // SHIELD
+} // SHIELD
+
+fn socket_owner(scope: &mut v8::PinScope, named: v8::Local<v8::Value>) -> Result<(String, u64), String> { // SHIELD
+    let cell = named.to_rust_string_lossy(scope); // SHIELD
+    if cell.is_empty() {
+        return Ok((cell, 0)); // SHIELD
+    } // SHIELD
+    match running_instance(scope).filter(|own| own.scope == cell) { // SHIELD
+        Some(own) => Ok((cell, own.id())), // SHIELD
+        None => Err("a WebSocket belongs to the Durable Object that opens it".to_string()), // SHIELD
+    } // SHIELD
+} // SHIELD
+
+fn prepare_worker_websocket_handoff(scope: &mut v8::PinScope, id: u64) { // SHIELD
     let (inbound, receiver) = ws_pull_channel();
     ws_pull_register(id, receiver);
-    ws_register_outbound(id, "", None);
-    ws_track_request_socket(id);
+    ws_register_outbound(id, "", 0, None); // SHIELD
+    ws_track_request_socket(scope, id); // SHIELD
     let registry = ws_registry();
     let replaced = registry.lock().unwrap().worker_handoffs.insert(id, inbound);
     drop(replaced);
@@ -62,8 +153,8 @@ pub(super) fn ws_close_request_sockets(opened: Vec<u64>) {
     }
 }
 
-fn ws_track_request_socket(id: u64) {
-    current_context().sockets.lock().unwrap().push(id);
+fn ws_track_request_socket(scope: &mut v8::PinScope, id: u64) { // SHIELD
+    event_context(scope).sockets.lock().unwrap().push(id); // SHIELD
 }
 
 pub(super) fn ws_capture_begin() {
@@ -107,19 +198,19 @@ fn ws_host_ticket( // SHIELD
     match gate { // SHIELD
         EgressGate::NoCell => Ok(crate::engine_api::GateTicket { // SHIELD
             channel, // SHIELD
-            position: None, // SHIELD
+            save: None, // SHIELD
             observed: None,
             epoch: None,
         }),
-        EgressGate::Wrote(_, channel, position, epoch, _) => Ok(crate::engine_api::GateTicket { // SHIELD
+        EgressGate::Wrote(save, channel, _) => Ok(crate::engine_api::GateTicket { // SHIELD
             channel, // SHIELD
-            position: Some(position), // SHIELD
+            epoch: Some(save.epoch()), // SHIELD
+            save: Some(save), // SHIELD
             observed: None,
-            epoch,
         }),
         EgressGate::ReadOnly(_, channel, observed, epoch, _) => Ok(crate::engine_api::GateTicket { // SHIELD
             channel, // SHIELD
-            position: None, // SHIELD
+            save: None, // SHIELD
             observed, // SHIELD
             epoch, // SHIELD
         }), // SHIELD
@@ -127,16 +218,28 @@ fn ws_host_ticket( // SHIELD
         EgressGate::Facet(..) => { // SHIELD
             Err("the host does not carry the WebSockets of a Durable Object facet".to_string()) // SHIELD
         } // SHIELD
+        EgressGate::AfterWrites(..) => unreachable!("`with_egress_gate` waits for the writes"), // SHIELD
     } // SHIELD
 } // SHIELD
 
 fn ws_host_send_gated( // SHIELD
-    request: Option<RequestId>, // SHIELD
+    context: &IoContext,
     frames: Vec<(u64, WsOut)>, // SHIELD
-    gate: EgressGate,
     channel: cellobjects_engine_logic::Channel, // SHIELD
 ) { // SHIELD
-    match ws_host_ticket(gate, channel) { // SHIELD
+    let request = context.host_request(); // SHIELD
+    with_egress_gate(context, channel, move |gate| { // SHIELD
+        ws_host_frames_behind(request, frames, ws_host_ticket(gate, channel), channel); // SHIELD
+    }); // SHIELD
+} // SHIELD
+
+fn ws_host_frames_behind( // SHIELD
+    request: Option<RequestId>, // SHIELD
+    frames: Vec<(u64, WsOut)>, // SHIELD
+    ticket: std::result::Result<crate::engine_api::GateTicket, String>, // SHIELD
+    channel: cellobjects_engine_logic::Channel, // SHIELD
+) { // SHIELD
+    match ticket { // SHIELD
         Ok(ticket) => ws_host_frames(request, frames, Some(ticket)), // SHIELD
         Err(error) => {
             tracing::warn!(%error, "closing WebSockets whose frames no proof can cover"); // SHIELD
@@ -157,7 +260,7 @@ fn ws_host_send_gated( // SHIELD
                 .collect();
             let ticket = crate::engine_api::GateTicket { // SHIELD
                 channel, // SHIELD
-                position: None, // SHIELD
+                save: None, // SHIELD
                 observed: None,
                 epoch: None,
             };
@@ -192,9 +295,7 @@ fn ws_host_flush_captured(context: &IoContext, id: u64) { // SHIELD
             }
             std::mem::take(&mut pending.frames).into_host_frames() // SHIELD
         }; // SHIELD
-        let channel = cellobjects_engine_logic::Channel::WsHibernatable; // SHIELD
-        let gate = egress_gate_request(&other, channel); // SHIELD
-        ws_host_send_gated(other.host_request(), frames, gate, channel); // SHIELD
+        ws_host_send_gated(&other, frames, cellobjects_engine_logic::Channel::WsHibernatable); // SHIELD
     } // SHIELD
 } // SHIELD
 
@@ -209,8 +310,7 @@ fn ws_emit_to_host(context: &Arc<IoContext>, id: u64, out: WsOut) { // SHIELD
         } // SHIELD
     } // SHIELD
     ws_host_flush_captured(context, id); // SHIELD
-    let gate = egress_gate_request(context, channel); // SHIELD
-    ws_host_send_gated(context.host_request(), vec![(id, out)], gate, channel); // SHIELD
+    ws_host_send_gated(context, vec![(id, out)], channel); // SHIELD
 } // SHIELD
 
 fn ws_capture_touch(context: &Arc<IoContext>) { // SHIELD
@@ -236,8 +336,8 @@ pub(super) fn ws_capture_discard(context: &IoContext) {
 }
 
 fn ws_capture_flush(tc: &mut v8::PinScope, context: &IoContext) {
-    let frames = {
-        let mut capture = context.ws_capture.lock().unwrap();
+    {
+        let capture = context.ws_capture.lock().unwrap(); // SHIELD
         let Some(pending) = capture.last() else {
             return;
         };
@@ -246,29 +346,29 @@ fn ws_capture_flush(tc: &mut v8::PinScope, context: &IoContext) {
         };
         match v8::Local::new(tc, promise).state() {
             v8::PromiseState::Pending => {}
-            v8::PromiseState::Fulfilled => return,
-            v8::PromiseState::Rejected => {
-                std::mem::take(&mut capture.last_mut().unwrap().frames).discard();
-                return;
-            }
-        }
-        let pending = capture.last_mut().unwrap();
+            v8::PromiseState::Fulfilled | v8::PromiseState::Rejected => return, // SHIELD
+        } // SHIELD
+    } // SHIELD
+    ws_capture_release(context); // SHIELD
+} // SHIELD
+
+pub(super) fn ws_capture_release(context: &IoContext) { // SHIELD
+    let frames = {
+        let mut capture = context.ws_capture.lock().unwrap();
+        let Some(pending) = capture.last_mut() else { // SHIELD
+            return; // SHIELD
+        }; // SHIELD
         if pending.frames.is_empty() {
             return;
         }
         std::mem::take(&mut pending.frames)
     };
-    let gate = egress_gate_request(context, cellobjects_engine_logic::Channel::WsHibernatable); // SHIELD
+    let channel = cellobjects_engine_logic::Channel::WsHibernatable; // SHIELD
     if ws_host().is_some() { // SHIELD
-        let channel = cellobjects_engine_logic::Channel::WsHibernatable; // SHIELD
-        ws_host_send_gated( // SHIELD
-            context.host_request(), // SHIELD
-            frames.into_host_frames(), // SHIELD
-            gate, // SHIELD
-            channel, // SHIELD
-        ); // SHIELD
+        ws_host_send_gated(context, frames.into_host_frames(), channel); // SHIELD
         return; // SHIELD
     } // SHIELD
+    let gate = egress_gate_request(context, channel); // SHIELD
     asyncrt::op_handle().spawn(async move {
         let held = await_egress_gate(gate).await;
         frames.release(held);
@@ -319,16 +419,16 @@ fn ws_emit(context: &Arc<IoContext>, id: u64, out: WsOut) {
     });
 }
 
-const ANOTHER_OBJECT: &str = // SHIELD
+pub(super) const ANOTHER_OBJECT: &str = // SHIELD
     "Cannot perform I/O on behalf of a different Durable Object. I/O objects \
      (such as streams, request/response bodies, and others) created in the context of one Durable \
      Object cannot be accessed from a different Durable Object in the same isolate. This is a \
      limitation of Cloudflare Workers which allows us to improve overall performance. (I/O type: \
-     WebSocket)"; // SHIELD for lines 323-327
-const ANOTHER_REQUEST: &str = "Cannot perform I/O on behalf of a different request. I/O objects (such \
+     WebSocket)"; // SHIELD for lines 423-427
+pub(super) const ANOTHER_REQUEST: &str = "Cannot perform I/O on behalf of a different request. I/O objects (such \
      as streams, request/response bodies, and others) created in the context of one request handler \
      cannot be accessed from a different request's handler. This is a limitation of Cloudflare \
-     Workers which allows us to improve overall performance. (I/O type: WebSocket)"; // SHIELD for lines 328-331
+     Workers which allows us to improve overall performance. (I/O type: WebSocket)"; // SHIELD for lines 428-431
 
 fn ws_used_by_its_own(scope: &mut v8::PinScope, id: u64) -> Result<(), &'static str> { // SHIELD
     let running = current_cell_event(&event_context(scope)).map(|frame| frame.storage); // SHIELD
@@ -373,8 +473,8 @@ pub(super) fn op_ws_check_owner( // SHIELD
 } // SHIELD
 
 fn accepted_by_its_own(scope: &mut v8::PinScope, cell: &str) -> Result<(), &'static str> { // SHIELD
-    match current_cell_event(&event_context(scope)).map(|frame| frame.storage) { // SHIELD
-        Some(running) if running == cell => Ok(()), // SHIELD
+    match running_instance(scope) { // SHIELD
+        Some(own) if own.scope == cell => Ok(()), // SHIELD
         Some(_) => Err(ANOTHER_OBJECT), // SHIELD
         None => Err(ANOTHER_REQUEST), // SHIELD
     } // SHIELD
@@ -385,14 +485,11 @@ pub(super) fn op_ws_send(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    if let Err(refusal) = ws_used_by_its_own(scope, id) { // SHIELD
-        return loader_throw(scope, refusal); // SHIELD
-    } // SHIELD
+    let id = match socket_used(scope, args.get(0)) { // SHIELD
+        Ok(Some(id)) => id, // SHIELD
+        Ok(None) => return,
+        Err(refusal) => return loader_throw(scope, refusal), // SHIELD
+    }; // SHIELD
     let data = args.get(1).to_rust_string_lossy(scope);
     ws_emit(&event_context(scope), id, WsOut::Text(data));
 }
@@ -401,14 +498,11 @@ pub(super) fn op_ws_send_binary(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    if let Err(refusal) = ws_used_by_its_own(scope, id) { // SHIELD
-        return loader_throw(scope, refusal); // SHIELD
-    } // SHIELD
+    let id = match socket_used(scope, args.get(0)) { // SHIELD
+        Ok(Some(id)) => id, // SHIELD
+        Ok(None) => return,
+        Err(refusal) => return loader_throw(scope, refusal), // SHIELD
+    }; // SHIELD
     let data = view_bytes(args.get(1)).unwrap_or_default();
     ws_emit(&event_context(scope), id, WsOut::Binary(data));
 }
@@ -417,14 +511,11 @@ pub(super) fn op_ws_close(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    if let Err(refusal) = ws_used_by_its_own(scope, id) { // SHIELD
-        return loader_throw(scope, refusal); // SHIELD
-    } // SHIELD
+    let id = match socket_used(scope, args.get(0)) { // SHIELD
+        Ok(Some(id)) => id, // SHIELD
+        Ok(None) => return,
+        Err(refusal) => return loader_throw(scope, refusal), // SHIELD
+    }; // SHIELD
     let code = args.get(1).uint32_value(scope).unwrap_or(1000) as u16;
     let reason = args.get(2).to_rust_string_lossy(scope);
     if let Some(meta) = ws_registry().lock().unwrap().metadata.get_mut(&id) {
@@ -436,22 +527,20 @@ pub(super) fn op_ws_close(
 pub(super) fn op_ws_dial_scope( // SHIELD
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = event_context(scope).cell().unwrap_or_default(); // SHIELD
-    rv.set(v8::String::new(scope, &cell).unwrap().into()); // SHIELD
-}
+    v8_strings::answer(scope, rv, &cell); // SHIELD
+} // SHIELD
 
 pub(super) fn op_ws_ended( // SHIELD
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
+    let Some(id) = socket_made(scope, args.get(0)) else { // SHIELD
+        return;
+    };
     if let Some(meta) = ws_registry().lock().unwrap().metadata.get_mut(&id) {
         meta.ended = true; // SHIELD
     } // SHIELD
@@ -461,7 +550,8 @@ pub(super) fn op_ws_alloc(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    rv.set(v8::Number::new(scope, ws_next_id() as f64).into());
+    let id = actor_runtime_state(scope).socket_ids.next(); // SHIELD
+    rv.set(v8::Number::new(scope, id as f64).into());
 }
 
 pub(super) fn op_ws_prepare_worker_handoff(
@@ -469,12 +559,10 @@ pub(super) fn op_ws_prepare_worker_handoff(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    prepare_worker_websocket_handoff(id);
+    let Some(id) = socket_made(scope, args.get(0)) else { // SHIELD
+        return;
+    };
+    prepare_worker_websocket_handoff(scope, id); // SHIELD
 }
 fn dialing_facet(scope: &mut v8::PinScope, cell: &str) -> Result<Option<FacetSocket>, String> {
     if cell.is_empty() {
@@ -509,15 +597,26 @@ pub(super) fn op_ws_upgrade(
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    let cell = args.get(1).to_rust_string_lossy(scope);
+    if let Some(refusal) = tcp::refused_at_top_level() { // SHIELD
+        return loader_throw(scope, refusal); // SHIELD
+    } // SHIELD
+    let Some(id) = socket_made(scope, args.get(0)) else { // SHIELD
+        return loader_throw(scope, NO_SOCKET); // SHIELD
+    }; // SHIELD
+    let owner = match socket_owner(scope, args.get(1)) { // SHIELD
+        Ok(owner) => owner, // SHIELD
+        Err(error) => return loader_throw(scope, &error),
+    };
     let url = args.get(2).to_rust_string_lossy(scope);
-    let pairs: Vec<(String, String)> = // SHIELD
-        serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)).unwrap_or_default(); // SHIELD
+    let pairs: Vec<(String, String)> = match from_js::value(scope, args.get(3)) { // SHIELD
+        Ok(pairs) => pairs, // SHIELD
+        Err(error) => {
+            return loader_throw(
+                scope,
+                &format!("WebSocket: the headers are not a name/value list: {error}"), // SHIELD
+            ) // SHIELD
+        } // SHIELD
+    }; // SHIELD
     let mut protocols = Vec::new(); // SHIELD
     let mut headers = Vec::new(); // SHIELD
     for (name, value) in pairs { // SHIELD
@@ -533,7 +632,7 @@ pub(super) fn op_ws_upgrade(
             headers.push((name, value)); // SHIELD
         } // SHIELD
     } // SHIELD
-    dial(scope, rv, id, cell, url, protocols, headers, true); // SHIELD
+    dial(scope, rv, id, owner, url, protocols, headers, true); // SHIELD
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -541,8 +640,8 @@ fn dial(
     scope: &mut v8::PinScope,
     mut rv: v8::ReturnValue<v8::Value>,
     id: u64,
-    cell: String,
-    url: String,
+    (cell, instance): (String, u64), // SHIELD
+    url: String, // SHIELD
     protocols: Vec<String>, // SHIELD
     headers: Vec<(String, String)>,
     want_response: bool, // SHIELD
@@ -579,16 +678,16 @@ fn dial(
         ); // SHIELD
     } // SHIELD
     let event = event_context(scope); // SHIELD
-    if let Err(error) = event.charge_subrequest() { // SHIELD
+    if let Err(error) = charge_subrequest(scope) { // SHIELD
         return loader_throw(scope, &error);
     }
-    ws_register_outbound(id, &cell, None); // SHIELD
+    ws_register_outbound(id, &cell, instance, None); // SHIELD
     let pull = cell.is_empty().then(|| {
         let (pull_tx, pull_rx) = ws_pull_channel();
         ws_pull_register(id, pull_rx);
-        ws_track_request_socket(id);
-        pull_tx
-    });
+        ws_track_request_socket(scope, id); // SHIELD
+        pull_tx // SHIELD
+    }); // SHIELD
     ws_dial_started(id); // SHIELD
     let gate = egress_gate_request(&event, cellobjects_engine_logic::Channel::WsSelf); // SHIELD
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -662,13 +761,10 @@ pub(super) fn op_ws_next(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    let queue = ws_pull().lock().unwrap().get(&id).cloned();
-    let tracked = current_context().sockets.lock().unwrap().contains(&id); // SHIELD
+    let made = socket_made(scope, args.get(0)); // SHIELD
+    let queue = made.and_then(|id| ws_pull().lock().unwrap().get(&id).cloned()); // SHIELD
+    let id = made.unwrap_or(0); // SHIELD
+    let tracked = event_context(scope).sockets.lock().unwrap().contains(&id); // SHIELD
     let pull = async move { // SHIELD
         let Some(queue) = queue else {
             return Ok(WsPull::Close(1006, "socket is not registered".into(), false).encode());
@@ -693,7 +789,7 @@ pub(super) fn op_ws_next(
     let async_id = if tracked { // SHIELD
         asyncrt::enqueue_unrefed(pull) // SHIELD
     } else { // SHIELD
-        asyncrt::enqueue_io_context(pull) // SHIELD
+        asyncrt::enqueue_invocation(pull) // SHIELD
     }; // SHIELD
     rv.set(promise_for(scope, async_id));
 }
@@ -703,16 +799,24 @@ pub(super) fn op_ws_connect(
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    let cell = args.get(1).to_rust_string_lossy(scope);
+    let Some(id) = socket_made(scope, args.get(0)) else { // SHIELD
+        return loader_throw(scope, NO_SOCKET); // SHIELD
+    }; // SHIELD
+    let owner = match socket_owner(scope, args.get(1)) { // SHIELD
+        Ok(owner) => owner, // SHIELD
+        Err(error) => return loader_throw(scope, &error),
+    };
     let url = args.get(2).to_rust_string_lossy(scope);
-    let protocols: Vec<String> =
-        serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)).unwrap_or_default(); // SHIELD
-    dial(scope, rv, id, cell, url, protocols, Vec::new(), false); // SHIELD
+    let protocols: Vec<String> = match from_js::value(scope, args.get(3)) { // SHIELD
+        Ok(protocols) => protocols,
+        Err(error) => {
+            return loader_throw(
+                scope,
+                &format!("WebSocket: the subprotocols are not a list: {error}"), // SHIELD
+            ) // SHIELD
+        } // SHIELD
+    }; // SHIELD
+    dial(scope, rv, id, owner, url, protocols, Vec::new(), false); // SHIELD
 }
 
 pub(super) fn op_ws_bind_target(
@@ -720,16 +824,17 @@ pub(super) fn op_ws_bind_target(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    let Ok(target) = serde_json::from_str::<WsTarget>(&args.get(1).to_rust_string_lossy(scope))
+    let Some(id) = socket_made(scope, args.get(0)) else { // SHIELD
+        return loader_throw(scope, NO_SOCKET); // SHIELD
+    }; // SHIELD
+    let Ok(target) = from_js::value::<WsTarget>(scope, args.get(1)) // SHIELD
     else {
         return loader_throw(scope, "WebSocket target is not valid");
     };
-    let cell = args.get(2).to_rust_string_lossy(scope);
+    let (cell, instance) = match socket_owner(scope, args.get(2)) { // SHIELD
+        Ok(owner) => owner, // SHIELD
+        Err(error) => return loader_throw(scope, &error),
+    };
     let facet = match dialing_facet(scope, &cell) {
         Ok(facet) => facet,
         Err(error) => return loader_throw(scope, &error),
@@ -748,10 +853,10 @@ pub(super) fn op_ws_bind_target(
         pull_tx
     });
     if cell.is_empty() {
-        ws_track_request_socket(id);
-    }
-    ws_register_outbound(id, &cell, facet);
-    if hosted {
+        ws_track_request_socket(scope, id); // SHIELD
+    } // SHIELD
+    ws_register_outbound(id, &cell, instance, facet); // SHIELD
+    if hosted { // SHIELD
         ws_bind_started(id, &cell); // SHIELD
     } // SHIELD
     let event = event_context(scope); // SHIELD
@@ -818,18 +923,17 @@ pub(super) fn op_ws_accept(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
     let cell = args.get(1).to_rust_string_lossy(scope);
+    let named = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64; // SHIELD
     if let Err(refusal) = // SHIELD
-        accepted_by_its_own(scope, &cell).and_then(|()| ws_used_by_its_own(scope, id)) // SHIELD
+        accepted_by_its_own(scope, &cell).and_then(|()| ws_used_by_its_own(scope, named)) // SHIELD
     { // SHIELD
         return loader_throw(scope, refusal); // SHIELD
     } // SHIELD
-    let tags: Vec<String> = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
+    let Some(id) = socket_made(scope, args.get(0)) else { // SHIELD
+        return loader_throw(scope, NO_SOCKET); // SHIELD
+    }; // SHIELD
+    let tags: Vec<String> = match from_js::value(scope, args.get(2)) { // SHIELD
         Ok(tags) => tags,
         Err(error) => {
             return loader_throw(
@@ -861,6 +965,7 @@ pub(super) fn op_ws_accept(
             return loader_throw(scope, &attachment_too_large(bytes.len())); // SHIELD
         } // SHIELD
     } // SHIELD
+    let instance = running_instance(scope).map_or(0, |own| own.id()); // SHIELD
     let replaced_regular_scope = {
         let registry = ws_registry();
         let mut registry = registry.lock().unwrap();
@@ -873,6 +978,7 @@ pub(super) fn op_ws_accept(
             .entry(id)
             .and_modify(|meta| {
                 meta.scope = cell.clone();
+                meta.instance = 0; // SHIELD
                 meta.hibernatable = true;
                 meta.tags = tags.clone();
                 if attachment.is_some() { // SHIELD
@@ -881,6 +987,7 @@ pub(super) fn op_ws_accept(
             })
             .or_insert(WsMeta {
                 scope: cell.clone(),
+                instance,
                 hibernatable: true,
                 tags,
                 attachment,
@@ -905,12 +1012,13 @@ pub(super) fn op_ws_accept_regular(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    let cell = args.get(1).to_rust_string_lossy(scope);
+    let Some(id) = socket_made(scope, args.get(0)) else { // SHIELD
+        return loader_throw(scope, NO_SOCKET); // SHIELD
+    }; // SHIELD
+    let (cell, instance) = match socket_owner(scope, args.get(1)) { // SHIELD
+        Ok(owner) => owner, // SHIELD
+        Err(error) => return loader_throw(scope, &error),
+    };
     let inserted = {
         let registry = ws_registry();
         let mut registry = registry.lock().unwrap();
@@ -918,6 +1026,7 @@ pub(super) fn op_ws_accept_regular(
         if let std::collections::hash_map::Entry::Vacant(entry) = sockets.entry(id) {
             entry.insert(WsMeta {
                 scope: cell.clone(),
+                instance,
                 hibernatable: false,
                 tags: Vec::new(),
                 attachment: None,
@@ -945,7 +1054,10 @@ pub(super) fn op_ws_list(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = own_cell(scope, args.get(0)) else { // SHIELD
+        rv.set(v8::String::new(scope, "[]").unwrap().into()); // SHIELD
+        return; // SHIELD
+    }; // SHIELD
     let tag = args.get(1);
     let tag = if tag.is_undefined() || tag.is_null() {
         None
@@ -973,12 +1085,12 @@ pub(super) fn op_ws_list(
         })
         .collect::<Vec<_>>();
     let json = serde_json::to_string(&rows).unwrap();
-    rv.set(v8::String::new(scope, &json).unwrap().into());
-}
+    v8_strings::answer(scope, rv, &json); // SHIELD
+} // SHIELD
 fn attachment_too_large(bytes: usize) -> String { // SHIELD
     format!(
         "A WebSocket 'attachment' cannot be larger than {WS_MAX_ATTACHMENT_BYTES} bytes.\
-         'attachment' was {bytes} bytes." // SHIELD for lines 980-981
+         'attachment' was {bytes} bytes." // SHIELD for lines 1092-1093
     ) // SHIELD
 }
 
@@ -987,14 +1099,11 @@ pub(super) fn op_ws_attachment_set(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    if let Err(refusal) = ws_used_by_its_own(scope, id) { // SHIELD
-        return loader_throw(scope, refusal); // SHIELD
-    } // SHIELD
+    let id = match socket_used(scope, args.get(0)) { // SHIELD
+        Ok(Some(id)) => id, // SHIELD
+        Ok(None) => return,
+        Err(refusal) => return loader_throw(scope, refusal), // SHIELD
+    }; // SHIELD
     let Some(attachment) = view_bytes(args.get(1)) else {
         let message = v8::String::new(scope, "__ws_attachment_set expects bytes").unwrap();
         let exception = v8::Exception::type_error(scope, message);
@@ -1021,7 +1130,9 @@ pub(super) fn op_ws_auto_response_set(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = own_cell(scope, args.get(0)) else { // SHIELD
+        return;
+    };
     let request = args.get(1);
     if request.is_null() || request.is_undefined() {
         ws_auto_responses().lock().unwrap().remove(&cell);
@@ -1051,32 +1162,27 @@ pub(super) fn op_ws_auto_response_set(
 pub(super) fn op_ws_auto_response_get(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let pair = ws_auto_responses().lock().unwrap().get(&cell).cloned();
+    let pair = own_cell(scope, args.get(0)) // SHIELD
+        .and_then(|cell| ws_auto_responses().lock().unwrap().get(&cell).cloned()); // SHIELD
     let json = match pair {
         Some((request, response)) => serde_json::to_string(&[request, response]).unwrap(),
         None => "null".to_string(),
     };
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    v8_strings::answer(scope, rv, &json); // SHIELD
 }
 pub(super) fn op_ws_auto_response_ts(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args
-        .get(0)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
-    let stamped = ws_registry()
-        .lock()
-        .unwrap()
-        .metadata
-        .get(&id)
-        .and_then(|meta| meta.auto_response_at);
+    let id = socket_held(scope, args.get(0)); // SHIELD
+    let stamped = id.and_then(|id| { // SHIELD
+        let registry = ws_registry();
+        let registry = registry.lock().unwrap();
+        registry.metadata.get(&id)?.auto_response_at // SHIELD
+    }); // SHIELD
     match stamped {
         Some(ms) => rv.set(v8::Number::new(scope, ms).into()),
         None => rv.set(v8::null(scope).into()),

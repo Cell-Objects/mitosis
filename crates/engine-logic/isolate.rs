@@ -25,9 +25,8 @@ pub struct IsolateLoad {
     pub turns: usize,
     pub requests: usize,
     pub cells: usize,
+    pub crowded: bool, // SHIELD
     pub retiring: bool,
-    pub condemned: bool, // SHIELD
-    pub gone: bool, // SHIELD
     pub sockets: usize, // SHIELD
     pub started_ms: u64,
     pub stood_ms: u64, // SHIELD
@@ -86,6 +85,17 @@ impl PoolLoad {
     fn live_count(&self) -> usize {
         self.live().count()
     }
+
+    fn retiring_with_a_turn(&self) -> impl Iterator<Item = (IsolateId, &IsolateLoad)> { // SHIELD
+        self.isolates
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.retiring && l.began_ms > 0) // SHIELD
+    } // SHIELD
+
+    fn below_the_ceiling(&self) -> bool { // SHIELD
+        self.live_count() + self.retiring_with_a_turn().count() < self.limits.max_stateless // SHIELD
+    }
 }
 
 pub fn admit(load: &PoolLoad, shedding: bool) -> Result<Placement, Refusal> {
@@ -109,14 +119,17 @@ pub fn requests_held(load: &PoolLoad) -> usize { // SHIELD
 }
 
 pub fn place(load: &PoolLoad) -> Placement {
-    match load
+    let live = load // SHIELD
         .live()
-        .min_by_key(|(_, l)| (is_stuck(load, l), l.turns)) // SHIELD
-    {
-        Some((id, _)) => Placement::Existing(id),
-        None => Placement::Grow,
-    }
-}
+        .min_by_key(|(_, l)| (is_stuck(load, l), l.turns)); // SHIELD
+    let place = match live { // SHIELD
+        None if !load.below_the_ceiling() => { // SHIELD
+            load.retiring_with_a_turn().min_by_key(|(_, l)| l.turns) // SHIELD
+        } // SHIELD
+        live => live, // SHIELD
+    }; // SHIELD
+    place.map_or(Placement::Grow, |(id, _)| Placement::Existing(id)) // SHIELD
+} // SHIELD
 
 fn is_behind(load: &PoolLoad, isolate: &IsolateLoad) -> bool { // SHIELD
     load.limits.behind_ms > 0 // SHIELD
@@ -136,51 +149,38 @@ fn keeps_up(load: &PoolLoad, isolate: &IsolateLoad) -> bool { // SHIELD
 } // SHIELD
 
 pub fn line_stands(load: &PoolLoad) -> bool { // SHIELD
-    load.live().any(|(_, l)| is_behind(load, l)) && !load.live().any(|(_, l)| keeps_up(load, l)) // SHIELD
+    load.isolates.iter().any(|l| is_behind(load, l)) && !load.live().any(|(_, l)| keeps_up(load, l)) // SHIELD
 } // SHIELD
 
 pub fn grow_due(load: &PoolLoad, shedding: bool) -> bool { // SHIELD
-    !shedding && load.live_count() < load.limits.max_stateless && line_stands(load) // SHIELD
+    !shedding && load.below_the_ceiling() && line_stands(load) // SHIELD
 } // SHIELD
 
 pub fn move_to(load: &PoolLoad, from: IsolateId) -> Option<IsolateId> { // SHIELD
     let here = load.isolates.get(from)?; // SHIELD
     let stuck = is_stuck(load, here); // SHIELD
     if !stuck && !is_behind(load, here) { // SHIELD
-        return None; // SHIELD
-    } // SHIELD
-    let superseded = stuck && load.live_count() == 0; // SHIELD
-    load.isolates // SHIELD
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| !l.retiring || (superseded && !l.gone && !l.condemned)) // SHIELD
+        return None;
+    }
+    load.live()
         .filter(|(id, l)| *id != from && !is_stuck(load, l)) // SHIELD
         .filter(|(_, l)| stuck || (keeps_up(load, l) && l.turns + 1 < here.turns)) // SHIELD
         .min_by_key(|(_, l)| l.turns)
         .map(|(id, _)| id)
 }
 
-pub fn stranded(load: &PoolLoad, from: IsolateId, shedding: bool) -> bool { // SHIELD
-    let there = load.isolates.iter().filter(|l| !l.gone).count(); // SHIELD
-    !shedding // SHIELD
-        && load.live_count() == 0 // SHIELD
-        && there < load.limits.max_stateless // SHIELD
-        && load // SHIELD
-            .isolates // SHIELD
-            .get(from) // SHIELD
-            .is_some_and(|here| is_stuck(load, here)) // SHIELD
-        && move_to(load, from).is_none() // SHIELD
-} // SHIELD
-
 pub fn is_awaited(load: &PoolLoad, id: IsolateId, shedding: bool) -> bool { // SHIELD
     !shedding // SHIELD
-        && load.live_count() == 0 // SHIELD
-        && load.isolates.get(id).is_some_and(|l| !l.condemned) // SHIELD
         && load // SHIELD
             .isolates // SHIELD
             .iter()
             .enumerate()
-            .any(|(other, l)| other != id && l.turns > 1 && is_stuck(load, l)) // SHIELD
+            .any(|(other, l)| other != id && l.turns > 1 && !keeps_up(load, l)) // SHIELD
+} // SHIELD
+
+pub fn is_kept(load: &PoolLoad, id: IsolateId, keeps_last: bool, shedding: bool) -> bool { // SHIELD
+    let is_last = !load.live().any(|(other, l)| other != id && !is_stuck(load, l)); // SHIELD
+    keeps_last && is_last || is_awaited(load, id, shedding) // SHIELD
 } // SHIELD
 
 pub fn needs_every_isolate(load: &PoolLoad) -> bool { // SHIELD
@@ -192,7 +192,7 @@ pub fn needs_every_isolate(load: &PoolLoad) -> bool { // SHIELD
 pub fn place_cell(load: &PoolLoad) -> Placement {
     match load
         .live()
-        .filter(|(_, l)| l.cells < load.limits.max_cells)
+        .filter(|(_, l)| l.cells < load.limits.max_cells && !l.crowded) // SHIELD
         .max_by_key(|(id, l)| (l.cells, std::cmp::Reverse(*id)))
     {
         None => Placement::Grow,
@@ -200,11 +200,13 @@ pub fn place_cell(load: &PoolLoad) -> Placement {
     }
 }
 
-pub fn may_free(load: &IsolateLoad) -> bool {
-    load.retiring && load.turns == 0 && load.requests == 0 && load.cells == 0
-}
+pub fn crowded(cells: usize, full_with: usize, full_for_ms: u64) -> bool { // SHIELD
+    cells * 2 > full_with && full_for_ms < CROWDED_MS // SHIELD
+} // SHIELD
 
-pub fn retire(load: &PoolLoad, shedding: bool) -> Option<IsolateId> {
+const CROWDED_MS: u64 = 10 * 60_000; // SHIELD
+
+pub fn retire(load: &PoolLoad, shedding: bool) -> Option<IsolateId> { // SHIELD
     let live = load.live().count();
     if live == 0 || live <= load.limits.min_live {
         return None;
@@ -226,7 +228,11 @@ pub fn retire(load: &PoolLoad, shedding: bool) -> Option<IsolateId> {
         .map(|(id, _)| id)
 }
 
-pub fn refresh(load: &PoolLoad, period_ms: u64, shedding: bool) -> Option<IsolateId> {
+pub fn may_free(load: &IsolateLoad) -> bool {
+    load.retiring && load.turns == 0 && load.requests == 0 && load.cells == 0
+}
+
+pub fn refresh(load: &PoolLoad, period_ms: u64, shedding: bool) -> Option<IsolateId> { // SHIELD
     if period_ms == 0 || shedding || load.limits.min_live == 0 {
         return None;
     }

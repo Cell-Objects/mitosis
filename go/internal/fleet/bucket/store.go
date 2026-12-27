@@ -64,6 +64,18 @@ func NewStore(b Bucket, o StoreOptions) (*Store, error) {
 	return &Store{bucket: traced(b), options: o, logger: logger}, nil
 }
 
+func (s *Store) LogTo(log *slog.Logger) *Store {
+	other := *s
+	other.logger, other.options.Logger, other.options.Resume.Logger = log, log, log
+	return &other
+}
+
+func (s *Store) Under(folder string) (*Store, error) {
+	options := s.options
+	options.Prefix += folder
+	return NewStore(s.bucket, options)
+}
+
 func (s *Store) Bucket() Bucket { return s.bucket }
 
 func (s *Store) Backend() Backend { return s.bucket.Backend() }

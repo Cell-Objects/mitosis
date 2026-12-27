@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Cell-Objects/mitosis-go/go/internal/egress/dial"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/config"
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
 )
 
@@ -48,10 +50,11 @@ func (p nodePlan) arguments() []string {
 		"--bucket", devBucketName,
 		"--listen", p.listener.String(),
 		"--internal-listen", "127.0.0.1:0",
+		"--trust-forwarded-headers",
 	}
 }
 
-func (p nodePlan) environment(inherited []string) []string {
+func (p nodePlan) environment(inherited []string, file config.File) []string {
 	set := []string{
 		"CELLOBJECTS_INTERNAL_DEV_STORE=" + p.database,
 		"CELLOBJECTS_WATCH=" + p.runtime,
@@ -60,10 +63,15 @@ func (p nodePlan) environment(inherited []string) []string {
 	if !p.logs {
 		set = append(set, "RUST_LOG=error")
 	}
-	return append(slices.DeleteFunc(slices.Clone(inherited), func(entry string) bool {
+	kept := slices.DeleteFunc(slices.Clone(inherited), func(entry string) bool {
 		name, _, _ := strings.Cut(entry, "=")
 		return slices.Contains(supervisedVariables, name)
-	}), set...)
+	})
+	var open []string
+	if _, named := file[dial.ModeVar]; !named {
+		open = []string{dial.ModeVar + "=open"}
+	}
+	return slices.Concat(open, kept, set)
 }
 
 type runningNode struct {
@@ -77,12 +85,17 @@ func (s *supervisor) startNode(plan nodePlan) (*runningNode, error) {
 	if err != nil {
 		return nil, err
 	}
+	settings := *s.env
+	if err := settings.LoadFile(nil); err != nil {
+		return nil, err
+	}
+	file := settings.File
 	stdout, childStdout, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("start the local cellobjects node: %w", err)
 	}
 	command := exec.Command(program, plan.arguments()...)
-	command.Env = plan.environment(s.environ())
+	command.Env = plan.environment(s.environ(), file)
 	command.Stdout = childStdout
 	command.Stderr = s.env.Stderr
 	child, err := spawn(command)

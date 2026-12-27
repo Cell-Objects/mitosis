@@ -101,20 +101,24 @@ func NewEngine(sock net.Conn, cfg Config[*wire.ToEngine]) *Engine {
 		func() message { return new(wire.ToEngine) })}
 }
 
+func (e *Engine) OpenStream(owner Owner, length int64) (*SendStream, error) {
+	return e.c.openStream(owner, length)
+}
+
 func (n conn[Out, In]) AskThen(ctx context.Context, m Out, done func(Outcome[In])) (op uint64, err error) {
 	return n.c.request(ctx, m, nil, nil, nil, nil, func(r message, err error) { done(conclude[In](r, err)) })
 }
 
 type Options[In any] struct {
-	Queue  context.Context
-	Cut    func() error      `optional:"nothing but the wait for room ends the request before it goes"`
-	Line   *Line             `optional:"the request waits for its place for as long as the context lasts"`
-	Upload *Upload           `optional:"the request names no stream, or one that is open already"`
-	Sent   func(op uint64)   `optional:"the caller needs no op while the request runs"`
-	Opened *lifecycle.Scope  `optional:"the request opened nothing that must end with it"`
-	Answer *lifecycle.Scope  `optional:"the caller takes every stream of a reply that is in time; a late one's are refused"`
-	OnLane func(Outcome[In]) `optional:"nothing depends on the reply's place among the cell's messages"`
-	Late   func(Outcome[In]) `optional:"a reply that nobody waits for goes to Config.Orphan"`
+	Queue   context.Context
+	Cut     func() error      `optional:"nothing but the wait for room ends the request before it goes"`
+	Line    *Line             `optional:"the request waits for its place for as long as the context lasts"`
+	Uploads []*Upload         `optional:"the request names no stream"`
+	Sent    func(op uint64)   `optional:"the caller needs no op while the request runs"`
+	Opened  *lifecycle.Scope  `optional:"the request opened nothing that must end with it"`
+	Answer  *lifecycle.Scope  `optional:"the caller takes every stream of a reply that is in time; a late one's are refused"`
+	OnLane  func(Outcome[In]) `optional:"nothing depends on the reply's place among the cell's messages"`
+	Late    func(Outcome[In]) `optional:"a reply that nobody waits for goes to Config.Orphan"`
 }
 
 func (n conn[Out, In]) Ask(ctx context.Context, m Out) Outcome[In] {
@@ -131,7 +135,7 @@ func (n conn[Out, In]) AskWith(ctx context.Context, m Out, options Options[In]) 
 	if options.Queue != nil {
 		queue = options.Queue
 	}
-	op, err := n.c.request(queue, m, options.Opened, options.Line, options.Upload, options.Cut, func(r message, err error) {
+	op, err := n.c.request(queue, m, options.Opened, options.Line, options.Uploads, options.Cut, func(r message, err error) {
 		o := conclude[In](r, err)
 		if options.Answer != nil && r != nil && err == nil {
 			n.c.ownStreams(options.Answer, r, wire.StreamCode_STREAM_CODE_CANCELLED)
@@ -181,10 +185,8 @@ func (n conn[Out, In]) orphan(reply message, err error) {
 
 func (n conn[Out, In]) Send(ctx context.Context, m Out) error { return n.c.send(ctx, m) }
 
-func (n conn[Out, In]) Reply(ctx context.Context, req In, m Out) error { return n.c.reply(ctx, req, m) }
-
-func (n conn[Out, In]) OpenStream(owner Owner, length int64) (*SendStream, error) {
-	return n.c.openStream(owner, length)
+func (n conn[Out, In]) Reply(ctx context.Context, req In, m Out, uploads ...*Upload) error {
+	return n.c.reply(ctx, req, m, uploads)
 }
 
 func (n conn[Out, In]) Claim(handle uint64, owner Owner) (*RecvStream, error) {

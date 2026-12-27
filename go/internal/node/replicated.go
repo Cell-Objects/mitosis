@@ -13,11 +13,11 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
 	"github.com/Cell-Objects/mitosis-go/go/internal/engine/conn"
 	"github.com/Cell-Objects/mitosis-go/go/internal/engine/wire"
+	"github.com/Cell-Objects/mitosis-go/go/internal/facets/streams"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	replicaport "github.com/Cell-Objects/mitosis-go/go/internal/replica/actorport"
 	"github.com/Cell-Objects/mitosis-go/go/internal/replica/bucketstore"
-	"github.com/Cell-Objects/mitosis-go/go/internal/replica/facets"
 	"github.com/Cell-Objects/mitosis-go/go/internal/replica/replicator"
 	"github.com/Cell-Objects/mitosis-go/go/internal/replica/store"
 )
@@ -29,6 +29,7 @@ type replicated struct {
 	objects      store.Store
 	slot         *replicaport.Slot
 	port         *replicaport.Replicated
+	facets       *streams.Streams
 	attached     chan struct{}
 	attachedOnce sync.Once
 
@@ -42,16 +43,17 @@ type replicated struct {
 	owns     func(ctx context.Context, cell string, epoch uint64) (bool, error)
 	logs     logRegistration
 	ledger   *replicator.Ledger
+	turns    streams.Turns
 	handOver func(next *replicator.Replicator) replicaport.Replication
 }
 
 func newReplicated(to *connections, log *slog.Logger, bucketStore, replicaStore *bucket.Store, root string, getenv func(string) (string, bool)) (
 	*replicated, error) {
-	return newReplicatedWithLedger(to, log, bucketStore, replicaStore, root, getenv, replicator.NewLedger())
+	return newReplicatedWithLedger(to, log, bucketStore, replicaStore, root, getenv, replicator.NewLedger(), streams.NewTurns())
 }
 
 func newReplicatedWithLedger(to *connections, log *slog.Logger, bucketStore, replicaStore *bucket.Store, root string, getenv func(string) (string, bool),
-	ledger *replicator.Ledger) (*replicated, error) {
+	ledger *replicator.Ledger, turns streams.Turns) (*replicated, error) {
 	config, err := replicator.ConfigFrom(root, bucketStore.Prefix(), getenv)
 	if err != nil {
 		return nil, err
@@ -59,14 +61,15 @@ func newReplicatedWithLedger(to *connections, log *slog.Logger, bucketStore, rep
 	config.TimestampKey = bucketstore.TimestampKey(replicaStore.Backend())
 	objects := testOutage(replicaStore.Bucket(), getenv)
 	r := &replicated{to: to, log: log, config: config, objects: bucketstore.New(objects), slot: replicaport.NewSlot(), open: map[string]map[uint64]bool{},
-		attached: make(chan struct{}), ledger: ledger,
+		attached: make(chan struct{}), ledger: ledger, turns: turns,
 		handOver: func(next *replicator.Replicator) replicaport.Replication { return next }}
 	eachEngine[capturehost.Options](to)
 	eachEngine[replicator.Deps](to)
-	streams := facets.New(connect(to, facets.Options{
-		Replication: r.slot, Path: func(cell string, epoch uint64) string { return replicaport.Path(root, cell, epoch) },
+	r.facets = streams.New(connect(to, streams.Options{
+		Replication: r.slot, Ledger: ledger, Turns: turns, Path: func(cell string, epoch uint64) string { return replicaport.Path(root, cell, epoch) },
+		Log: log,
 	}))
-	r.port = replicaport.NewReplicated(connect(to, replicaport.Options{Slot: r.slot, Facets: streams, Alarms: r, Tails: r.ledger}))
+	r.port = replicaport.NewReplicated(connect(to, replicaport.Options{Slot: r.slot, Facets: r.facets, Alarms: r, Tails: r.ledger}))
 	return r, nil
 }
 

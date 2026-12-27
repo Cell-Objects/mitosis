@@ -10,8 +10,10 @@ import (
 
 	"github.com/superfly/ltx"
 
+	"github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/replica/client"
 	"github.com/Cell-Objects/mitosis-go/go/internal/replica/layout"
+	"github.com/Cell-Objects/mitosis-go/go/internal/replica/restore"
 	"github.com/Cell-Objects/mitosis-go/go/internal/testhooks"
 )
 
@@ -47,8 +49,12 @@ type cell struct {
 	lock         semaphore
 	closed       bool
 	captured     ltx.TXID
+	refusals     int
+	refusedMs    uint64
+	unreadable   bool
 	unlistedSaid bool
 	unlistedMs   uint64
+	ended        atomic.Pointer[ltx.TXID]
 
 	*proofs
 	uploadedTXID atomic.Uint64
@@ -61,12 +67,24 @@ type cell struct {
 	submittedSeq  atomic.Uint64
 	submittedTXID atomic.Uint64
 
+	line           atomic.Pointer[line]
+	folderSeq      atomic.Uint64
+	awaitedSeq     atomic.Uint64
+	lineTurn       semaphore
+	uploads        slots
+	facetUploads   semaphore
+	facetDownloads restore.Slots
+	noting         atomic.Bool
+	noteFailures   int
+
 	syncing      atomic.Bool
 	lastSyncMs   atomic.Uint64
 	captureSeq   atomic.Uint64
 	captureStart atomic.Uint64
 
-	ready broadcast
+	runOver atomic.Bool
+	deleted atomic.Bool
+	ready   broadcast
 
 	compaction *compaction
 }
@@ -117,15 +135,23 @@ var (
 )
 
 func (r *Replicator) stage(ctx context.Context, c *cell, after *atomic.Uint64, skip func(txid uint64) bool) (staged, error) {
+	beside := after != &c.uploadedTXID && place.IsFacet(c.key.cell) && c.remembered.unchanged()
+	if beside && c.noting.Load() {
+		return staged{}, errNoteFirst
+	}
 	out := staged{sample: c.sample(r.clock.MonoMs())}
 	ctx, stageSpan := beginProofStage(ctx, c, out.sample.tickets, after)
 	if stageSpan != nil {
 		defer stageSpan.End()
 	}
-	if err := c.lock.acquire(ctx); err != nil {
+	if beside {
+		if !c.lock.tryAcquire() {
+			return staged{}, errNoteFirst
+		}
+	} else if err := c.lock.acquire(ctx); err != nil {
 		return staged{}, err
 	}
-	defer c.lock.release()
+	defer r.releaseCaptured(c)
 	if err := r.captureLocked(ctx, c, out.sample); err != nil {
 		return staged{}, err
 	}
@@ -136,6 +162,10 @@ func (r *Replicator) stage(ctx context.Context, c *cell, after *atomic.Uint64, s
 	}
 	out.position = uint64(c.captured)
 	if out.position > after.Load() {
+		if beside && c.remembered.unchanged() {
+			r.putNoteBeside(c)
+			return staged{}, errNoteFirst
+		}
 		if err := r.begin(ctx, c); err != nil {
 			return staged{}, err
 		}
@@ -154,11 +184,14 @@ func (r *Replicator) stage(ctx context.Context, c *cell, after *atomic.Uint64, s
 	return out, nil
 }
 
+func (c *cell) hasEnded() bool { return c.ended.Load() != nil }
+
 func (r *Replicator) captureLocked(ctx context.Context, c *cell, s sample) error {
-	if c.closed {
+	if c.hasEnded() || c.unreadable {
 		return errClosed
 	}
 	captured, err := r.engine.Capture(ctx, c.key.cell, c.key.epoch, s.tickets)
+	c.noteAnswer(err, r.clock.MonoMs())
 	if err != nil {
 		return fmt.Errorf("capture %s: %w", c.key, err)
 	}

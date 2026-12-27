@@ -1,6 +1,7 @@
 package replicator
 
 import (
+	"errors"
 	"time"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
@@ -36,7 +37,13 @@ func (r *Replicator) flushBundle(bundler Bundler) {
 	var entries []bundle.Entry
 	var credits []credit
 	for _, c := range r.active((*cell).dirty) {
+		if !c.mayGo(credits, (*line).inBucket) {
+			continue
+		}
 		staged, err := r.stage(r.ctx, c, &c.durableTXID, nil)
+		if errors.Is(err, errNoteFirst) {
+			continue
+		}
 		if err != nil {
 			r.log.Warn("capture for a bundle failed", "cell", c.key.cell, "epoch", c.key.epoch, logline.Error(err))
 			continue

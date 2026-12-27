@@ -2,6 +2,7 @@ package node
 
 import (
 	"cmp"
+	"context"
 	"log/slog"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/actor"
@@ -14,6 +15,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/ownership"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/stopwatch"
+	policyoutcome "github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
 )
 
 type fleet struct {
@@ -30,16 +32,16 @@ type fleet struct {
 func newFleet(to *connections, log *slog.Logger, store, leaseStore *bucket.Store, node, probeKey string, env *actor.SystemEnv, leaseTTLMs uint64, own settings, follower bool, machine string, here *place.Dir, stamps *place.Stamps) *fleet {
 	live := connect(to, &leases.LiveLoad{})
 	live.PlacementWeight.Store(own.placementWeight)
+	live.NoCells.Store(own.maxResident == 0)
 	sampleMs := fleetloop.SampleIntervalMs(own.rebalanceMs)
 	watch := stopwatch.New(leaseTTLMs)
 	tokens, tokenTTLMs := tokenWatch(own)
-	return &fleet{
+	f := &fleet{
 		store:      store,
 		live:       live,
 		watch:      watch,
 		tokens:     tokens,
 		tokenTTLMs: tokenTTLMs,
-		owners:     ownership.New(connect(to, ownership.Options{Bucket: store, Node: node, MonoMs: env.MonoMs, Logger: log})),
 		lease: leases.New(connect(to, leases.Options{
 			Bucket: store, SelfBucket: leaseStore, Node: node, ProbePublicKey: probeKey, Load: live, Clock: env, Logger: log,
 			TTLMs: leaseTTLMs, Follower: follower, Watch: watch, Machine: machine, Place: here.Place(), Superseded: here.Superseded,
@@ -47,6 +49,15 @@ func newFleet(to *connections, log *slog.Logger, store, leaseStore *bucket.Store
 		})),
 		reader: capacity.New(sampleOptions(to, store, env, leaseTTLMs, sampleMs, log, stamps, watch)),
 	}
+	var leaseIsOurs func(ctx context.Context) bool
+	if own.maxResident == 0 {
+		leaseIsOurs = func(ctx context.Context) bool {
+			lease, _, err := policyoutcome.Get(f.lease.Read(ctx, node))
+			return err == nil && lease.Generation == probeKey
+		}
+	}
+	f.owners = ownership.New(connect(to, ownership.Options{Bucket: store, Node: node, MonoMs: env.MonoMs, Logger: log, LeaseIsOurs: leaseIsOurs}))
+	return f
 }
 
 func sampleOptions(to *connections, store *bucket.Store, env *actor.SystemEnv, leaseTTLMs, sampleMs uint64, log *slog.Logger,

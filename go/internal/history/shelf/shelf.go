@@ -178,30 +178,62 @@ type Room struct {
 	contents.List
 	Newest  uint64
 	Folders []uint64
+	Noted   bool
 }
 
 func (s Shelf) Read(ctx context.Context, before uint64) outcome.Read[Room] {
+	room, err := s.Last(ctx, before)
+	return outcome.FromLookup(room, room.UpTo > 0, err)
+}
+
+func (s Shelf) Last(ctx context.Context, before uint64) (Room, error) {
 	folders, err := s.Folders(ctx)
 	if err != nil {
-		return outcome.Failed[Room]{Err: err}
+		return Room{}, err
 	}
 	if n := len(folders); n > 0 && folders[n-1] >= before {
-		return outcome.Failed[Room]{Err: fmt.Errorf("refusing to open %s in folder %d: folder %d is in use", s.room, before, folders[n-1])}
+		if folders[n-1] == before {
+			list, mine, err := s.onlyNoted(ctx, before)
+			if err != nil {
+				return Room{}, err
+			}
+			if mine {
+				room := Room{List: list, Folders: folders[:n-1], Noted: true}
+				if last := len(list.Packages); last > 0 {
+					room.Newest = list.Packages[last-1].Folder
+				}
+				return room, nil
+			}
+		}
+		return Room{}, fmt.Errorf("refusing to open %s in folder %d: folder %d is in use", s.room, before, folders[n-1])
 	}
 	for _, folder := range slices.Backward(folders) {
 		list, noted, err := outcome.Get(s.Note(ctx, folder))
 		if err != nil {
-			return outcome.Failed[Room]{Err: err}
+			return Room{}, err
 		}
 		list, err = s.beyond(ctx, folder, list)
 		if err != nil {
-			return outcome.Failed[Room]{Err: err}
+			return Room{}, err
 		}
 		if noted || list.UpTo > 0 {
-			return outcome.Found[Room]{Value: Room{list, folder, folders}}
+			return Room{List: list, Newest: folder, Folders: folders}, nil
 		}
 	}
-	return outcome.Absent[Room]{}
+	return Room{Folders: folders}, nil
+}
+
+func (s Shelf) onlyNoted(ctx context.Context, folder uint64) (contents.List, bool, error) {
+	list, noted, err := outcome.Get(s.Note(ctx, folder))
+	if err != nil || !noted {
+		return contents.List{}, false, err
+	}
+	_, headed, err := outcome.Get(s.Head(ctx, folder))
+	if err != nil || headed {
+		return contents.List{}, false, err
+	}
+	found, err := s.Look(ctx, folder)
+	return list, len(found) == 0, err
 }
 
 func (s Shelf) Begins(ctx context.Context, folder uint64) (contents.List, error) {

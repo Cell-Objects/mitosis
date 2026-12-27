@@ -11,8 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Cell-Objects/mitosis-go/go/internal/alarm"
 	"github.com/Cell-Objects/mitosis-go/go/internal/cli/common"
 	"github.com/Cell-Objects/mitosis-go/go/internal/egress/dial"
+	"github.com/Cell-Objects/mitosis-go/go/internal/egress/fetch"
 	"github.com/Cell-Objects/mitosis-go/go/internal/egress/weburl"
 	"github.com/Cell-Objects/mitosis-go/go/internal/enginehost"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/bucket"
@@ -116,7 +118,7 @@ func run(env *common.Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	logEgress(log, egress, egressAllow)
+	logEgress(log, egress, egressAllow, fetch.ProxyFromEnvironment())
 
 	enginePath, err := engineProgram(env)
 	if err != nil {
@@ -166,6 +168,7 @@ func run(env *common.Env, args []string) error {
 	if err := probeStorage(ctx, store, log); err != nil {
 		return err
 	}
+	alarm.WarnOfOldNotes(ctx, store, log)
 	trace.SetProcess("node:" + name)
 	poll, _, err := policyoutcome.Get(env.Positive("CELLOBJECTS_DEPLOY_POLL_S"))
 	if err != nil {
@@ -209,10 +212,11 @@ func run(env *common.Env, args []string) error {
 			Settings:         enginehost.Settings(env.Lookup),
 		},
 		EngineTiming: enginehost.Timing{Probe: lines.Engine.Ask, StallKill: lines.Engine.Silent},
-		EngineOutput: func(_, line string) { records.writeLine(line) },
+		EngineOutput: records.writeLine,
 		Console:      records.console,
 		Public:       public, Internal: internal, Advertise: internal.Advertise.String(), Announce: env.Stdout,
 		OperatorToken: token.UnwrapOr(""), TrustForwarded: settings.TrustForwardedHeaders,
+		ShowErrors:   settings.DevStore != "",
 		ParsesAsURL:  func(url string) bool { _, err := weburl.Parse(url); return err == nil },
 		PollInterval: time.Duration(poll) * time.Second, StopBudget: time.Duration(budget) * time.Millisecond,
 		MaxBody: int64(maxBody), Getenv: env.Lookup, Durable: store, LeaseStore: leaseStore, ReplicaStore: replicaStore, PeerKey: &key, Machine: machine, ClockVoters: voters, StateDir: filepath.Join(data, "node"),

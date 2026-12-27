@@ -40,8 +40,6 @@ func Event(event core.Event) string { return variant(event, "Event") }
 
 func Effect(effect core.Effect) string { return variant(effect, "Effect") }
 
-func Phase(phase core.Phase) string { return variant(phase, "Phase") }
-
 func IsOption(t reflect.Type, name string) bool {
 	return t.Kind() == reflect.Struct && t.PkgPath() == unitType.PkgPath() && strings.HasPrefix(t.Name(), name+"[")
 }

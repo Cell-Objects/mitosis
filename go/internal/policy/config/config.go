@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -170,6 +171,16 @@ func Raw(src Source, name string) (value string, set bool) {
 func String(src Source, name string) string {
 	value, _ := Raw(src, name)
 	return value
+}
+
+func CacheDir(src Source) string {
+	if cache := String(src, "XDG_CACHE_HOME"); filepath.IsAbs(cache) {
+		return cache
+	}
+	if home := String(src, "HOME"); filepath.IsAbs(home) {
+		return filepath.Join(home, ".cache")
+	}
+	return ""
 }
 
 func Text(src Source, name string) outcome.Read[string] {

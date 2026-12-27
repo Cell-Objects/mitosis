@@ -7,6 +7,7 @@ use super::cell_gates; // SHIELD
 use super::gate_engagement; // SHIELD
 use super::gate_waiters; // SHIELD
 use super::GateEngagement; // SHIELD
+use super::GateHolder; // SHIELD
 use super::GateOutcome; // SHIELD
 use super::GateWake; // SHIELD
 use super::InFlight; // SHIELD
@@ -34,7 +35,7 @@ pub(super) fn outside<R>(f: impl FnOnce() -> R) -> R { // SHIELD
 
 impl SectionTurn { // SHIELD
     fn enter(cell: Option<&str>, section: Option<EventId>) -> Self { // SHIELD
-        let section = cell.map(str::to_string).zip(section); // SHIELD
+        let section = cell.zip(section).map(|(cell, section)| (cell.to_string(), section)); // SHIELD
         TURN.with(|turn| *turn.borrow_mut() = section); // SHIELD
         Self(()) // SHIELD
     } // SHIELD
@@ -46,6 +47,26 @@ impl Drop for SectionTurn { // SHIELD
     } // SHIELD
 } // SHIELD
 
+pub(super) fn enter(cell: &str, section: Option<EventId>) -> SectionTurn { // SHIELD
+    let section = section.and_then(|section| { // SHIELD
+        let gates = cell_gates().lock().unwrap();
+        gates.get(cell)?.gate.standing(Some(section)) // SHIELD
+    }); // SHIELD
+    SectionTurn::enter(Some(cell), section) // SHIELD
+} // SHIELD
+
+pub(super) fn entered( // SHIELD
+    cell: &str, // SHIELD
+    sections: &[(String, EventId)], // SHIELD
+    made_in: Option<EventId>, // SHIELD
+) -> Option<EventId> { // SHIELD
+    let gates = cell_gates().lock().unwrap();
+    let gate = &gates.get(cell)?.gate; // SHIELD
+    let of_cell = sections.iter().rev().filter(|(of, _)| of == cell); // SHIELD
+    let mut sections = of_cell.map(|(_, section)| *section).chain(made_in); // SHIELD
+    sections.find_map(|section| gate.standing(Some(section))) // SHIELD
+} // SHIELD
+
 pub(super) fn turn_section(cell: &str) -> Option<EventId> { // SHIELD
     TURN.with(|turn| { // SHIELD
         turn.borrow() // SHIELD
@@ -55,12 +76,26 @@ pub(super) fn turn_section(cell: &str) -> Option<EventId> { // SHIELD
     }) // SHIELD
 } // SHIELD
 
-pub(super) fn assign(op: u64, cell: Option<&str>) { // SHIELD
+pub(super) fn assign(op: u64, lifetime: asyncrt::OpLifetime, cell: Option<&str>) { // SHIELD
+    if lifetime == asyncrt::OpLifetime::FacetEvent { // SHIELD
+        return; // SHIELD
+    } // SHIELD
     let Some((cell, section)) = cell.and_then(|cell| Some((cell, turn_section(cell)?))) else { // SHIELD
         return;
     };
     if let Some(gate) = cell_gates().lock().unwrap().get_mut(cell) { // SHIELD
         gate.gate.assign(op, section); // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub(super) fn assign_in_block(op: u64, cell: &str, driver: u64) { // SHIELD
+    if let Some(gate) = cell_gates().lock().unwrap().get_mut(cell) { // SHIELD
+        let driven = |(section, holder): (&EventId, &GateHolder)| { // SHIELD
+            (holder.owner == Some(driver)).then_some(*section) // SHIELD
+        }; // SHIELD
+        if let Some(section) = gate.holders.iter().filter_map(driven).max() { // SHIELD
+            gate.gate.assign(op, section); // SHIELD
+        } // SHIELD
     } // SHIELD
 } // SHIELD
 
@@ -160,17 +195,6 @@ pub(super) fn waits_for_others(cell: &str, section: EventId) -> bool { // SHIELD
     gates
         .get(cell)
         .is_some_and(|gate| gate.gate.waits_for_others(section)) // SHIELD
-} // SHIELD
-
-pub(super) fn wait_for( // SHIELD
-    cell: &str, // SHIELD
-    section: Option<EventId>, // SHIELD
-) -> Option<tokio::sync::oneshot::Receiver<GateOutcome>> { // SHIELD
-    let gates = cell_gates().lock().unwrap();
-    if gates.get(cell).is_none_or(|gate| gate.gate.enters(section)) { // SHIELD
-        return None; // SHIELD
-    } // SHIELD
-    Some(wait(cell)) // SHIELD
 } // SHIELD
 
 pub(super) fn holds_back(entry: &InFlight) -> bool { // SHIELD

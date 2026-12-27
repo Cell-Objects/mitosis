@@ -51,7 +51,7 @@ func Outermost(err error) string { return Chain(err)[0] }
 func PrintError(out io.Writer, err error) {
 	chain := Chain(err)
 	var text strings.Builder
-	text.WriteString("Error: " + chain[0])
+	text.WriteString("Error: " + string(Indented(chain[0], "")))
 	if causes := chain[1:]; len(causes) > 0 {
 		text.WriteString("\n\nCaused by:")
 		for i, cause := range causes {
@@ -59,7 +59,7 @@ func PrintError(out io.Writer, err error) {
 			if len(causes) > 1 {
 				first, rest = fmt.Sprintf("%5d: ", i), "       "
 			}
-			text.WriteString("\n" + first + strings.ReplaceAll(cause, "\n", "\n"+rest))
+			text.WriteString("\n" + first + string(Indented(cause, rest)))
 		}
 	}
 	text.WriteByte('\n')

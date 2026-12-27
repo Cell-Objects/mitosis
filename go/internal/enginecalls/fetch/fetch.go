@@ -40,16 +40,22 @@ func Register(host *cellhost.Host, options Options) {
 
 type handler struct{ Options }
 
-func reply(r *cellhost.Request, m *wire.FetchReply) error {
-	return r.Reply(&wire.ToEngine{Msg: &wire.ToEngine_FetchReply{FetchReply: m}})
+func reply(r *cellhost.Request, m *wire.FetchReply, uploads ...*conn.Upload) error {
+	return r.Reply(&wire.ToEngine{Msg: &wire.ToEngine_FetchReply{FetchReply: m}}, uploads...)
 }
 
 func (h *handler) Serve(ctx context.Context, r *cellhost.Request) {
 	call := r.Message.GetFetch()
 	ctx, span := traceBegin(ctx, r, call)
+	claimed, present, err := outcome.Get(body.Claim(r, call.GetBody()))
+	if err != nil {
+		traceEnd(span, "bad_body", nil, nil, err)
+		_ = reply(r, &wire.FetchReply{Error: &wire.Error{Kind: wire.ErrorKind_ERROR_KIND_INVALID_ARGUMENT, Message: err.Error()}})
+		return
+	}
 	if ticket := call.GetTicket(); ticket != nil {
 		if fault := hold.Check(ctx, h.Gate, r, ticket); fault != nil {
-			body.Refuse(r, call.GetBody())
+			claimed.Refuse()
 			traceEnd(span, "held_back", nil, fault, nil)
 			_ = reply(r, &wire.FetchReply{Error: fault})
 			return
@@ -57,7 +63,7 @@ func (h *handler) Serve(ctx context.Context, r *cellhost.Request) {
 	}
 	request := &egress.Request{
 		Pass:   gate.Ungated,
-		Tenant: h.Tenant(r),
+		Tenant: h.Tenant(r), VisitorHost: r.VisitorHost(),
 		Method: call.GetHead().GetMethod(), URL: call.GetHead().GetUrl(), Header: body.Headers(call.GetHead().GetHeaders()),
 	}
 	switch call.GetRedirect() {
@@ -76,17 +82,11 @@ func (h *handler) Serve(ctx context.Context, r *cellhost.Request) {
 		}
 		return request.Budget.Limit - request.Budget.Remaining
 	}
-	claimed, present, err := outcome.Get(body.Claim(r, call.GetBody()))
-	inline, upload := claimed.Inline, claimed.Stream
 	switch {
-	case err != nil:
-		traceEnd(span, "bad_body", nil, nil, err)
-		_ = reply(r, &wire.FetchReply{Error: &wire.Error{Kind: wire.ErrorKind_ERROR_KIND_INVALID_ARGUMENT, Message: err.Error()}})
-		return
-	case upload != nil:
-		request.Body = &egress.Body{Stream: &source{handler: h, request: r, stream: upload}}
+	case claimed.Stream != nil:
+		request.Body = &egress.Body{Stream: &source{handler: h, request: r, stream: claimed.Stream}}
 	case present:
-		request.Body = &egress.Body{Bytes: inline}
+		request.Body = &egress.Body{Bytes: claimed.Inline}
 	}
 
 	response, err := h.Client.Do(ctx, request)
@@ -99,19 +99,14 @@ func (h *handler) Serve(ctx context.Context, r *cellhost.Request) {
 		return
 	}
 	traceEnd(span, "answered", response, nil, nil)
-	sending, err := body.Open(r, body.Out{Stream: response.Body, Length: -1})
-	if err != nil {
-		response.Body.Cancel(err)
-		_ = reply(r, &wire.FetchReply{Error: &wire.Error{Kind: wire.ErrorKind_ERROR_KIND_INTERNAL, Message: err.Error()}})
-		return
-	}
+	sending := body.Prepare(body.Out{Stream: response.Body, Length: -1})
 	answer := &wire.HttpResponse{
 		Head: &wire.HttpResponseHead{Status: uint32(response.Status), Headers: body.WireHeaders(response.Header)},
 		Body: sending.Body,
 	}
-	if err := reply(r, &wire.FetchReply{Response: answer, Redirects: uint32(response.Redirects)}); err != nil {
+	if err := reply(r, &wire.FetchReply{Response: answer, Redirects: uint32(response.Redirects)}, sending.Uploads...); err != nil {
 		response.Body.Cancel(err)
-		sending.Abandon(wire.StreamCode_STREAM_CODE_DISCONNECTED, "the engine is gone")
+		sending.Abandon()
 		return
 	}
 	sending.Pump(context.Background(), func(gone error) {

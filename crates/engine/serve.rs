@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -23,6 +25,7 @@ use cellobjects_engine_wire::v1::to_engine::Msg as ToMsg;
 use cellobjects_engine_wire::PROTOCOL_VERSION;
 
 use crate::bodies;
+use crate::bodies::Upload;
 use crate::cells::Caller;
 use crate::cells::Cells;
 use crate::cells::Lanes;
@@ -31,6 +34,7 @@ use crate::egress;
 use crate::generations::EngineSettings;
 use crate::generations::Generation;
 use crate::generations::Generations;
+use crate::generations::InUse;
 use crate::sources;
 
 const SLOW_ALARM_VARIABLE: &str = "CELLOBJECTS_ENGINE_TEST_SLOW_ALARM_MS";
@@ -57,23 +61,78 @@ struct Running {
 }
 
 pub async fn reply(responder: Responder<EngineSide>, msg: FromMsg) {
+    reply_with(responder, msg, None).await;
+}
+
+pub async fn reply_with(responder: Responder<EngineSide>, msg: FromMsg, upload: Option<Upload>) {
     let message = v1::FromEngine {
         msg: Some(msg),
         ..Default::default()
     };
-    if let Err(failure) = responder.reply(message).await {
+    if let Err(failure) = bodies::reply(responder, message, upload).await {
         tracing::warn!(event = "reply_not_sent", %failure);
     }
 }
 
 const CONSOLE_BACKLOG: usize = 1024;
 
+#[derive(Default)]
+struct Console {
+    lines: VecDeque<v1::ConsoleRecord>,
+    of: BTreeMap<String, Count>,
+}
+
+#[derive(Default)]
+struct Count {
+    waiting: usize,
+    dropped: u64,
+}
+
+impl Console {
+    fn push(&mut self, record: v1::ConsoleRecord) {
+        if self.lines.len() == CONSOLE_BACKLOG {
+            let most = self.of.iter_mut().max_by_key(|(_, count)| count.waiting);
+            let (script, count) = most.expect("a full console has lines");
+            count.dropped += 1;
+            if *script == record.script {
+                return;
+            }
+            let newest = self.lines.iter().rposition(|line| line.script == *script);
+            self.lines.remove(newest.expect("it has the most lines"));
+            count.waiting -= 1;
+        }
+        self.of.entry(record.script.clone()).or_default().waiting += 1;
+        self.lines.push_back(record);
+    }
+
+    fn take(&mut self) -> Vec<v1::ConsoleRecord> {
+        let mut records: Vec<_> = self.lines.pop_front().into_iter().collect();
+        let script = records.first().map(|line| &line.script).or(self.of.keys().next());
+        let Some(script) = script.cloned() else {
+            return records;
+        };
+        let count = self.of.get_mut(&script).expect("every script is counted");
+        count.waiting -= records.len();
+        let lost = std::mem::take(&mut count.dropped);
+        if count.waiting == 0 {
+            self.of.remove(&script);
+        }
+        if lost > 0 {
+            let text = format!("{lost} console lines were dropped: the node took them too slowly");
+            records.push(v1::ConsoleRecord {
+                script,
+                ..cellobjects_engine_wire::console_record(v1::ConsoleLevel::Warn, &text, 0)
+            });
+        }
+        records
+    }
+}
+
 pub fn forward_console(conn: Conn<EngineSide>, runtime: &tokio::runtime::Handle) {
-    let (lines, mut waiting) = tokio::sync::mpsc::channel::<v1::ConsoleRecord>(CONSOLE_BACKLOG);
-    let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let lost = dropped.clone();
-    cellobjects::js::set_console_sink(Box::new(move |level, text| {
-        let level = match level {
+    let console = Arc::new((Mutex::new(Console::default()), tokio::sync::Notify::new()));
+    let written = console.clone();
+    cellobjects::js::set_console_sink(Box::new(move |line| {
+        let level = match line.level {
             "debug" => v1::ConsoleLevel::Debug,
             "warn" => v1::ConsoleLevel::Warn,
             "error" => v1::ConsoleLevel::Error,
@@ -82,21 +141,22 @@ pub fn forward_console(conn: Conn<EngineSide>, runtime: &tokio::runtime::Handle)
         let at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64);
-        let record = cellobjects_engine_wire::console_record(level, text, at_ms);
-        if lines.try_send(record).is_err() {
-            lost.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        let record = v1::ConsoleRecord {
+            script: line.script.to_string(),
+            loaded_worker: line.loaded_worker.to_string(),
+            ..cellobjects_engine_wire::console_record(level, line.text, at_ms)
+        };
+        written.0.lock().unwrap().push(record);
+        written.1.notify_one();
     }));
     runtime.spawn(async move {
-        while let Some(record) = waiting.recv().await {
-            event(&conn, FromMsg::ConsoleRecord(record), 0).await;
-            let lost = dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
-            if lost > 0 {
-                let text =
-                    format!("{lost} console lines were dropped: the node took them too slowly");
-                let note =
-                    cellobjects_engine_wire::console_record(v1::ConsoleLevel::Warn, &text, 0);
-                event(&conn, FromMsg::ConsoleRecord(note), 0).await;
+        loop {
+            let records = console.0.lock().unwrap().take();
+            if records.is_empty() {
+                console.1.notified().await;
+            }
+            for record in records {
+                event(&conn, FromMsg::ConsoleRecord(record), 0).await;
             }
         }
     });
@@ -135,6 +195,7 @@ fn forward_cpu_limit(conn: Conn<EngineSide>, runtime: &tokio::runtime::Handle) {
             used_ms: hit.used.as_millis() as u64,
             limit_ms: u64::from(hit.limit_ms),
             cell: hit.cell,
+            loaded_worker: hit.loaded_worker,
         });
         let conn = conn.clone();
         runtime.spawn(async move { event(&conn, message, 0).await });
@@ -239,6 +300,8 @@ impl Engine {
             requests.clone(),
             orders.clone(),
         );
+        let stops = cells.clone();
+        cellobjects_engine_wire::conn::set_stop_listener(Box::new(move |owner| stops.stop_comes(owner)));
         let sockets = crate::websockets::Sockets::new(
             runtime.clone(),
             cells.clone(),
@@ -267,6 +330,7 @@ impl Engine {
                 orders: self.orders.clone(),
                 calls,
                 sockets: self.sockets.clone(),
+                cells: self.cells.clone(),
             });
         }
         self.sockets.connected(conn.clone());
@@ -406,8 +470,8 @@ impl Engine {
         responder: Responder<EngineSide>,
         fetch: v1::FetchWorker,
     ) {
-        let worker = match self.resolve(&owner, &fetch) {
-            Ok(worker) => worker,
+        let (worker, generation) = match self.worker(&owner, fetch.generation, &fetch.tenant, &fetch.script) {
+            Ok(found) => found,
             Err(error) => {
                 refuse_body(&conn, &owner, fetch.body.as_ref());
                 return self.answer(responder, fetch_reply(Err(error)));
@@ -440,13 +504,16 @@ impl Engine {
             tracing::info!(target: "cotrace::js", ev = "worker.fetch", req_id, op, caller = cancellation.request_id());
         }
         requests.insert(cancellation.request_id(), caller);
-        let runtime = self.runtime.clone();
         let running = self.running.clone();
         let sockets = self.sockets.clone();
         self.runtime.spawn(async move {
+            let entrypoint = fetch.entrypoint.map(|entrypoint| cellobjects::WorkerFetchEntrypoint {
+                cf: fetch.cf_json,
+                ..called(entrypoint)
+            });
             let answer = cellobjects::asyncrt::select_biased! {
                 "an answer that is ready beats the node giving up on it";
-                answer = run(worker, fetch.head, fetch.entrypoint, body, cancellation.clone()) => answer,
+                answer = run(worker, fetch.head, entrypoint, body, cancellation.clone()) => answer,
                 _ = stopped => Err(error(
                     v1::ErrorKind::Cancelled,
                     "the node stopped waiting for this request",
@@ -474,10 +541,12 @@ impl Engine {
                         socket = Some(own);
                     }
                     let lifetime = cancellation.clone();
-                    respond_then(&conn, owner, &runtime, response, move || {
-                        lifetime.body_delivered()
-                    })
+                    respond_then(response, move || lifetime.body_delivered())
                 }),
+            };
+            let (answer, upload) = match answer {
+                Ok((response, upload)) => (Ok(response), upload),
+                Err(failure) => (Err(failure), None),
             };
             let answer = match (answer, socket) {
                 (Ok(mut response), Some(own)) => {
@@ -513,12 +582,13 @@ impl Engine {
                 cancellation.body_delivered();
             }
             let admitted = !matches!(&answer, Err(failure) if cellobjects_engine_wire::not_admitted(failure.kind()));
-            reply(responder, fetch_reply(answer)).await;
+            reply_with(responder, fetch_reply(answer), upload).await;
             if admitted {
                 cancellation.retired().await;
                 worker_retired(&conn, &sockets, req_id, with_socket).await;
             }
             requests.remove(cancellation.request_id());
+            drop(generation);
         });
     }
 
@@ -537,11 +607,11 @@ impl Engine {
             };
             FromMsg::RpcWorkerReply(v1::RpcWorkerReply { error, result })
         };
-        let worker = match self.worker(&owner, rpc.generation, &rpc.tenant, &rpc.script) {
-            Ok(worker) => worker,
+        let (worker, generation) = match self.worker(&owner, rpc.generation, &rpc.tenant, &rpc.script) {
+            Ok(found) => found,
             Err(error) => return self.answer(responder, reply_with(Err(error))),
         };
-        let entrypoint = rpc.entrypoint.unwrap_or_default();
+        let entrypoint = called(rpc.entrypoint.unwrap_or_default());
         let operation = match rpc.operation.and_then(|operation| {
             Some(match operation.kind? {
                 v1::rpc_operation::Kind::Get(_) => cellobjects::WorkerRpcOperation::Get {
@@ -584,14 +654,12 @@ impl Engine {
         self.runtime.spawn(async move {
             let answer = worker
                 .engine_rpc(
-                    entrypoint.name,
-                    entrypoint.props.to_vec(),
+                    entrypoint,
                     operation,
                     lifetime.clone(),
                 )
                 .await
                 .map_err(|failure| classify(&failure));
-            lifetime.body_delivered();
             running.lock().expect("request lock poisoned").remove(&op);
             let admitted = !matches!(&answer, Err(failure) if cellobjects_engine_wire::not_admitted(failure.kind()));
             reply(responder, reply_with(answer)).await;
@@ -600,6 +668,7 @@ impl Engine {
                 worker_retired(&conn, &sockets, owner.req_id, false).await;
             }
             requests.remove(lifetime.request_id());
+            drop(generation);
         });
     }
 
@@ -617,17 +686,13 @@ impl Engine {
             };
             FromMsg::QueueBatchReply(v1::QueueBatchReply { error, result })
         };
-        let worker = match self.worker(&owner, queued.generation, &queued.tenant, &queued.script) {
-            Ok(worker) => worker,
+        let (worker, generation) = match self.worker(&owner, queued.generation, &queued.tenant, &queued.script) {
+            Ok(found) => found,
             Err(error) => return self.answer(responder, reply_with(Err(error))),
         };
         let batch = queued.batch.unwrap_or_default();
         let metrics = batch.metrics.unwrap_or_default();
-        let configured = self
-            .generations
-            .get(queued.generation)
-            .ok()
-            .and_then(|generation| generation.retry_delay(&queued.script, &batch.queue));
+        let configured = generation.retry_delay(&queued.script, &batch.queue);
         let cut_pause = configured.unwrap_or(0).max(CUT_QUEUE_PAUSE_S);
         let batch = cellobjects::js::QueueBatch {
             queue: batch.queue,
@@ -716,6 +781,7 @@ impl Engine {
                 worker_retired(&conn, &sockets, owner.req_id, false).await;
             }
             requests.remove(lifetime.request_id());
+            drop(generation);
         });
     }
 
@@ -725,46 +791,21 @@ impl Engine {
         generation: u64,
         tenant: &str,
         script: &str,
-    ) -> Result<StatelessRuntime, v1::Error> {
+    ) -> Result<(StatelessRuntime, InUse), v1::Error> {
         if !owner.cell.is_empty() {
             return Err(error(
                 v1::ErrorKind::Unsupported,
                 "a Worker call pinned to a cell is not served yet",
             ));
         }
-        self.generations
-            .get(generation)?
-            .worker(tenant, script)
-            .cloned()
-            .ok_or_else(|| {
-                error(
-                    v1::ErrorKind::NotFound,
-                    &format!("script {script} is not in the generation"),
-                )
-            })
-    }
-
-    fn resolve(
-        &self,
-        owner: &Owner,
-        fetch: &v1::FetchWorker,
-    ) -> Result<StatelessRuntime, v1::Error> {
-        if !owner.cell.is_empty() {
-            return Err(error(
-                v1::ErrorKind::Unsupported,
-                "a Worker fetch pinned to a cell needs Durable Objects",
-            ));
+        let generation = self.generations.get(generation)?;
+        match generation.worker(tenant, script).cloned() {
+            Some(worker) => Ok((worker, generation)),
+            None => Err(error(
+                v1::ErrorKind::NotFound,
+                &format!("script {script} is not in the generation"),
+            )),
         }
-        self.generations
-            .get(fetch.generation)?
-            .worker(&fetch.tenant, &fetch.script)
-            .cloned()
-            .ok_or_else(|| {
-                error(
-                    v1::ErrorKind::NotFound,
-                    &format!("script {} is not in the generation", fetch.script),
-                )
-            })
     }
 
     fn abort(&self, abort: v1::Abort) {
@@ -784,13 +825,17 @@ impl Engine {
             return;
         };
         target.aborted = true;
-        if abort.reason() == v1::AbortReason::Disconnected && !abort.deliver_to_handler {
-            target.cancellation.publish_disconnect();
-            if let Some(stop) = target.stop.take() {
+        let left = abort.reason() == v1::AbortReason::Disconnected && !abort.deliver_to_handler;
+        let stop = if left { target.stop.take() } else { None };
+        let cancellation = target.cancellation.clone();
+        drop(running);
+        if left {
+            cancellation.publish_disconnect();
+            if let Some(stop) = stop {
                 let _ = stop.send(());
             }
         } else {
-            target.cancellation.publish_abort();
+            cancellation.publish_abort();
         }
     }
 
@@ -871,10 +916,23 @@ fn claimed(
     }
 }
 
+fn called(entrypoint: v1::Entrypoint) -> cellobjects::WorkerFetchEntrypoint {
+    let props = if entrypoint.props_json.is_empty() {
+        cellobjects::Props::from(entrypoint.props.to_vec())
+    } else {
+        cellobjects::Props::Json(entrypoint.props_json)
+    };
+    cellobjects::WorkerFetchEntrypoint {
+        name: entrypoint.name,
+        props,
+        cf: String::new(),
+    }
+}
+
 async fn run(
     worker: StatelessRuntime,
     head: Option<v1::HttpRequestHead>,
-    entrypoint: Option<v1::Entrypoint>,
+    entrypoint: Option<cellobjects::WorkerFetchEntrypoint>,
     body: IncomingBody,
     cancellation: Arc<RequestCancellationLifetime>,
 ) -> Result<cellobjects::js::HttpResponse, v1::Error> {
@@ -882,10 +940,6 @@ async fn run(
     let _unclaimed = RequestBodyGuard::of(&body);
     let head = head.unwrap_or_default();
     let headers = header_pairs(head.headers);
-    let entrypoint = entrypoint.map(|entrypoint| cellobjects::WorkerFetchEntrypoint {
-        name: entrypoint.name,
-        props: entrypoint.props.into(),
-    });
     worker
         .fetch_target(
             entrypoint,
@@ -924,6 +978,8 @@ fn header_text(value: &[u8]) -> String {
 fn classify(failure: &anyhow::Error) -> v1::Error {
     let kind = if cellobjects::engine_api::exceeded_cpu_limit(failure) {
         v1::ErrorKind::CpuExceeded
+    } else if cellobjects::engine_api::exceeded_memory_limit(failure) {
+        v1::ErrorKind::MemoryExceeded
     } else {
         match failure.downcast_ref::<AdmitError>() {
             Some(AdmitError::Refused(Refusal::NodeFull)) => v1::ErrorKind::NodeFull,
@@ -936,21 +992,15 @@ fn classify(failure: &anyhow::Error) -> v1::Error {
 }
 
 pub fn respond(
-    conn: &Conn<EngineSide>,
-    owner: Owner,
-    runtime: &tokio::runtime::Handle,
     response: cellobjects::js::HttpResponse,
-) -> Result<v1::HttpResponse, v1::Error> {
-    respond_then(conn, owner, runtime, response, || {})
+) -> Result<(v1::HttpResponse, Option<Upload>), v1::Error> {
+    respond_then(response, || {})
 }
 
 pub fn respond_then(
-    conn: &Conn<EngineSide>,
-    owner: Owner,
-    runtime: &tokio::runtime::Handle,
     response: cellobjects::js::HttpResponse,
     done: impl FnOnce() + Send + 'static,
-) -> Result<v1::HttpResponse, v1::Error> {
+) -> Result<(v1::HttpResponse, Option<Upload>), v1::Error> {
     let websocket = match &response.websocket {
         None => None,
         Some(cellobjects::js::HttpResponseWebSocket::Cell(target)) => Some(crate::websockets::upgrade(target)),
@@ -961,30 +1011,28 @@ pub fn respond_then(
             ))
         }
     };
-    let body = match response.stream {
+    let (body, upload) = match response.stream {
         None if response.body.len() <= INLINE_BODY => {
             done();
-            v1::body::Kind::Inline(response.body.into())
+            (Some(v1::body::Kind::Inline(response.body.into())), None)
         }
         stream => {
             let stream = stream.unwrap_or_else(|| {
                 let body = response.body;
                 Box::pin(futures_util::stream::once(async move { Ok(body) }))
             });
-            let handle = bodies::outgoing_then(conn, owner, runtime, stream, None, done)
-                .map_err(|failure| error(v1::ErrorKind::CapacityExhausted, &failure.to_string()))?;
-            v1::body::Kind::Stream(handle)
+            (None, Some(Upload::Chunks(bodies::watched(stream, done), None)))
         }
     };
     let mut answer = http_response(response.status, response.headers, body);
     answer.websocket = websocket;
-    Ok(answer)
+    Ok((answer, upload))
 }
 
 fn http_response(
     status: u16,
     headers: Vec<(String, String)>,
-    body: v1::body::Kind,
+    body: Option<v1::body::Kind>,
 ) -> v1::HttpResponse {
     v1::HttpResponse {
         head: Some(v1::HttpResponseHead {
@@ -997,7 +1045,7 @@ fn http_response(
                 })
                 .collect(),
         }),
-        body: Some(v1::Body { kind: Some(body) }),
+        body: Some(v1::Body { kind: body }),
         websocket: None,
     }
 }
@@ -1009,3 +1057,4 @@ fn fetch_reply(answer: Result<v1::HttpResponse, v1::Error>) -> FromMsg {
     };
     FromMsg::FetchWorkerReply(v1::FetchWorkerReply { error, response })
 }
+

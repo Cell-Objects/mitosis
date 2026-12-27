@@ -174,7 +174,7 @@ func (e *Engine) unanswered(instance *Instance, m *wire.FromEngine, kind wire.Er
 		level = slog.LevelDebug
 	}
 	e.log.Log(context.Background(), level, "a handler gave no answer to an engine request; the connection answered for it",
-		"event", "engine_request_unanswered", "engine", instance.ID, "request", KindOf(m), "cell", m.GetCell(),
+		"event", "engine_request_unanswered", "engine", instance.ID, "request", KindOf(m), "claimed", m.GetCell(),
 		"req_id", m.GetReqId(), "op", m.GetOp(), "kind", kind.String())
 	if trace.Engine.On() {
 		trace.Engine.Event(context.Background(), "engine.unanswered", slog.String("engine", instance.ID), slog.String("kind", KindOf(m)),
@@ -190,13 +190,6 @@ func valid(envelope []byte) *conn.Refusal {
 	return conn.Invalid(p)
 }
 
-func (e *Engine) addressed(m *wire.FromEngine) *registry.Problem {
-	if cell := m.GetCpuLimitHit().GetCell(); cell != "" && !e.options.Allowed(cell) {
-		return &registry.Problem{Reason: registry.WrongPlace, Field: "cpu_limit_hit.cell"}
-	}
-	return registry.Addressed(m)
-}
-
 func (e *Engine) invalid(instance *Instance, m *wire.FromEngine, why *conn.Refusal) {
 	e.invalidCounts[why.Reason].Add(1)
 	kind := registry.FromEngine[registry.KindOf(m)]
@@ -205,7 +198,7 @@ func (e *Engine) invalid(instance *Instance, m *wire.FromEngine, why *conn.Refus
 		level = slog.LevelError
 	}
 	e.log.Log(context.Background(), level, "an engine message is not valid", "event", "engine_invalid_message", "engine", instance.ID,
-		"message", kind.Name, "reason", why.Reason.String(), "problem", why.Text, "cell", m.GetCell(), "epoch", m.GetEpoch(),
+		"message", kind.Name, "reason", why.Reason.String(), "problem", why.Text, "claimed", m.GetCell(), "epoch", m.GetEpoch(),
 		"req_id", m.GetReqId(), "op", m.GetOp())
 	if trace.Engine.On() {
 		trace.Engine.Event(context.Background(), "engine.invalid_message", slog.String("engine", instance.ID), slog.String("kind", kind.Name),

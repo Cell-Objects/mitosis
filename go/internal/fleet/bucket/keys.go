@@ -89,7 +89,9 @@ func isPlainPath(key string) bool {
 	return true
 }
 
-func BlobPath(prefix, key string) string {
+const maxStored = 1024
+
+func blobPath(prefix, key string) string {
 	var out []string
 	for _, segment := range strings.Split(prefix, "/") {
 		if segment != "" {

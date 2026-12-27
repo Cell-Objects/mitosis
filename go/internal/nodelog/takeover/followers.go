@@ -33,7 +33,7 @@ var (
 )
 
 type Poster interface {
-	PostTo(ctx context.Context, to transport.Target, path string, body []byte, timeout time.Duration) (transport.Answer, error)
+	Post(ctx context.Context, to transport.Target, path string, body []byte, timeout time.Duration) ([]byte, error)
 }
 
 type PeerFollowers struct {
@@ -130,7 +130,7 @@ func (p PeerFollowers) postBounded(ctx context.Context, answerLimit time.Duratio
 		}
 	})
 	defer limit.Stop()
-	answer, err := p.Transport.PostTo(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+	answer, err := p.Transport.Post(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		ConnectStart: func(string, string) { connecting.Store(true) },
 		GotConn: func(httptrace.GotConnInfo) {
 			connected.Store(true)
@@ -139,7 +139,7 @@ func (p PeerFollowers) postBounded(ctx context.Context, answerLimit time.Duratio
 		GotFirstResponseByte: func() { heard.Store(true); limit.Stop() },
 	}), to, path, body, requestLimit)
 	if err == nil {
-		return answer.Body, nil
+		return answer, nil
 	}
 	switch cause := context.Cause(ctx); {
 	case errors.Is(cause, errLate), errors.Is(cause, errNoConnection), errors.Is(cause, errNoAttempt):

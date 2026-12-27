@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use bytes::Bytes;
 use cellobjects::runtime::RequestCancellationLifetime;
 use cellobjects::ws_registry;
 use cellobjects::ws_registry::WorkerWebSocket;
@@ -20,11 +19,11 @@ use cellobjects_engine_wire::conn::Responder;
 use cellobjects_engine_wire::v1;
 use cellobjects_engine_wire::v1::from_engine::Msg as FromMsg;
 
+use super::batches;
 use super::Incoming;
 use super::Refused;
 use super::Sockets;
-use super::INLINE_FRAME;
-use super::OUT_BATCH;
+use crate::bodies;
 use crate::serve;
 
 const CONDEMNED: &str = "the isolate of this Worker was replaced";
@@ -40,11 +39,13 @@ fn max_worker_sockets() -> usize {
     })
 }
 
+type Queued = (FromMsg, u64, Option<bodies::Upload>);
+
 #[derive(Default)]
 pub(super) struct Workers {
     open: Mutex<Open>,
     framed: Mutex<std::collections::HashSet<u64>>,
-    outbox: OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(FromMsg, u64)>>>,
+    outbox: OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Queued>>>,
 }
 
 #[derive(Default)]
@@ -116,19 +117,19 @@ impl Inbound {
 
 impl Workers {
     pub(super) fn connected(&self, runtime: &tokio::runtime::Handle, conn: Conn<EngineSide>) {
-        let (sender, queued) = std::sync::mpsc::channel::<(FromMsg, u64)>();
+        let (sender, queued) = std::sync::mpsc::channel::<Queued>();
         if self.outbox.set(std::sync::Mutex::new(sender)).is_ok() {
             let runtime = runtime.clone();
             let started = std::thread::Builder::new()
                 .name("ws-worker-outbox".to_string())
                 .spawn(move || {
-                    while let Ok((msg, req_id)) = queued.recv() {
+                    while let Ok((msg, req_id, upload)) = queued.recv() {
                         let message = v1::FromEngine {
                             req_id,
                             msg: Some(msg),
                             ..Default::default()
                         };
-                        let _ = runtime.block_on(conn.send(message));
+                        runtime.block_on(bodies::event(&conn, message, upload));
                     }
                 });
             if let Err(failure) = started {
@@ -138,8 +139,12 @@ impl Workers {
     }
 
     fn event(&self, msg: FromMsg, req_id: u64) {
+        self.event_with(msg, req_id, None);
+    }
+
+    fn event_with(&self, msg: FromMsg, req_id: u64, upload: Option<bodies::Upload>) {
         if let Some(outbox) = self.outbox.get() {
-            let _ = outbox.lock().expect("outbox poisoned").send((msg, req_id));
+            let _ = outbox.lock().expect("outbox poisoned").send((msg, req_id, upload));
         }
     }
 }
@@ -393,61 +398,14 @@ impl Sockets {
             .lock()
             .expect("workers poisoned")
             .insert(req_id);
-        let owner = Owner {
-            cell: String::new(),
-            epoch: 0,
-            req_id,
-        };
-        let mut batch = Vec::new();
-        let mut size = 0;
-        let flush = |batch: &mut Vec<v1::WsFrame>| {
-            if batch.is_empty() {
-                return;
-            }
+        for (frames, upload) in batches(frames) {
             let out = v1::WsOut {
-                frames: std::mem::take(batch),
+                frames,
                 ticket: None,
                 facet: None,
             };
-            self.workers.event(FromMsg::WsOut(out), owner.req_id);
-        };
-        for (id, out) in frames {
-            let (kind, length) = match out {
-                WsOut::Text(text) if text.len() > INLINE_FRAME => {
-                    (self.large(&owner, Bytes::from(text), true), 0)
-                }
-                WsOut::Binary(bytes) if bytes.len() > INLINE_FRAME => {
-                    (self.large(&owner, Bytes::from(bytes), false), 0)
-                }
-                WsOut::Text(text) => {
-                    let length = text.len();
-                    (v1::ws_frame::Kind::Text(text), length)
-                }
-                WsOut::Binary(bytes) => {
-                    let length = bytes.len();
-                    (v1::ws_frame::Kind::Binary(bytes.into()), length)
-                }
-                WsOut::Close(code, reason) => {
-                    let length = reason.len();
-                    let close = v1::WsClose {
-                        code: u32::from(code),
-                        reason,
-                    };
-                    (v1::ws_frame::Kind::Close(close), length)
-                }
-            };
-            if size + length > OUT_BATCH {
-                flush(&mut batch);
-                size = 0;
-            }
-            size += length + 64;
-            batch.push(v1::WsFrame {
-                ws_id: id,
-                kind: Some(kind),
-                send_seq: None,
-            });
+            self.workers.event_with(FromMsg::WsOut(out), req_id, upload);
         }
-        flush(&mut batch);
     }
 
     fn worker_taken(&self, id: u64, kind: WsTakenKind) {

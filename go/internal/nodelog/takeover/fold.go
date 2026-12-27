@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/superfly/ltx"
 
+	facetplace "github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/nodelog/recovery"
@@ -25,7 +27,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/trace"
 )
 
-func (r *Recoverer) foldSession(ctx context.Context, held *claim, tails rows, loss *lossPass) (foldStats, error) {
+func (r *Recoverer) foldSession(ctx context.Context, held *claim, epoch uint64, tails rows, loss *lossPass) (foldStats, error) {
 	prefix := "log/" + held.dead + "/bundle/"
 	bundles, err := during(ctx, held, func(ctx context.Context) ([]recovery.Bundle, error) {
 		return r.Bucket.List(ctx, prefix)
@@ -34,13 +36,39 @@ func (r *Recoverer) foldSession(ctx context.Context, held *claim, tails rows, lo
 		return foldStats{}, fmt.Errorf("list retained recovery bundles for %s: %w", held.dead, err)
 	}
 	windows := recovery.GatherWindows(bundles, r.GatherWindow)
+	sizes := map[string]uint64{}
+	for _, one := range bundles {
+		sizes[one.Key] = one.Size
+	}
 	stats := foldStats{bundles: len(bundles), windows: len(windows)}
+	if loss != nil {
+		loss.tails = tails
+	}
 	var progress *recovery.Progress
 	for at, window := range windows {
 		started := r.Clock.Now()
-		gathered, err := r.readBundles(ctx, held, window)
+		gathered, damaged, err := r.readBundles(ctx, held, window, sizes)
 		if err != nil {
 			return stats, err
+		}
+		for _, one := range damaged {
+			before, err := r.onRecord(ctx, held, besideBundle(held.dead, one.key)+".loss.json")
+			if err != nil {
+				return stats, err
+			}
+			if _, err := during(ctx, held, func(ctx context.Context) (struct{}, error) {
+				return struct{}{}, r.declareDamagedBundle(ctx, held.dead, one)
+			}); err != nil {
+				return stats, err
+			}
+			if loss == nil {
+				loss = newLossPass(held.dead, epoch)
+				loss.tails = tails
+			}
+			loss.note, loss.damaged = noteOfDamage, append(loss.damaged, one.key)
+			loss.again = loss.again || before
+			clear(loss.kept)
+			stats.damaged++
 		}
 		if at == len(windows)-1 {
 			maps.Copy(gathered, tails)
@@ -65,47 +93,106 @@ func (r *Recoverer) foldSession(ctx context.Context, held *claim, tails rows, lo
 			return stats, err
 		}
 	}
+	if loss != nil {
+		stats.dropped = len(loss.dropped) + len(loss.refused)
+	}
 	return stats, r.recordDropped(ctx, loss)
 }
 
-func (r *Recoverer) readBundles(ctx context.Context, held *claim, keys []string) (rows, error) {
+var errCutShort = errors.New("the answer is not the whole object")
+
+func (r *Recoverer) readBundles(ctx context.Context, held *claim, keys []string, sizes map[string]uint64) (rows, []damagedBundle, error) {
 	gathered := rows{}
-	type object struct {
-		key  string
-		body []byte
+	var damaged []damagedBundle
+	read := func(ctx context.Context, key string) (opened, error) {
+		body, found, err := outcome.Get(r.Bucket.Get(ctx, key))
+		if err != nil {
+			return opened{}, fmt.Errorf("read retained recovery bundle %s: %w", key, err)
+		}
+		if !found {
+			return opened{}, fmt.Errorf("listed recovery bundle %s disappeared", key)
+		}
+		if want := sizes[key]; uint64(len(body)) != want {
+			return opened{}, fmt.Errorf("read retained recovery bundle %s: %w: it has %d bytes, and the bundle %d", key, errCutShort, len(body), want)
+		}
+		return open(key, body), nil
 	}
 	err := unordered(ctx, held, uploadConcurrency, keys,
-		func(ctx context.Context, key string) (object, error) {
-			body, found, err := outcome.Get(r.Bucket.Get(ctx, key))
-			if err != nil {
-				return object{}, fmt.Errorf("read retained recovery bundle %s: %w", key, err)
+		func(ctx context.Context, key string) (opened, error) {
+			got, err := read(ctx, key)
+			if err == nil && got.reason != nil || errors.Is(err, errCutShort) {
+				got, err = read(ctx, key)
 			}
-			if !found {
-				return object{}, fmt.Errorf("listed recovery bundle %s disappeared", key)
+			if err == nil && errors.Is(got.reason, bundle.ErrOtherVersion) {
+				err = fmt.Errorf("decode retained recovery bundle %s, which a build with another version of the format wrote: %w", key, got.reason)
 			}
-			return object{key, body}, nil
+			return got, err
 		},
-		func(got object, err error) error {
+		func(got opened, err error) error {
 			if err := cmp.Or(held.beat(ctx), err); err != nil {
 				return err
 			}
-			located, err := bundle.DecodeRows(got.body)
-			if err != nil {
-				return fmt.Errorf("decode retained recovery bundle %s: %w", got.key, err)
-			}
-			for _, row := range located {
-				data, err := bundle.Slice(got.body, row)
-				if err != nil {
-					return fmt.Errorf("read a row from recovery bundle %s: %w", got.key, err)
-				}
-				key := rowKey{row.Cell, row.CellEpoch, row.TXID}
+			for key, data := range got.rows {
 				if _, ok := gathered[key]; !ok {
 					gathered[key] = data
 				}
 			}
+			if got.reason != nil {
+				damaged = append(damaged, got.damagedBundle)
+			}
 			return nil
 		})
-	return gathered, err
+	slices.SortFunc(damaged, func(a, b damagedBundle) int { return cmp.Compare(a.key, b.key) })
+	return gathered, damaged, err
+}
+
+func rowOf(body []byte, row bundle.Row) ([]byte, error) {
+	data, err := sliceRow(body, row)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) >= 4 && string(data[:3]) == ltx.Magic[:3] && '0' <= data[3] && data[3] <= '9' && data[3] != ltx.Magic[3] {
+		return nil, fmt.Errorf("save %d of %s e%d: %w", row.TXID, row.Cell, row.CellEpoch, bundle.ErrOtherVersion)
+	}
+	header, err := ltxfmt.Verify(data)
+	if err != nil {
+		return nil, fmt.Errorf("save %d of %s e%d: %w", row.TXID, row.Cell, row.CellEpoch, err)
+	}
+	if uint64(header.MinTXID) != row.TXID || uint64(header.MaxTXID) != row.TXID {
+		return nil, fmt.Errorf("save %d of %s e%d says that it is save %d", row.TXID, row.Cell, row.CellEpoch, header.MaxTXID)
+	}
+	return data, nil
+}
+
+type opened struct {
+	rows rows
+	damagedBundle
+}
+
+func open(key string, body []byte) opened {
+	got := opened{rows: rows{}, damagedBundle: damagedBundle{key: key, body: body}}
+	located, err := bundle.DecodeRows(body)
+	if err != nil {
+		got.reason = err
+		return got
+	}
+	got.reason = bundle.NamesAll(body, located)
+	for _, row := range located {
+		data, err := rowOf(body, row)
+		if errors.Is(err, bundle.ErrOtherVersion) {
+			got.reason = err
+			return got
+		}
+		if err != nil {
+			got.reason, got.lost = err, append(got.lost, row)
+			continue
+		}
+		key := rowKey{row.Cell, row.CellEpoch, row.TXID}
+		if _, ok := got.rows[key]; !ok {
+			got.rows[key] = data
+		}
+	}
+	return got
 }
 
 type txRow struct {
@@ -114,9 +201,10 @@ type txRow struct {
 }
 
 type cellRows struct {
-	cell  string
-	epoch uint64
-	rows  []txRow
+	cell    string
+	epoch   uint64
+	rows    []txRow
+	covered bool
 }
 
 func byCell(gathered rows) []cellRows {
@@ -141,6 +229,11 @@ func (c *cellRows) dropThrough(txid uint64) {
 
 func (r *Recoverer) upload(ctx context.Context, held *claim, progress *recovery.Progress, gathered rows, loss *lossPass) (int, error) {
 	cells := byCell(gathered)
+	if loss != nil && loss.again {
+		if err := r.keepAfterLog(ctx, held, loss, cells); err != nil {
+			return 0, err
+		}
+	}
 	if progress != nil {
 		for at := range cells {
 			if through, known := progress.Through(cells[at].cell, cells[at].epoch); known {
@@ -155,33 +248,52 @@ func (r *Recoverer) upload(ctx context.Context, held *claim, progress *recovery.
 			return 0, err
 		}
 	}
+	if loss != nil {
+		if err := r.keepAfterLog(ctx, held, loss, cells); err != nil {
+			return 0, err
+		}
+	}
 	type done struct {
 		recovery.CoveredCell
 		rows int
 	}
 	count := 0
-	err := unordered(ctx, held, uploadConcurrency, cells,
-		func(ctx context.Context, cell cellRows) (done, error) {
-			through := cell.rows[len(cell.rows)-1].txid
-			cell.dropThrough(r.Cells.CoveredTxid(ctx, cell.cell, cell.epoch, through))
-			if err := r.uploadCell(ctx, cell); err != nil {
-				return done{}, err
-			}
-			testhooks.Pause("recover.uploading", cell.cell, func() string { return fmt.Sprintf("epoch=%d", cell.epoch) })
-			return done{recovery.CoveredCell{Cell: cell.cell, Epoch: cell.epoch, Through: through}, len(cell.rows)}, nil
-		},
-		func(cell done, err error) error {
-			if err != nil {
-				return err
-			}
-			count += cell.rows
-			if progress == nil {
-				return nil
-			}
-			r.completed(ctx, held, progress, cell.CoveredCell)
-			return held.beat(ctx)
+	work := func(ctx context.Context, cell cellRows) (done, error) {
+		through := cell.rows[len(cell.rows)-1].txid
+		cell.dropThrough(r.Cells.CoveredTxid(ctx, cell.cell, cell.epoch, through))
+		if err := r.uploadCell(ctx, cell); err != nil {
+			return done{}, err
+		}
+		testhooks.Pause("recover.uploading", cell.cell, func() string { return fmt.Sprintf("epoch=%d", cell.epoch) })
+		return done{recovery.CoveredCell{Cell: cell.cell, Epoch: cell.epoch, Through: through}, len(cell.rows)}, nil
+	}
+	each := func(cell done, err error) error {
+		if err != nil {
+			return err
+		}
+		count += cell.rows
+		if progress == nil {
+			return nil
+		}
+		r.completed(ctx, held, progress, cell.CoveredCell)
+		return held.beat(ctx)
+	}
+	slices.SortStableFunc(cells, func(a, b cellRows) int {
+		return cmp.Compare(facetplace.Depth(a.cell), facetplace.Depth(b.cell))
+	})
+	for len(cells) > 0 {
+		end := slices.IndexFunc(cells, func(cell cellRows) bool {
+			return facetplace.Depth(cell.cell) != facetplace.Depth(cells[0].cell)
 		})
-	return count, err
+		if end < 0 {
+			end = len(cells)
+		}
+		if err := unordered(ctx, held, uploadConcurrency, cells[:end], work, each); err != nil {
+			return count, err
+		}
+		cells = cells[end:]
+	}
+	return count, nil
 }
 
 func (r *Recoverer) uploadCell(ctx context.Context, cell cellRows) error {
@@ -236,7 +348,14 @@ func (r *Recoverer) mergeRows(chain []txRow) ([]byte, bool) {
 	return merged.Bytes(), true
 }
 
-func (r *Recoverer) FoldCell(ctx context.Context, cell string) (err error) {
+func (r *Recoverer) FoldCells(ctx context.Context, cells []string) (err error) {
+	if len(cells) == 0 {
+		return nil
+	}
+	wanted, cell := setOf(cells), cells[0]
+	if len(cells) > 1 {
+		cell = fmt.Sprintf("%s and %d more", cell, len(cells)-1)
+	}
 	ctx, sp := span(ctx, "nodelog.takeover.fold_cell", trace.Cell(cell), slog.String("session", r.Session))
 	defer func() { sp.End(trace.Err(err)) }()
 	current, found, err := outcome.Get(r.Records.Read(ctx, r.Session))
@@ -253,7 +372,7 @@ func (r *Recoverer) FoldCell(ctx context.Context, cell string) (err error) {
 		proven = proven || whole
 		for _, entry := range entries {
 			key := rowKey{entry.Cell, entry.CellEpoch, entry.Txid}
-			if _, ok := gathered[key]; !ok && entry.Cell == cell {
+			if _, ok := gathered[key]; !ok && wanted.has(entry.Cell) {
 				gathered[key] = entry.Bytes
 			}
 		}
@@ -264,8 +383,8 @@ func (r *Recoverer) FoldCell(ctx context.Context, cell string) (err error) {
 	if current.mayHaveFleetAcks() && !proven {
 		return fmt.Errorf("fold session %s has no complete follower tail for %s", r.Session, cell)
 	}
-	testhooks.Pause("fold.tails_read", cell, func() string { return fmt.Sprintf("session=%s rows=%d", r.Session, len(gathered)) })
-	uncovered, err := r.uncoveredRows(ctx, cell)
+	testhooks.Pause("fold.tails_read", cells[0], func() string { return fmt.Sprintf("session=%s rows=%d", r.Session, len(gathered)) })
+	uncovered, err := r.uncoveredRows(ctx, wanted)
 	if err != nil {
 		return err
 	}
@@ -281,6 +400,38 @@ func (r *Recoverer) FoldCell(ctx context.Context, cell string) (err error) {
 	return nil
 }
 
+type cellSet map[string]bool
+
+func setOf(cells []string) cellSet {
+	set := make(cellSet, len(cells))
+	for _, cell := range cells {
+		set[cell] = true
+	}
+	return set
+}
+
+func (s cellSet) has(cell string) bool { return s == nil || s[cell] }
+
+func (r *Recoverer) readTail(ctx context.Context, to transport.Target, dead string) (wire.TailResp, error) {
+	tail, err := r.Followers.Tail(ctx, to, wire.TailReq{Leader: dead})
+	if err != nil {
+		return tail, err
+	}
+	for _, entry := range tail.Entries {
+		if err := facetplace.Check(entry.Cell); err != nil {
+			return wire.TailResp{}, fmt.Errorf("entry %d of a follower's tail: %w", entry.Seq, err)
+		}
+	}
+	return tail, nil
+}
+
+func sliceRow(body []byte, row bundle.Row) ([]byte, error) {
+	if err := facetplace.Check(row.Cell); err != nil {
+		return nil, err
+	}
+	return bundle.Slice(body, row)
+}
+
 func (r *Recoverer) liveTail(ctx context.Context, member string, want place.ID, epoch uint64, cell string) (entries []wire.Entry, whole bool) {
 	log := r.Log.With("cell", cell, "member", member)
 	lease, found, err := outcome.Get(r.Members.ReadNodeLease(ctx, member))
@@ -288,7 +439,7 @@ func (r *Recoverer) liveTail(ctx context.Context, member string, want place.ID, 
 		log.Warn("live-session fold could not find a member's lease", logline.Error(err))
 		return nil, false
 	}
-	tail, err := r.Followers.Tail(ctx, transport.Target{Node: member, Addr: lease.Addr, Place: want}, wire.TailReq{Leader: r.Session})
+	tail, err := r.readTail(ctx, transport.Target{Node: member, Addr: lease.Addr, Place: want}, r.Session)
 	if err != nil {
 		log.Warn("live-session fold could not read a follower tail", logline.Error(err))
 		return nil, false

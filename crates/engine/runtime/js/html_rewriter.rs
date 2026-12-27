@@ -62,8 +62,8 @@ struct Rewriter {
     output: Arc<Mutex<VecDeque<u8>>>,
 }
 
-fn registry() -> &'static Mutex<HashMap<u64, Rewriter>> {
-    static REWRITERS: OnceLock<Mutex<HashMap<u64, Rewriter>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<Handle, Rewriter>> { // SHIELD
+    static REWRITERS: OnceLock<Mutex<HashMap<Handle, Rewriter>>> = OnceLock::new(); // SHIELD
     REWRITERS.get_or_init(Default::default)
 }
 
@@ -139,7 +139,7 @@ impl Dialogue {
                 .recv()
                 .map_err(|_| "rewriter cancelled")?;
             let cmd: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+                from_js::text(&raw).map_err(|error| error.to_string())?; // SHIELD
             if cmd["op"] == "done" {
                 return Ok(cmd);
             }
@@ -513,7 +513,7 @@ pub(super) fn op_hr_create(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let raw = args.get(0).to_rust_string_lossy(scope);
-    let config: RewriterConfig = match serde_json::from_str(&raw) {
+    let config: RewriterConfig = match from_js::text(&raw) { // SHIELD
         Ok(config) => config,
         Err(error) => return loader_throw(scope, &format!("HTMLRewriter config: {error}")),
     };
@@ -571,9 +571,10 @@ pub(super) fn op_hr_create(
     } // SHIELD
 
     let id = next_id();
-    current_context().rewriters.lock().unwrap().push(id);
+    let rewriter = Handle::new(isolate_holder(scope), id); // SHIELD
+    event_context(scope).rewriters.lock().unwrap().push(rewriter); // SHIELD
     registry().lock().unwrap().insert(
-        id,
+        rewriter,
         Rewriter {
             input_tx,
             cmd_tx,
@@ -590,7 +591,7 @@ pub(super) fn op_hr_write(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let id = isolate_handle(scope, args.get(0)); // SHIELD
     let Some(bytes) = view_bytes(args.get(1)) else {
         return;
     };
@@ -604,7 +605,7 @@ pub(super) fn op_hr_end(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let id = isolate_handle(scope, args.get(0)); // SHIELD
     if let Some(rewriter) = registry().lock().unwrap().get(&id) {
         let _ = rewriter.input_tx.send(Input::End);
     }
@@ -613,11 +614,11 @@ pub(super) fn op_hr_end(
 pub(super) fn op_hr_cmd(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let id = isolate_handle(scope, args.get(0)); // SHIELD
     let cmd = args.get(1).to_rust_string_lossy(scope);
-    let expects_reply = serde_json::from_str::<serde_json::Value>(&cmd)
+    let expects_reply = from_js::text::<serde_json::Value>(&cmd) // SHIELD
         .map(|value| value["op"] != "done" && value["op"] != "abort")
         .unwrap_or(true);
     let receiver = {
@@ -638,10 +639,7 @@ pub(super) fn op_hr_cmd(
         .unwrap()
         .recv_timeout(Duration::from_secs(10));
     match reply {
-        Ok(reply) => {
-            let value = v8::String::new(scope, &reply).unwrap();
-            rv.set(value.into());
-        }
+        Ok(reply) => v8_strings::answer(scope, rv, &reply), // SHIELD
         Err(_) => loader_throw(scope, "HTMLRewriter command timed out"),
     }
 }
@@ -651,7 +649,7 @@ pub(super) fn op_hr_event(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let id = isolate_handle(scope, args.get(0)); // SHIELD
     let receiver = registry()
         .lock()
         .unwrap()
@@ -675,7 +673,7 @@ pub(super) fn op_hr_take(
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let id = isolate_handle(scope, args.get(0)); // SHIELD
     let bytes = registry()
         .lock()
         .unwrap()
@@ -688,7 +686,7 @@ pub(super) fn op_hr_take(
     webcrypto_return_bytes(scope, rv, &bytes);
 }
 
-pub(super) fn free(id: u64) {
+pub(super) fn free(id: Handle) { // SHIELD
     registry().lock().unwrap().remove(&id);
 }
 
@@ -697,6 +695,6 @@ pub(super) fn op_hr_free(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    free(id);
-}
+    let id = isolate_handle(scope, args.get(0)); // SHIELD
+    free(id); // SHIELD
+} // SHIELD

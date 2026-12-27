@@ -1,3 +1,4 @@
+use cellobjects::host_channels::AskedSave;
 use cellobjects::host_channels::GateReq;
 use cellobjects::host_channels::Withdrawal;
 use cellobjects_engine_logic::Channel;
@@ -55,9 +56,6 @@ pub async fn hold(bridge: Bridge, request: GateReq) {
             cell = %scope,
             "refused an effect that no running request of its cell raised"
         );
-        if let (Some(position), Some(epoch)) = (ticket.position, ticket.epoch) {
-            cellobjects::host_channels::report_save(&scope, epoch, position);
-        }
         let _ = reply.send(Err(RequestError::RuntimeFailed));
         return;
     };
@@ -71,7 +69,7 @@ pub async fn hold(bridge: Bridge, request: GateReq) {
                 id: lane.next_ticket(),
                 channel: channel(ticket.channel) as i32,
                 positions: Some(v1::GatePositions {
-                    write: ticket.position,
+                    write: ticket.save.as_ref().map(AskedSave::position),
                     observed: ticket.observed,
                 }),
                 sampled_epoch: ticket.epoch,
@@ -112,6 +110,10 @@ pub async fn hold(bridge: Bridge, request: GateReq) {
             }
         }
     };
+    let is_judged = !withdrawn && !matches!(verdict, Err(RequestError::RuntimeFailed));
+    if let Some(save) = ticket.save.filter(|_| is_judged || verdict.is_ok()) {
+        save.told();
+    }
     drop(working);
     let _ = reply.send(verdict);
 }

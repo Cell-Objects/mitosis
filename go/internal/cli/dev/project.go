@@ -2,6 +2,7 @@ package devcmd
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/cli/common"
 	"github.com/Cell-Objects/mitosis-go/go/internal/core/option"
@@ -11,7 +12,7 @@ import (
 
 type Project interface {
 	ResolveConfig(given *string) (string, error)
-	Deploy(ctx context.Context, store *bucket.Store, config string, report bool) error
+	Deploy(ctx context.Context, store *bucket.Store, configs []string, report bool) error
 }
 
 type deployProject struct {
@@ -27,21 +28,33 @@ func (p deployProject) ResolveConfig(given *string) (string, error) {
 	return deploy.ResolveConfig(given)
 }
 
-func (p deployProject) Deploy(ctx context.Context, store *bucket.Store, config string, report bool) error {
+func (p deployProject) Deploy(ctx context.Context, store *bucket.Store, configs []string, report bool) error {
+	var all []*deploy.Built
+	for _, config := range configs {
+		built, err := p.build(ctx, config)
+		if err != nil && len(configs) > 1 {
+			err = fmt.Errorf("%s: %w", config, err)
+		}
+		if err != nil {
+			return err
+		}
+		if report {
+			built.Report(p.env.Stderr, common.Version)
+		}
+		all = append(all, built)
+	}
+	_, err := p.deployer.PublishWhole(ctx, common.DeployBucket{Store: store}, all)
+	return err
+}
+
+func (p deployProject) build(ctx context.Context, config string) (*deploy.Built, error) {
 	vars, err := deploy.ReadDevVars(config)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	built, err := p.deployer.Build(ctx, deploy.Options{
+	return p.deployer.Build(ctx, deploy.Options{
 		Config:      option.Some(config),
 		Vars:        vars,
 		LocalImages: true,
 	})
-	if err != nil {
-		return err
-	}
-	if report {
-		built.Report(p.env.Stderr, common.Version)
-	}
-	return p.deployer.Publish(ctx, common.DeployBucket{Store: store}, built)
 }

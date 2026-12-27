@@ -11,10 +11,12 @@ const (
 	entriesTable  = "_cf_KV"
 	alarmTable    = "_cf_ALARM"
 	metadataTable = "_cf_METADATA"
+	facetTable    = "_cf_FACET"
+	oldFacetTable = "_cf_FACETS"
 )
 
 var hidden = map[string]bool{
-	alarmTable: true, metadataTable: true, "_cf_FACETS": true, "_litestream_seq": true, "_litestream_lock": true,
+	alarmTable: true, metadataTable: true, facetTable: true, oldFacetTable: true, "_litestream_seq": true, "_litestream_lock": true,
 }
 
 type TableKind string
@@ -36,25 +38,22 @@ type table struct {
 }
 
 func (d *database) tables(ctx context.Context) (tables []table, cut bool, err error) {
-	rows, err := d.conn.QueryContext(ctx, `SELECT CAST(name AS TEXT), type, wr FROM pragma_table_list WHERE schema = 'main' AND type <> 'shadow'`)
-	if err != nil {
-		return nil, false, err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
+	err = d.pragma(ctx, "table_list", "", func(scan func(...any) error) error {
 		var t table
-		if err := rows.Scan(&t.name, &t.kind, &t.noRowid); err != nil {
-			return nil, false, err
+		var skip any
+		if err := scan(&skip, &t.name, &t.kind, &skip, &t.noRowid, &skip); err != nil {
+			return err
 		}
 		switch {
-		case strings.HasPrefix(t.name, "sqlite_"):
+		case t.kind == "shadow", strings.HasPrefix(t.name, "sqlite_"):
 		case len(t.name) > d.limits.Name:
 			cut = true
 		default:
 			tables = append(tables, t)
 		}
-	}
-	return tables, cut, rows.Err()
+		return nil
+	})
+	return tables, cut, err
 }
 
 func shownTables(all []table, entries bool, most int) (shown []Table, cut bool) {

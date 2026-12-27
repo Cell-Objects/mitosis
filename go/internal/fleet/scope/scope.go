@@ -5,9 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"strconv"
-
-	"github.com/Cell-Objects/mitosis-go/go/internal/services/kv"
-	"github.com/Cell-Objects/mitosis-go/go/internal/services/queue"
 )
 
 const (
@@ -53,31 +50,10 @@ func sign(key, input []byte) []byte {
 }
 
 func NamespaceKey(script, class string) string {
-	switch class {
-	case D1Class:
-		return d1NamespaceKey
-	case kv.ReservedClass:
-		return kvNamespaceKey
-	case queue.ReservedClass:
-		return queueNamespaceKey
+	if key := runtimeClasses[RuntimeClassOf(class)].namespace; key != "" {
+		return key
 	}
 	return "cells:v1:" + strconv.Itoa(len(script)) + ":" + script + ":" + class
-}
-
-func AppNamespaceKey(app, class string) string {
-	return "cells:v1:" + strconv.Itoa(len(app)) + ":" + app + ":" + class
-}
-
-func D1Cell(databaseIdentity string) string {
-	return D1Class + ":" + ObjectIDForName(d1NamespaceKey, databaseIdentity).String()
-}
-
-func KVCell(namespaceID string, shard uint32) string {
-	return kv.ReservedClass + ":" + ObjectIDForName(kvNamespaceKey, kv.CellName(namespaceID, shard)).String()
-}
-
-func QueueCell(queueName string) string {
-	return queue.ReservedClass + ":" + ObjectIDForName(queueNamespaceKey, queue.CellName(queueName)).String()
 }
 
 func WorkflowCell(script, workflow, instance string) string {

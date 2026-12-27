@@ -51,11 +51,6 @@ func NotMe(err error) (by peerauth.NotMe, ok bool) {
 	return by, ok
 }
 
-const (
-	answerExcerpt     = 512
-	answerExcerptWait = 2 * time.Second
-)
-
 func (e *StatusError) Error() string {
 	return fmt.Sprintf("%s: peer answered %s", e.Detail, statusText(e.Status))
 }
@@ -66,6 +61,12 @@ type AnsweredError struct {
 
 func (e *AnsweredError) Error() string { return e.Err.Error() }
 func (e *AnsweredError) Unwrap() error { return e.Err }
+
+var ErrUnsigned = errors.New("the answer is not signed by the node that was asked")
+
+func unsigned(to Target) error {
+	return &AnsweredError{Err: fmt.Errorf("%w: %s at %s", ErrUnsigned, to.Node, to.Addr)}
+}
 
 type VersionError struct {
 	Version string
@@ -94,6 +95,9 @@ func statusText(status int) string {
 }
 
 func incapable(err error) bool {
+	if errors.Is(err, ErrUnsigned) {
+		return true
+	}
 	var status *StatusError
 	if !errors.As(err, &status) {
 		return false

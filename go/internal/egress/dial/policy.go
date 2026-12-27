@@ -3,6 +3,7 @@ package dial
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -12,6 +13,7 @@ type Target struct {
 	Port         uint16
 	Redirect     bool
 	Channel      Channel
+	behind       func(netip.AddrPort) bool
 	Scheme, From string
 }
 
@@ -23,8 +25,6 @@ const (
 	WebSocket Channel = "websocket"
 	R2Open    Channel = "r2-open"
 )
-
-func (c Channel) socket() bool { return c == Connect || c == WebSocket }
 
 type Policy interface {
 	AllowHost(t Target) error
@@ -38,12 +38,32 @@ type Denied struct {
 	Why    string
 }
 
+func (d *Denied) Internal() bool { return d.Why == internalListener }
+
 func (d *Denied) Error() string {
+	if d.Internal() {
+		return d.Why
+	}
 	host := d.Target.Host
 	if addr, err := netip.ParseAddr(host); err == nil {
 		host = addr.String()
 	}
-	return fmt.Sprintf("egress policy refused %s: %s; CELLOBJECTS_EGRESS=public", host, d.Why)
+	text := fmt.Sprintf("egress policy refused %s: %s; %s=public", host, d.Why, ModeVar)
+	if d.entry() != "" {
+		text += ", and " + AllowVar + " does not name it"
+	}
+	return text
+}
+
+func (d *Denied) entry() string {
+	if d.Internal() || d.Target.Redirect || d.Why == metadata || d.Addr.Addr().Zone() != "" {
+		return ""
+	}
+	at := endpoint(d.Target)
+	if e, err := parseEntry(at.String()); err != nil || e.Endpoint != at {
+		return ""
+	}
+	return at.String()
 }
 
 type Open struct{}
@@ -55,7 +75,6 @@ func (Open) AllowsProxy() bool                      { return true }
 type Public struct {
 	AllowHosts, DenyHosts []string
 	DenyPorts             []uint16
-	DenyAddrs             []netip.Prefix
 	Allow                 []netip.Prefix
 	AllowEndpoints        []Endpoint
 	Entries               []Entry
@@ -64,11 +83,6 @@ type Public struct {
 type Endpoint struct {
 	Host string
 	Port uint16
-}
-
-func (e Endpoint) isAddr() bool {
-	_, err := netip.ParseAddr(e.Host)
-	return err == nil
 }
 
 func (e Endpoint) String() string {
@@ -89,23 +103,11 @@ func endpoint(t Target) Endpoint {
 }
 
 func (p *Public) listed(t Target) bool {
-	if len(p.AllowEndpoints) == 0 {
-		return false
-	}
-	at := endpoint(t)
-	for _, e := range p.AllowEndpoints {
-		if e == at && (t.Channel.socket() || e.isAddr()) {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.AllowEndpoints, endpoint(t))
 }
 
 func (p *Public) AllowHost(t Target) error {
-	if p.listed(t) {
-		if t.Redirect {
-			return &Denied{Target: t, Why: "a redirect may not lead to an allow-listed host:port"}
-		}
+	if p.listed(t) && !t.Redirect {
 		return nil
 	}
 	host := strings.ToLower(strings.TrimSuffix(t.Host, "."))
@@ -161,13 +163,14 @@ const metadata = "the cloud metadata address is blocked"
 
 var (
 	closedV4 = ranges(
-		"169.254.169.254/32", metadata,
+		"169.254.0.0/16", metadata,
 		"168.63.129.16/32", metadata,
+		"100.100.100.200/32", metadata,
+		"192.0.0.192/32", metadata,
 		"0.0.0.0/8", "unspecified",
 		"10.0.0.0/8", "private",
 		"100.64.0.0/10", "carrier-grade NAT",
 		"127.0.0.0/8", "loopback",
-		"169.254.0.0/16", "link-local",
 		"172.16.0.0/12", "private",
 		"192.0.0.0/24", "IETF protocol-assignment",
 		"192.0.2.0/24", "documentation",
@@ -189,8 +192,10 @@ var (
 		"::1/128", "loopback",
 		"::/128", "unspecified",
 		"ff00::/8", "multicast",
+		"fd00:ec2::254/128", metadata,
+		"fd20:ce::254/128", metadata,
 		"fc00::/7", "IPv6 unique-local",
-		"fe80::/10", "link-local",
+		"fe80::/10", metadata,
 		"fec0::/10", "IPv6 site-local",
 		"64:ff9b:1::/48", "NAT64 local-use",
 		"100::/63", "IPv6 discard-only",
@@ -263,12 +268,15 @@ func closedWhy(addr netip.Addr, form string) string {
 func (p *Public) AllowAddr(t Target, ap netip.AddrPort) error {
 	addr := ap.Addr()
 	deny := func(why string) error {
+		if t.Redirect && p.listed(t) {
+			why = "a redirect may not lead to an allow-listed host:port"
+		}
 		return &Denied{Target: t, Addr: ap, Why: why}
 	}
 	if !addr.IsValid() || addr.Zone() != "" {
 		return deny("addresses with a zone are blocked")
 	}
-	if !t.Redirect && p.listed(t) {
+	if p.listed(t) && !t.Redirect {
 		return nil
 	}
 	for _, prefix := range p.Allow {
@@ -277,13 +285,11 @@ func (p *Public) AllowAddr(t Target, ap netip.AddrPort) error {
 		}
 	}
 	addr, form := carried(addr)
-	for _, prefix := range p.DenyAddrs {
-		if prefix.Contains(addr) {
-			return deny("the address is blocked")
-		}
-	}
 	if why := closedWhy(addr, form); why != "" {
 		return deny(why)
+	}
+	if t.behind != nil && t.behind(netip.AddrPortFrom(addr, ap.Port())) {
+		return deny("an address of this machine is open for its websites only")
 	}
 	return nil
 }

@@ -18,6 +18,7 @@ var streamFields = map[protoreflect.FullName]bool{
 	"cellobjects.engine.v1.RpcData.v8_stream":            true,
 	"cellobjects.engine.v1.TcpConnect.write_stream":      true,
 	"cellobjects.engine.v1.TcpReply.read_stream":         true,
+	"cellobjects.engine.v1.TcpStartTls.write_stream":     true,
 	"cellobjects.engine.v1.Worker.src_stream":            true,
 	"cellobjects.engine.v1.WsStream.stream":              true,
 }

@@ -111,6 +111,7 @@ pub async fn dispatch(bridge: Bridge, request: QueueDispatchReq) {
             &bridge.conn,
             caller.lane.clone(),
             message,
+            None,
             std::future::pending(),
         )
         .await

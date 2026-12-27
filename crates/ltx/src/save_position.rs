@@ -27,10 +27,6 @@ impl SavePosition { // SHIELD
         self.asked.set(self.written.get()); // SHIELD
     } // SHIELD
 
-    pub fn proof_dropped(&self) { // SHIELD
-        self.asked.set(0); // SHIELD
-    } // SHIELD
-
     pub fn unasked(&self, connection: &Connection) -> Option<u64> { // SHIELD
         self.look(connection); // SHIELD
         if self.written.get() <= self.asked.get() { // SHIELD

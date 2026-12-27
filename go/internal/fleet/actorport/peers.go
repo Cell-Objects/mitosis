@@ -1,11 +1,10 @@
 package actorport
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 
@@ -19,14 +18,8 @@ import (
 
 const maxHandoffAnswer = 64 << 10
 
-type Signer interface {
-	SignedHeaders(method, pathAndQuery string, body []byte, target string) (http.Header, error)
-}
-
 type Peers struct {
-	Signer    Signer                 `required:"signs the offer for the node it is meant for"`
-	HTTP      *http.Client           `required:"sends the offer"`
-	Authorize func(http.Header) bool `required:"adds the operator token, when the fleet has one"`
+	Ask peerauth.Asker
 }
 
 var _ actor.Peers = Peers{}
@@ -36,48 +29,28 @@ func (p Peers) Handoff(ctx context.Context, target core.AdoptedCell, request act
 	if err != nil {
 		return nil, err
 	}
-	header, err := p.Signer.SignedHeaders(http.MethodPost, protocol.HandoffPath, body, target.Node)
-	if err != nil {
-		return nil, err
-	}
-	if p.Authorize != nil {
-		p.Authorize(header)
-	}
-	header.Set("Content-Type", "application/json")
-	sent, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+target.Addr+protocol.HandoffPath, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	sent.Header = header
-	answer, err := p.HTTP.Do(sent)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = answer.Body.Close() }()
-	text, err := io.ReadAll(io.LimitReader(answer.Body, maxHandoffAnswer))
-	if err != nil {
-		return nil, err
-	}
-	if err := peerauth.ValidateResponse(answer.Header); err != nil {
+	refused := func(why string, status int, err error) (actor.HandoffAttempt, error) {
 		if trace.Fleet.On() {
 			trace.Fleet.Event(ctx, "fleet.actorport.handoff.answer", trace.Peer(target.Node), trace.Cell(request.Cell),
-				trace.Outcome("version_refused"), slog.Int("status", answer.StatusCode), trace.Err(err))
-		}
-		return nil, fmt.Errorf("handoff to %s: %w", target.Node, err)
-	}
-	response, err := decode.JSON[actor.HandoffResponse](text, decode.Open)
-	if err == nil && (answer.StatusCode == http.StatusOK || answer.StatusCode == http.StatusConflict) {
-		err = namesAnOwner(response)
-	}
-	if err != nil {
-		if trace.Fleet.On() {
-			trace.Fleet.Event(ctx, "fleet.actorport.handoff.answer", trace.Peer(target.Node), trace.Cell(request.Cell),
-				trace.Outcome("unreadable_as_refused"), slog.Int("status", answer.StatusCode), slog.Int("bytes", len(text)),
-				trace.Out(text), trace.Err(err))
+				trace.Outcome(why), slog.Int("status", status), trace.Err(err))
 		}
 		return actor.HandoffRefused{}, nil
 	}
-	return actor.ReadHandoffResponse(answer.StatusCode, response), nil
+	served, err := p.Ask.Ask(ctx, peerauth.Target{Node: target.Node, Addr: target.Addr}, protocol.HandoffPath, body, maxHandoffAnswer)
+	if other := (*peerauth.NotServed)(nil); errors.As(err, &other) {
+		return refused("not_its_answer_as_refused", other.Status, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("handoff to %s: %w", target.Node, err)
+	}
+	response, err := decode.JSON[actor.HandoffResponse](served.Body, decode.Open)
+	if err == nil && (served.Status == http.StatusOK || served.Status == http.StatusConflict) {
+		err = namesAnOwner(response)
+	}
+	if err != nil {
+		return refused("unreadable_as_refused", served.Status, err)
+	}
+	return actor.ReadHandoffResponse(served.Status, response), nil
 }
 
 func namesAnOwner(response actor.HandoffResponse) error {

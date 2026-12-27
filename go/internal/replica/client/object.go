@@ -34,6 +34,7 @@ type ObjectConfig struct {
 	Prefix       string
 	TimestampKey string
 	PartSize     int
+	Log          *slog.Logger
 }
 
 type Object struct {
@@ -46,6 +47,9 @@ var _ Client = (*Object)(nil)
 func NewObject(s store.Store, config ObjectConfig) *Object {
 	if config.TimestampKey == "" {
 		config.TimestampKey = TimestampKey
+	}
+	if config.Log == nil {
+		config.Log = slog.Default()
 	}
 	config.PartSize = max(config.PartSize, multipartThreshold)
 	return &Object{store: s, config: config}
@@ -211,7 +215,7 @@ func (c *Object) putParts(ctx context.Context, key string, metadata store.Metada
 		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		if abortErr := upload.Abort(abortCtx); abortErr != nil {
-			slog.Warn("failed LTX multipart upload could not be aborted", logline.Error(abortErr), "key", key)
+			c.config.Log.Warn("failed LTX multipart upload could not be aborted", logline.Error(abortErr), "key", key)
 		}
 	}
 	return err

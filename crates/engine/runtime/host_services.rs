@@ -3,12 +3,12 @@
 // only: see LICENSE at the top of the repository. The other lines stay under the
 // licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock}; // SHIELD
 
 pub struct HostServices {
     domain: OnceLock<crate::asyncrt::DomainToken>,
-    node_load: OnceLock<Arc<LiveLoad>>,
+    shedding: AtomicBool, // SHIELD
     websockets: crate::js::WebSocketService,
     http_streams: Arc<crate::js::HttpStreamService>,
 }
@@ -17,14 +17,10 @@ impl HostServices {
     pub(crate) fn production() -> Self {
         Self {
             domain: OnceLock::new(),
-            node_load: OnceLock::new(),
+            shedding: AtomicBool::new(false), // SHIELD
             websockets: crate::js::WebSocketService::default(),
             http_streams: Arc::new(crate::js::HttpStreamService::default()),
         }
-    }
-
-    pub fn set_node_load(&self, load: Arc<LiveLoad>) {
-        let _ = self.node_load.set(load);
     }
 
     pub(crate) fn bind_domain(&self, domain: crate::asyncrt::DomainToken) {
@@ -48,10 +44,6 @@ impl HostServices {
         self.domain.get().cloned()
     }
 
-    pub fn node_load(&self) -> Option<Arc<LiveLoad>> {
-        self.node_load.get().cloned()
-    }
-
     pub(crate) fn websockets(&self) -> &crate::js::WebSocketService {
         &self.websockets
     }
@@ -65,22 +57,11 @@ impl HostServices {
 }
 
 pub fn node_is_shedding() -> bool {
-    crate::asyncrt::services()
-        .node_load()
-        .is_some_and(|load| load.pressured.load(std::sync::atomic::Ordering::Relaxed))
-}
+    crate::asyncrt::services().shedding.load(Ordering::Relaxed) // SHIELD
+} // SHIELD
 
-#[derive(Debug, Default)]
-pub struct LiveLoad {
-    pub owned_cells: AtomicUsize,
-    pub ownership_confirmed: AtomicBool,
-    pub placement_weight: AtomicU64,
-    pub resident_cells: AtomicUsize,
-    pub host_websockets: AtomicUsize,
-    pub pressured: AtomicBool,
-    pub memory_headroom: AtomicBool,
-    pub shed_cells: AtomicU64,
-    pub restoring: AtomicU64,
-    pub rebalance_paused: AtomicBool,
-    pub draining: AtomicBool,
-}
+pub fn set_node_shedding(shedding: bool) -> bool { // SHIELD
+    crate::asyncrt::services()
+        .shedding
+        .swap(shedding, Ordering::Relaxed) // SHIELD
+} // SHIELD

@@ -14,6 +14,8 @@ import (
 
 var (
 	ErrUnanswered = errors.New("the engine did not answer")
+	ErrStillOpen  = errors.New("the application still has the file open")
+	ErrRefused    = errors.New("the engine refused the capture")
 	ErrEngineLost = errors.New("the cell engine is gone")
 	ErrLeaseLost  = errors.New("the node lost its lease")
 	ErrStopped    = errors.New("LTX replication stopped")
@@ -121,7 +123,7 @@ type Bundler interface {
 	RowsFor(ctx context.Context, cell string, epoch uint64) ([]client.LocatedRow, error)
 	FetchBundle(ctx context.Context, source string) ([]byte, error)
 	FetchBundleRange(ctx context.Context, row client.LocatedRow, offset, length uint64) ([]byte, error)
-	FoldCell(ctx context.Context, cell string) error
+	FoldCells(ctx context.Context, cells []string) error
 }
 
 type Clock interface {

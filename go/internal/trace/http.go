@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 )
 
 func Handler(c Category, name string, h http.Handler) http.Handler {
@@ -115,7 +118,7 @@ func (t *tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return t.next.RoundTrip(r)
 	}
 	_, span := t.cat.Begin(r.Context(), t.name,
-		slog.String("method", r.Method), slog.String("url", r.URL.Redacted()), slog.String("proto", r.Proto),
+		slog.String("method", r.Method), slog.String("url", t.address(r.URL)), slog.String("proto", r.Proto),
 		slog.Int64("content_length", r.ContentLength), In(r.Header))
 	response, err := t.next.RoundTrip(r)
 	if err != nil {
@@ -125,6 +128,20 @@ func (t *tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	span.End(slog.Int("status", response.StatusCode), slog.String("proto", response.Proto),
 		slog.Int64("content_length", response.ContentLength), Outcome("answered"), Out(response.Header))
 	return response, nil
+}
+
+func (t *tracedTransport) address(u *url.URL) string {
+	if t.cat == Egress {
+		return Called(u)
+	}
+	return u.String()
+}
+
+func Called(u *url.URL) string {
+	if Egress.Asked() {
+		return u.String()
+	}
+	return shown.Site(u)
 }
 
 func (t *tracedTransport) Unwrap() http.RoundTripper { return t.next }

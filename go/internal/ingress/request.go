@@ -1,10 +1,10 @@
 package ingress
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"slices"
@@ -14,7 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/peerauth"
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/cellcall"
+	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/reply"
 	"github.com/Cell-Objects/mitosis-go/go/internal/ingress/requesturl"
 	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
@@ -36,21 +38,30 @@ type exchange struct {
 	control   *http.ResponseController
 	conn      *conn
 	server    *Server
+	log       *slog.Logger
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
 	header    http.Header
 	body      *clientBody
+	held      *line.Share
+	candid    bool
+	numbered  *Number
 	closing   bool
+	kept      bool
 	admit     func()
 	uncounted bool
 	began     time.Time
 	path      string
 	query     string
+	host, url string
+	opened    bool
 	headed    atomic.Bool
 }
 
 func (s *Server) newExchange(w http.ResponseWriter, r *http.Request) *exchange {
-	x := &exchange{w: w, r: r, control: http.NewResponseController(w), server: s, conn: connOf(r), closing: s.Draining(), admit: func() {}, began: time.Now()}
+	x := &exchange{w: w, r: r, control: http.NewResponseController(w), server: s, log: s.config.Log, conn: connOf(r),
+		closing: s.Draining() || !r.ProtoAtLeast(1, 1),
+		admit:   func() {}, began: time.Now()}
 	x.ctx, x.cancel = context.WithCancelCause(trace.Carry(s.ctx, r.Context()))
 	x.path, x.query, _ = strings.Cut(requesturl.PathAndQuery(r.RequestURI), "?")
 	if err := x.control.EnableFullDuplex(); err != nil {
@@ -71,7 +82,12 @@ func (x *exchange) run(handle func(*exchange)) {
 		x.server.running.Add(1)
 		defer x.server.running.Add(-1)
 	}
-	defer x.cancel(nil)
+	defer func() {
+		if !x.kept {
+			x.cancel(nil)
+		}
+	}()
+	defer x.held.End()
 	defer x.traceEnded()
 	defer context.AfterFunc(x.r.Context(), func() { x.leave(x.departure()) })()
 	defer func() { x.admit() }()
@@ -88,7 +104,7 @@ func (x *exchange) leave(cause error) {
 
 func workerHeader(r *http.Request) http.Header {
 	header := r.Header.Clone()
-	if r.Host != "" && (strings.HasPrefix(r.RequestURI, "/") || r.RequestURI == "*") {
+	if r.Host != "" {
 		header["Host"] = []string{r.Host}
 	}
 	if len(r.TransferEncoding) > 0 {
@@ -113,12 +129,10 @@ func tooManyHeaders(header http.Header) bool {
 	return count > maxHeaders
 }
 
-func (x *exchange) url() string { return x.server.config.URLs.Build(x.header, x.r.RequestURI) }
-
 func (x *exchange) payload() (body peertunnel.Body, ok bool) {
 	length := x.r.ContentLength
 	if length > x.server.config.MaxBody {
-		x.text(http.StatusRequestEntityTooLarge, "request body too large")
+		x.sentence(http.StatusRequestEntityTooLarge, reply.Fixed("request body too large"))
 		return body, false
 	}
 	bodyless := x.r.Method == http.MethodGet || x.r.Method == http.MethodHead || length == 0
@@ -138,15 +152,34 @@ func (x *exchange) collect(limit int64) ([]byte, error) {
 	if x.r.ContentLength > limit {
 		return nil, peertunnel.ErrBodyTooLarge
 	}
-	var buffer bytes.Buffer
-	if x.r.ContentLength > 0 {
-		buffer.Grow(int(min(x.r.ContentLength, streamThreshold)))
-	}
-	n, err := io.Copy(&buffer, io.LimitReader(demanded{x.body}, limit+1))
-	if n > limit {
+	data, err := x.held.ReadAll(io.LimitReader(demanded{x.body}, limit+1), nil)
+	if int64(len(data)) > limit {
 		return nil, peertunnel.ErrBodyTooLarge
 	}
-	return buffer.Bytes(), err
+	return data, err
+}
+
+func (x *exchange) takePlace(uploads *line.Unfinished) (place *line.Share, ok bool) {
+	place = uploads.Begin(x.giveWay)
+	if err := place.Take(1); err != nil {
+		x.tooMany(reply.Fixed("as many uploads are under way as the node takes at once; try again later"))
+		return nil, false
+	}
+	x.body.mu.Lock()
+	defer x.body.mu.Unlock()
+	x.body.place = place
+	return place, true
+}
+
+func (x *exchange) giveWay(why error) {
+	x.body.mu.Lock()
+	if x.body.out {
+		x.body.mu.Unlock()
+		return
+	}
+	x.cancel(why)
+	x.body.mu.Unlock()
+	x.body.interrupt()
 }
 
 func (x *exchange) refuseBody(what string, err error) {
@@ -154,24 +187,34 @@ func (x *exchange) refuseBody(what string, err error) {
 		x.draining()
 		return
 	}
+	if gaveWay(err) || gaveWay(context.Cause(x.ctx)) {
+		x.tooSlow()
+		return
+	}
+	if errors.Is(err, line.ErrNoRoom) {
+		x.tooMany(reply.Fixed("the node holds as much that has not arrived whole as it may; try again later"))
+		return
+	}
 	if silent(err) {
 		x.silentUpload()
 		return
 	}
-	if errors.Is(err, peertunnel.ErrBodyTooLarge) {
-		x.text(http.StatusRequestEntityTooLarge, "request body too large")
+	if errors.Is(err, peertunnel.ErrBodyTooLarge) || errors.Is(err, peerauth.ErrBodyTooLarge) {
+		x.sentence(http.StatusRequestEntityTooLarge, reply.Fixed("request body too large"))
 		return
 	}
-	x.text(http.StatusBadRequest, "invalid "+what+" body: "+err.Error())
+	x.refuse(http.StatusBadRequest, reply.Fixed("invalid request body"), "invalid "+what+" body: "+err.Error())
 }
 
 type clientBody struct {
 	x      *exchange
 	source io.Reader
 	upload *line.Upload
+	place  *line.Share
 
 	reading sync.Mutex
 	mu      sync.Mutex
+	out     bool
 	left    int64
 	ended   bool
 	closed  bool
@@ -206,6 +249,10 @@ func (b *clientBody) Read(p []byte) (int, error) {
 		return 0, peertunnel.ErrBodyTooLarge
 	}
 	b.left -= int64(n)
+	b.place.Moved(n)
+	if err != nil {
+		b.place.End()
+	}
 	if silent(err) && !b.closed && !b.x.headed.Load() {
 		b.x.cancel(err)
 	}
@@ -227,7 +274,11 @@ func (b *clientBody) Read(p []byte) (int, error) {
 func (b *clientBody) Waits() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.upload != nil && !b.ended && !b.closed && !b.x.headed.Load() {
+	if b.ended || b.closed || b.x.headed.Load() {
+		return
+	}
+	b.place.Waits()
+	if b.upload != nil {
 		b.upload.Waits()
 	}
 }
@@ -248,9 +299,21 @@ func (b *clientBody) uploadLimit() time.Duration {
 func (b *clientBody) Moved() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.place.Moved(0)
 	if b.upload != nil {
 		b.upload.Moved()
 	}
+}
+
+func (b *clientBody) leaveLine() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.out = true
+	b.place.End()
+	if b.upload != nil {
+		b.upload.Moved()
+	}
+	return !gaveWay(context.Cause(b.x.ctx))
 }
 
 type demanded struct{ b *clientBody }
@@ -261,6 +324,8 @@ func (d demanded) Read(p []byte) (int, error) {
 	d.b.Moved()
 	return n, err
 }
+
+func (d demanded) Close() error { return d.b.Close() }
 
 func (b *clientBody) Close() error {
 	b.mu.Lock()
@@ -328,4 +393,8 @@ func (x *exchange) departure() error {
 func silent(err error) bool {
 	var end policyline.End
 	return errors.As(err, &end) && end == policyline.End(policyline.OwnLimit{Whose: policyline.SilentUpload})
+}
+
+func gaveWay(err error) bool {
+	return errors.Is(err, policyline.OwnLimit{Whose: policyline.GaveWay})
 }

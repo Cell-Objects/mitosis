@@ -2,12 +2,11 @@ package devcmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 	"syscall"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/cli/common"
@@ -19,14 +18,17 @@ const stateDirectory = ".cellobjects/dev"
 
 type devState struct{ path string }
 
-func stateOf(project string) devState {
-	return devState{path: filepath.Join(project, stateDirectory)}
+func openState(project string) (devState, error) {
+	state := devState{path: filepath.Join(project, stateDirectory)}
+	return state, filepath.WalkDir(filepath.Dir(state.path), func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() && !entry.Type().IsRegular() {
+			return fmt.Errorf("%s is a link or a special file, which `cellobjects dev` never makes; remove it", path)
+		}
+		return outcome.Removed(err)
+	})
 }
 
 func (s devState) discard() (bool, error) {
-	if !endsWithStateDirectory(s.path) {
-		return false, fmt.Errorf("refusing to discard %s, which is not a cellobjects dev state directory", s.path)
-	}
 	failed := func(err error) (bool, error) {
 		return false, fmt.Errorf("discard local state directory %s: %w", s.path, err)
 	}
@@ -36,7 +38,7 @@ func (s devState) discard() (bool, error) {
 		return failed(err)
 	case !found:
 		return false, nil
-	case !info.IsDir() && info.Mode()&fs.ModeSymlink == 0:
+	case !info.IsDir():
 		return failed(syscall.ENOTDIR)
 	}
 	if err := os.RemoveAll(s.path); err != nil {
@@ -45,20 +47,30 @@ func (s devState) discard() (bool, error) {
 	return true, nil
 }
 
-func endsWithStateDirectory(path string) bool {
-	components := slices.DeleteFunc(strings.Split(path, "/"), func(component string) bool {
-		return component == "" || component == "."
-	})
-	return len(components) >= 2 && slices.Equal(components[len(components)-2:], strings.Split(stateDirectory, "/"))
-}
-
 func (s devState) prepare() error {
-	for _, directory := range []string{s.path, s.runtime()} {
-		if err := os.MkdirAll(directory, 0o777); err != nil {
-			return fmt.Errorf("create local state directory %s: %w", directory, err)
-		}
+	failed := func(err error) error { return fmt.Errorf("create local state directory %s: %w", s.path, err) }
+	if err := os.MkdirAll(s.runtime(), 0o700); err != nil {
+		return failed(err)
+	}
+	if err := os.Chmod(s.path, 0o700); err != nil {
+		return failed(err)
+	}
+	if err := createFile(filepath.Join(filepath.Dir(s.path), ".gitignore"), "*\n"); err != nil {
+		return failed(err)
 	}
 	return nil
+}
+
+func createFile(path, text string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(text)
+	return errors.Join(err, file.Close())
 }
 
 func (s devState) runtime() string { return filepath.Join(s.path, "runtime") }

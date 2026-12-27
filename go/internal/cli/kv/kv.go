@@ -16,7 +16,7 @@ import (
 	"github.com/Cell-Objects/mitosis-go/go/internal/services/kv"
 )
 
-var subject = operator.Subject{Noun: "namespace", Source: "kv", Timeout: 60 * time.Second}
+const timeout = 60 * time.Second
 
 func Run(ctx context.Context, env *common.Env, args []string) error {
 	c, wantsHelp, err := parse(args)
@@ -36,12 +36,18 @@ func Run(ctx context.Context, env *common.Env, args []string) error {
 		return err
 	}
 	storage.UnsafePublicAdvertise = c.unsafePublic
-	reachable, err := env.OpenOperator(ctx, storage, subject, scope.KVCell(c.namespace, shard), nil)
+	subject := operator.Subject{Noun: "namespace", Source: "kv", Timeout: timeout,
+		Writes: c.verb == verbPut || c.verb == verbDelete || c.verb == verbBulkPut || c.verb == verbBulkDelete}
+	reachable, err := env.OpenOperator(ctx, storage, subject, storage.App.KVCell(c.namespace, shard), nil)
 	if err != nil {
 		return err
 	}
 	defer reachable.Close()
-	n := namespace{reachable}
+	place := "namespace " + common.DebugString(c.namespace)
+	if storage.App != (scope.App{}) {
+		place += " of " + storage.App.String()
+	}
+	n := namespace{reachable, place + " in " + storage.Bucket}
 
 	switch c.verb {
 	case verbGet:
@@ -52,7 +58,7 @@ func Run(ctx context.Context, env *common.Env, args []string) error {
 		if err := n.remove(ctx, c.keys); err != nil {
 			return err
 		}
-		env.Note("deleted %d key(s)", len(c.keys))
+		env.Note("deleted %d key(s) from %s", len(c.keys), n.place)
 		return nil
 	case verbList:
 		return list(ctx, env, n, c)
@@ -68,7 +74,10 @@ func Run(ctx context.Context, env *common.Env, args []string) error {
 	return fmt.Errorf("unknown verb %s", c.verb)
 }
 
-type namespace struct{ reachable *operator.Reachable }
+type namespace struct {
+	reachable *operator.Reachable
+	place     string
+}
 
 func (n namespace) call(ctx context.Context, request map[string]any) (reply any, raw json.RawMessage, err error) {
 	raw, err = n.reachable.Call(ctx, request)
@@ -133,7 +142,7 @@ func put(ctx context.Context, env *common.Env, n namespace, c command) error {
 	if err != nil {
 		return err
 	}
-	env.Note("wrote %s (%d bytes)", common.DebugString(c.keys[0]), len(value))
+	env.Note("wrote %s (%d bytes) to %s", common.DebugString(c.keys[0]), len(value), n.place)
 	return nil
 }
 
@@ -175,8 +184,8 @@ type key struct {
 	metadata   any
 }
 
-func (k key) Text() string   { return k.name }
-func (k key) Cursor() string { return k.name }
+func (k key) Lines() []string { return []string{k.name} }
+func (k key) Cursor() string  { return k.name }
 func (k key) JSON() any {
 	return map[string]any{"name": k.name, "expiration": k.expiration, "metadata": parsedMetadata(k.metadata)}
 }
@@ -201,8 +210,8 @@ func info(ctx context.Context, env *common.Env, n namespace, c command) error {
 
 type totals struct{ live, bytes, stored int64 }
 
-func (t totals) Text() string {
-	return fmt.Sprintf("keys:    %d\nbytes:   %d\nstored:  %d", t.live, t.bytes, t.stored)
+func (t totals) Lines() []string {
+	return []string{fmt.Sprintf("keys:    %d", t.live), fmt.Sprintf("bytes:   %d", t.bytes), fmt.Sprintf("stored:  %d", t.stored)}
 }
 
 func (t totals) JSON() any {

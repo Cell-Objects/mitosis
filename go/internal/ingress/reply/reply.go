@@ -2,10 +2,12 @@ package reply
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -32,7 +34,23 @@ func Header(body []byte) http.Header {
 	return http.Header{"Content-Type": {ContentType(body)}, "Content-Length": {strconv.Itoa(len(body))}}
 }
 
-func Write(w http.ResponseWriter, status int, body string) {
+type words string
+
+type Text struct{ text string }
+
+func Fixed(sentence words) Text { return Text{string(sentence)} }
+
+func (t Text) Numbered(hi, lo uint64) Text {
+	return Text{fmt.Sprintf("%s (request_id %016x%016x)", t.text, hi, lo)}
+}
+
+func (t Text) Lasting(d time.Duration) Text { return Text{t.text + " " + d.String()} }
+
+func (t Text) String() string { return t.text }
+
+func Write(w http.ResponseWriter, status int, text Text) { WriteWords(w, status, text.text) }
+
+func WriteWords(w http.ResponseWriter, status int, body string) {
 	for name, values := range Header([]byte(body)) {
 		w.Header()[name] = values
 	}

@@ -9,8 +9,6 @@ cellobjects runs the deployment in a V8 isolate on every node of the fleet.
 The [hello example](../../examples/hello) returns a text response from a
 `fetch` handler.
 
-<!-- cellobjects-example: hello -->
-
 ## API
 
 - `fetch(request, env, ctx)` is the default export. It receives the inbound
@@ -18,7 +16,16 @@ The [hello example](../../examples/hello) returns a text response from a
 - `scheduled` handles a Cron Trigger, and `queue` handles a Queues consumer.
 - `env` holds the bindings that the Wrangler configuration declares.
 - `ctx.waitUntil(promise)` keeps the isolate alive for the promise after the
-  response goes to the client.
+  response goes to the client, and also when the handler throws. A method that another Worker calls answers its
+  caller first too, and its work goes on. A server that stops waits for the work
+  behind a `fetch()` that is answered, or whose client left, for 25 seconds at most
+  together with the requests that are open. It does not wait for an answer that is
+  still being streamed, nor does `cellobjects dev` wait for such work.
+- An upload whose body the Worker makes itself lasts no longer than its request.
+  If the Worker answers before the body is whole, the other server sees a broken
+  connection: wait for the `fetch()`, or give it to `ctx.waitUntil()`. A Worker
+  that returns the answer to that very upload need not: the upload goes on until
+  the answer is over.
 
 Read the
 [handlers documentation](https://developers.cloudflare.com/workers/runtime-apis/handlers/)
@@ -46,111 +53,38 @@ a Worker must keep its state in a binding, not in module scope.
 - `ctx.passThroughOnException()` has no effect, because cellobjects has no CDN.
 - A service binding's `props` must be a JSON object; a deploy refuses any other
   JSON value. The keys of `ctx.props` arrive in sorted order, not in the order
-  of the configuration (an accepted difference: the configuration is read with
-  Go's `encoding/json`, and celld sorted them too).
+  of the configuration (the configuration is read with Go's `encoding/json`, and
+  celld sorted them too).
+- A visitor's `Host` stays with the visitor's request. When the Worker passes
+  that request on to a backend, for example with `fetch(new Request(backend,
+  request))`, the backend reads its own name in `Host`, however the Worker copied
+  the headers. The usual way to tell the backend which name the visitor asked
+  for is `X-Forwarded-Host`. Another `Host` that the Worker writes itself is
+  sent with `fetch()`, also by a Durable Object or another script that got the
+  request from the Worker. An outbound WebSocket always carries the name in its
+  URL.
+- `CF-Connecting-IP` and `X-Real-IP`, the visitor's address, do not leave with a
+  `fetch()` or an outbound WebSocket: a Worker that passes a request on would tell
+  other people's servers who its visitors are, and Cloudflare answers a request
+  that brings the first with error 1000. To tell your own backend, write the
+  address into another header: `headers.set("x-forwarded-for",
+  request.headers.get("cf-connecting-ip"))`.
+- The `cf` of a `fetch()` to another script travels as JSON: a `Date` in it
+  arrives there as a string.
 - Props given to `ctx.exports.X({ props })` are copied when the stub is made,
   and what Cloudflare refuses there throws `DataCloneError`. A service binding
-  among them is allowed but not copied yet (ledger 46.1).
+  among them is allowed but not copied yet.
+- A Worker may call itself, through a service binding to its own script or
+  `ctx.exports`, and another script of the application through a
+  [service binding](service-bindings.md): at most 32 calls inside one another,
+  and one such call may lead to at most 1,000 more in a minute. The next one
+  throws. The calls that the request makes itself do not count there. Calls that
+  leave the isolate (to another script, or from loaded code to a tool) have one
+  limit more: 256 at once for the whole request, so send a long list in parts.
+  With `limits.subrequests` all of them count like other calls.
 - cellobjects does not supply a Workers AI binding. The process rejects
   `CELLOBJECTS_AI_BINDING` and `CELLOBJECTS_AI_URL`, and a deployment rejects an `ai`
   declaration.
 
 The [Cloudflare compatibility](../cloudflare-compat.md#services) page lists the
 runtime APIs and the unsupported services.
-
-## Python Workers
-
-A Worker whose `main` is a `.py` file uses the
-[Cloudflare Python Workers](https://developers.cloudflare.com/workers/languages/python/)
-API. The same project runs on Cloudflare without a change. cellobjects supports a
-part of that platform, which this section lists.
-
-The [Python example](../../examples/python) uses the SDK and a vendored
-package to handle a request.
-
-<!-- cellobjects-example: python -->
-
-### Build a project
-
-Run `uv run pywrangler sync` to vendor the packages into `python_modules/`,
-then run `cellobjects dev .`. The build rejects an incomplete Workers SDK
-(`workers-runtime-sdk`).
-
-`cellobjects deploy` bundles the Pyodide runtime, `python_modules/`, and the files
-below the directory of `main` that match the default Wrangler module rules:
-`.py`, `.txt`, `.html`, `.sql`, `.bin`, and `.wasm`. The Worker can open each
-file under `/session/metadata`, as on Cloudflare. Nothing downloads at run
-time.
-
-The first build downloads the Pyodide runtime from the Pyodide CDN and checks
-the size and SHA-256 of each file. Later builds reuse
-`$XDG_CACHE_HOME/cellobjects/pyodide-0.28.3`, or `~/.cache/cellobjects/pyodide-0.28.3`.
-Set `CELLOBJECTS_PYTHON_RUNTIME_DIR` to use another directory; a populated directory
-lets a build run offline. A download fails after 60 seconds without data. The
-build needs `esbuild` on `PATH`, or `CELLOBJECTS_ESBUILD` set to its path.
-
-A Python deployment requires the `python-workers-v1` feature, and
-`cellobjects deploy` does not check the nodes for it. A running node without the
-feature logs an error and keeps its current deployment, so the fleet serves
-two versions. A node without the feature that starts while a Python
-deployment is current exits with an error. Upgrade every node before the first
-Python deployment, and do not downgrade while one is current.
-
-### Runtime version
-
-cellobjects runs Pyodide 0.28.3 with CPython 3.13.2 and the `pyodide_2025_0` wheel
-ABI. Cloudflare selects this line with `python_workers_20250116` (it runs
-Pyodide 0.28.2 with its own patches). The configuration must satisfy:
-
-- `compatibility_flags` includes `python_workers`.
-- `compatibility_date` has the form `YYYY-MM-DD`.
-- `compatibility_date` is 2026-04-21 or later. With an earlier date, a flag
-  must turn on each behavior that the date does not:
-  `python_workers_force_new_vendor_path` before 2025-08-11,
-  `python_no_global_handlers` before 2025-08-14, `python_workers_20250116`
-  before 2025-09-29, and `enable_python_external_sdk` before 2026-04-21.
-- `compatibility_date` is before 2026-09-08, or the flags include
-  `no_python_workers_314`. From 2026-09-08 Cloudflare runs Pyodide 314
-  (Python 3.14), which needs wheels for another ABI.
-
-cellobjects refuses other settings at deploy time. `python_process_pth_files`
-follows its compatibility date (2026-05-26).
-
-### Supported
-
-| API | Notes |
-| --- | --- |
-| `Default(WorkerEntrypoint).fetch` | One instance for each request, as on Cloudflare |
-| `workers.Response`, `Response.json`, request body, text and headers | Compared with workerd in the tests |
-| `workers.fetch` | Outbound HTTP |
-| `self.env` bindings | Tested with KV. Other bindings are the objects a JavaScript Worker gets, untested from Python |
-| `self.ctx.waitUntil` | Python awaitables are kept alive until they settle |
-| Pure-Python packages in `python_modules/` | Tested with `beautifulsoup4` |
-| `from js import ...` | The JavaScript globals of the isolate |
-
-### Not supported
-
-- Durable Objects, Workflows, Cron Triggers and Queue consumers written
-  in Python. `cellobjects deploy` refuses a Python project that declares them.
-- Named entrypoint classes and RPC to Python methods.
-- Packages with compiled extensions (`.so` files), and the standard
-  library modules that Pyodide ships as separate packages: `ssl`,
-  `sqlite3`, `lzma`, and the OpenSSL-backed `hashlib` algorithms.
-- `pyodide.ffi.run_sync`, and `workers.import_from_javascript` for
-  modules other than `cloudflare:workers` and `cloudflare:sockets`. cellobjects
-  hides WebAssembly stack switching (JSPI), because under JSPI each async
-  entry leaks C stack until the interpreter stops.
-- `process.exit()` throws an error in a Python Worker.
-- Memory snapshots and the import patches of the `_cloudflare` package.
-  Package patches that need them, such as synchronous FastAPI handlers,
-  do not apply.
-
-### Failure behavior
-
-The interpreter starts on the first request to an isolate, and concurrent
-first requests share that start. If the main module raises an error, every
-request to that isolate fails with the same traceback.
-
-A fatal interpreter error, such as a C stack overflow, fails every request
-that the isolate is running. cellobjects then replaces the isolate, as Cloudflare
-does, so the next request can wait for a new interpreter.

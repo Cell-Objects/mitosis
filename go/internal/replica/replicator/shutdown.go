@@ -25,6 +25,7 @@ func (r *Replicator) RequestStop() {
 	r.cells = map[cellKey]*cell{}
 	for _, c := range cells {
 		r.recordTail(c)
+		r.ledger.cutOff(c.key)
 	}
 	r.cellsMu.Unlock()
 	for _, c := range cells {

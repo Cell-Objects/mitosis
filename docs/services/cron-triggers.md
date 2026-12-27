@@ -10,8 +10,6 @@ for the API.
 The [Cron Trigger example](../../examples/cron) logs the scheduled time once a
 minute.
 
-<!-- cellobjects-example: cron -->
-
 ## API
 
 A Worker exports a `scheduled(controller, env, ctx)` handler.
@@ -26,7 +24,8 @@ A Worker exports a `scheduled(controller, env, ctx)` handler.
 
 A project declares its schedules in a `triggers.crons` array. `cellobjects deploy`
 fails on a malformed expression, and on `triggers.crons` without `main`. cellobjects
-sets no limit on the number of expressions.
+sets no limit on the number of expressions. A change of the schedules alone is a
+new version, so running nodes adopt it like any other deploy.
 
 cellobjects reads the Cloudflare cron dialect. An expression has five fields: minute,
 hour, day of month, month, and day of week. The resolution is one minute, and
@@ -65,8 +64,8 @@ After downtime, cellobjects runs one missed occurrence and skips the rest. Read 
 interval from `controller.scheduledTime` to catch up in application code.
 
 The node that owns the reserved cell runs the occurrence, and that node can
-change. A `triggers.crons` entry in a service-binding target never runs, and
-cellobjects logs a warning when it loads such a target.
+change. Only the primary script of an application can have `triggers.crons`: the
+deploy of another script with one is refused.
 
 ## Differences from Cloudflare
 
@@ -76,7 +75,8 @@ cellobjects logs a warning when it loads such a target.
   it runs one missed occurrence and skips the rest.
 - cellobjects serializes the handlers for one script. It retries a failure until the
   next occurrence unless the handler calls `noRetry()`.
-- A service-binding target cannot run its own Cron Triggers.
+- Of an application with several scripts, only the primary one can have Cron
+  Triggers.
 
 The [Cloudflare compatibility](../cloudflare-compat.md#services) page
 lists the runtime APIs and the unsupported services.

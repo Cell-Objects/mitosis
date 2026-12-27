@@ -15,13 +15,16 @@ const defaultPort = 9876
 const helpText = `cellobjects dev — run an application with persistent local storage
 
 USAGE:
-  cellobjects dev [PROJECT] [--host IP] [--port PORT] [--logs] [--no-watch] [--clean]
+  cellobjects dev [PROJECT ...] [--host IP] [--port PORT] [--logs] [--no-watch] [--clean]
 
 PROJECT is a directory or a Wrangler config. It defaults to the current
 directory. cellobjects stores all local state in PROJECT/.cellobjects/dev, and it keeps
 that state across a restart. A configuration change does not migrate the
 state, so a cell can keep a value that the new configuration rejects. Use
 --clean to start from an empty local state.
+
+With several PROJECTs they are the scripts of one application. The first is the
+one that visitors reach, and it holds the local state.
 
 A .dev.vars file beside the config supplies Worker variables in dotenv form,
 as for wrangler dev. Without one, .env and then .env.local supply them, and
@@ -38,9 +41,9 @@ OPTIONS:
   -h, --help             Show this help`
 
 type options struct {
-	project *string
-	clean   bool
-	stack   stackOptions
+	projects []string
+	clean    bool
+	stack    stackOptions
 }
 
 type stackOptions struct {
@@ -79,10 +82,7 @@ func parseArguments(arguments []string) (options, bool, error) {
 			if strings.HasPrefix(argument, "-") {
 				return refused("unknown argument for `cellobjects dev`: %s", argument)
 			}
-			if parsed.project != nil {
-				return refused("cellobjects dev accepts one PROJECT, but also received %s", common.DebugString(argument))
-			}
-			parsed.project = &argument
+			parsed.projects = append(parsed.projects, argument)
 			continue
 		}
 		i++

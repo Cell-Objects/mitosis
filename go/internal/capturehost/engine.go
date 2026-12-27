@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/capturehost/paged"
@@ -130,6 +132,22 @@ func refused(op string, k fmt.Stringer, e *wire.Error) error {
 		return nil
 	}
 	return fmt.Errorf("%s %s: %w", op, k, conn.ErrorOf(e))
+}
+
+type unreadable struct{ error }
+
+func (e unreadable) Unwrap() error        { return e.error }
+func (e unreadable) Is(target error) bool { return target == replicator.ErrRefused }
+
+var passing = []string{
+	"no space left on device", "disk quota exceeded", "enospc", "edquot", "database or disk is full",
+	"is locked", "sqlite_busy",
+}
+
+func passes(refusal *wire.Error) bool {
+	said := strings.ToLower(refusal.GetMessage())
+	return refusal.GetKind() == wire.ErrorKind_ERROR_KIND_NOT_FOUND ||
+		slices.ContainsFunc(passing, func(words string) bool { return strings.Contains(said, words) })
 }
 
 func kindOf(e *wire.Error) wire.ErrorKind { return e.GetKind() }
@@ -317,7 +335,7 @@ func (h *Host) Close(ctx context.Context, cell string, epoch uint64) (replicator
 	}
 	answer := reply.GetCloseCaptureReply()
 	if kindOf(answer.GetError()) == wire.ErrorKind_ERROR_KIND_INVALID_ARGUMENT {
-		return replicator.Closed{}, h.unanswered(op, k, conn.ErrorOf(answer.GetError()))
+		return replicator.Closed{}, h.unanswered(op, k, fmt.Errorf("%w: %w", replicator.ErrStillOpen, conn.ErrorOf(answer.GetError())))
 	}
 	h.forget(k)
 	if answer.GetError() != nil && kindOf(answer.GetError()) == wire.ErrorKind_ERROR_KIND_NOT_FOUND {

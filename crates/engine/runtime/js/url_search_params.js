@@ -1,7 +1,11 @@
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
 {
 const _hexRe = /^[0-9A-Fa-f]{2}$/;
 const _uspDecode = (s) => {
-  s = s.replace(/\+/g, ' ');
   const bytes = [];
   let i = 0;
   while (i < s.length) {
@@ -12,7 +16,11 @@ const _uspDecode = (s) => {
       continue;
     }
     const c = s.charCodeAt(i);
-    if (c < 0x80) { bytes.push(c); i++; continue; }
+    if (c < 0x80) {
+      bytes.push(c === 0x2B ? 0x20 : c); // SHIELD
+      i++;
+      continue;
+    }
     const consumed = c >= 0xD800 && c <= 0xDBFF
       && i + 1 < s.length
       && s.charCodeAt(i + 1) >= 0xDC00
@@ -61,8 +69,10 @@ const _uspEncode = (s) =>
 
 const _parseString = (s) => {
   const params = [];
-  if (!s) return params;
-  for (const pair of s.split('&')) {
+  for (let from = 0, end; from < s.length; from = end + 1) { // SHIELD
+    end = s.indexOf('&', from); // SHIELD
+    if (end === -1) end = s.length; // SHIELD
+    const pair = s.slice(from, end); // SHIELD
     if (!pair) continue;
     const eq = pair.indexOf('=');
     if (eq === -1) {

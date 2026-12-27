@@ -6,8 +6,6 @@ use cellobjects::host_channels::R2Call;
 use cellobjects::host_channels::R2Req;
 use cellobjects::host_channels::Withdrawal;
 use cellobjects::js::HttpChunkStream;
-use cellobjects::js::RequestBody;
-use cellobjects::js::RequestBodyGuard;
 use cellobjects_engine_wire::conn::Owner;
 use cellobjects_engine_wire::conn::RecvStream;
 use cellobjects_engine_wire::conn::StreamError;
@@ -17,9 +15,10 @@ use cellobjects_engine_wire::v1::r2_op::Op;
 use cellobjects_engine_wire::v1::to_engine::Msg as ToMsg;
 use cellobjects_engine_wire::v1::StreamCode;
 
-use super::do_call::request_body;
+use super::calls::NotSent;
+use super::do_call::whole_body;
 use super::Bridge;
-use crate::bodies;
+use crate::bodies::Upload;
 
 pub async fn op(bridge: Bridge, request: R2Req) {
     let R2Req {
@@ -46,13 +45,7 @@ pub async fn op(bridge: Bridge, request: R2Req) {
         }
     };
     let working = caller.lane.as_ref().map(|lane| lane.work.enter());
-    let op = match wire_op(&bridge, &owner, call) {
-        Ok(op) => op,
-        Err(failure) => {
-            let _ = reply.send(Err(failure));
-            return;
-        }
-    };
+    let (op, upload) = wire_op(call);
     let message = v1::FromEngine {
         cell: owner.cell.clone(),
         epoch: owner.epoch,
@@ -67,16 +60,23 @@ pub async fn op(bridge: Bridge, request: R2Req) {
     };
     let started = bridge
         .calls
-        .start(
+        .try_start(
             &bridge.conn,
             caller.lane.clone(),
             message,
+            upload,
             caller.gone(reply.closed()),
         )
         .await;
-    let Some(mut call) = started else {
-        let _ = reply.send(Err("R2: the Durable Object is stopping".to_string()));
-        return;
+    let mut call = match started {
+        Ok(call) => call,
+        Err(not_sent) => {
+            let _ = reply.send(Err(match not_sent {
+                NotSent::Gone => "R2: the Durable Object is stopping".to_string(),
+                NotSent::Refused(error) => format!("R2: the call could not be sent: {error}"),
+            }));
+            return;
+        }
     };
     let leaving = async {
         match &caller.lane {
@@ -123,9 +123,15 @@ fn remote_bucket(opened: OpenedR2Bucket) -> v1::R2RemoteBucket {
     }
 }
 
-fn wire_op(bridge: &Bridge, owner: &Owner, call: R2Call) -> Result<Op, String> {
+fn wire_op(call: R2Call) -> (Op, Option<Upload>) {
     let json = |text: String| Bytes::from(text.into_bytes());
-    Ok(match call {
+    let mut upload = None;
+    let mut put = |body| {
+        let (inline, follows) = put_body(body);
+        upload = follows;
+        inline
+    };
+    let op = match call {
         R2Call::Head { key } => Op::Head(v1::R2Head { key }),
         R2Call::Get { key, options } => Op::Get(v1::R2Get {
             key,
@@ -133,7 +139,7 @@ fn wire_op(bridge: &Bridge, owner: &Owner, call: R2Call) -> Result<Op, String> {
         }),
         R2Call::Put { key, body, options } => Op::Put(v1::R2Put {
             key,
-            body: Some(put_body(bridge, owner, body)?),
+            body: put(body),
             options_json: json(options),
         }),
         R2Call::Delete { keys } => Op::Delete(v1::R2Delete { keys }),
@@ -155,7 +161,7 @@ fn wire_op(bridge: &Bridge, owner: &Owner, call: R2Call) -> Result<Op, String> {
         } => Op::MpPart(v1::R2MultipartPart {
             upload_id,
             part_number,
-            body: Some(put_body(bridge, owner, R2Body::Bytes(body))?),
+            body: put(R2Body::Bytes(body)),
             key,
         }),
         R2Call::MultipartComplete {
@@ -170,39 +176,15 @@ fn wire_op(bridge: &Bridge, owner: &Owner, call: R2Call) -> Result<Op, String> {
         R2Call::MultipartAbort { key, upload_id } => {
             Op::MpAbort(v1::R2MultipartAbort { upload_id, key })
         }
-    })
+    };
+    (op, upload)
 }
 
-const INLINE: usize = 64 << 10;
-
-fn put_body(bridge: &Bridge, owner: &Owner, body: R2Body) -> Result<v1::Body, String> {
-    let kind = match body {
-        R2Body::Bytes(bytes) if bytes.len() > INLINE => {
-            let length = bytes.len() as u64;
-            let mut out = bridge
-                .conn
-                .open_stream(owner.clone(), Some(length))
-                .map_err(|failure| format!("the R2 body: {failure}"))?;
-            let handle = out.handle();
-            bridge.runtime.spawn(async move {
-                if out.write(Bytes::from(bytes)).await.is_ok() {
-                    let _ = out.end();
-                }
-            });
-            Some(v1::body::Kind::Stream(handle))
-        }
-        R2Body::Bytes(bytes) => {
-            let body = RequestBody::Bytes(Bytes::from(bytes));
-            let guard = RequestBodyGuard::of(&RequestBody::Bytes(Bytes::new()));
-            request_body(bridge, owner, body, guard, true)
-                .map_err(|failure| format!("the R2 body: {failure}"))?
-        }
-        R2Body::Stream(chunks) => Some(v1::body::Kind::Stream(
-            bodies::outgoing(&bridge.conn, owner.clone(), &bridge.runtime, chunks)
-                .map_err(|failure| format!("the R2 body: {failure}"))?,
-        )),
-    };
-    Ok(v1::Body { kind })
+fn put_body(body: R2Body) -> (Option<v1::Body>, Option<Upload>) {
+    match body {
+        R2Body::Bytes(bytes) => whole_body(bytes),
+        R2Body::Stream(chunks) => (None, Some(Upload::Chunks(chunks, None))),
+    }
 }
 
 fn answered(bridge: &Bridge, owner: &Owner, answer: v1::ToEngine) -> Result<R2Answer, String> {

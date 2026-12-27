@@ -1254,11 +1254,11 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
 pub(super) fn op_crypto_operation(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     let operation = args.get(0).to_rust_string_lossy(scope);
     let input: serde_json::Value =
-        match serde_json::from_str(&args.get(1).to_rust_string_lossy(scope)) {
+        match from_js::value(scope, args.get(1)) { // SHIELD
             Ok(input) => input,
             Err(error) => {
                 return loader_throw(
@@ -1270,10 +1270,10 @@ pub(super) fn op_crypto_operation(
     match crypto_operation(&operation, &input) {
         Ok(value) => {
             let json = value.to_string();
-            rv.set(v8::String::new(scope, &json).unwrap().into());
+            v8_strings::answer(scope, rv, &json); // SHIELD
         }
         Err(error) => {
-            let message = v8::String::new(scope, &format!("crypto: {error}")).unwrap();
+            let message = v8_strings::words(scope, &format!("crypto: {error}")); // SHIELD
             let exception = v8::Exception::error(scope, message);
             scope.throw_exception(exception);
         }
@@ -1708,7 +1708,7 @@ fn op_webcrypto_aes(
     };
     let tag_size = args.get(5).uint32_value(scope).unwrap_or(16) as usize;
     let throw = |scope: &mut v8::PinScope, error: anyhow::Error| {
-        let message = v8::String::new(scope, &format!("crypto: {error}")).unwrap();
+        let message = v8_strings::words(scope, &format!("crypto: {error}")); // SHIELD
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
     };

@@ -2,16 +2,18 @@ package cellcmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/cli/common"
 	"github.com/Cell-Objects/mitosis-go/go/internal/explorer"
+	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/scope"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
+	"github.com/Cell-Objects/mitosis-go/go/internal/policy/shown"
 )
 
 const widest = 60
@@ -19,7 +21,7 @@ const widest = 60
 func runShow(ctx context.Context, env *common.Env, args []string) error {
 	options, help, err := parseShow(args)
 	if err != nil {
-		return err
+		return refused(env, args, err)
 	}
 	if help {
 		return common.NewOutput(env, common.Text).Help(showHelp)
@@ -36,11 +38,17 @@ func runShow(ctx context.Context, env *common.Env, args []string) error {
 
 	look := explorer.New(replicaStore(store), store.Prefix())
 	out := common.NewOutput(env, options.format())
+	options.question.App = storage.App
 	view, err := look.Look(ctx, options.question)
+	if err == nil && view.State == explorer.None && storage.App != (scope.App{}) || errors.Is(err, explorer.ErrNothingDeployed) {
+		if whose := common.CheckApp(ctx, store, storage.App); whose != nil {
+			err = whose
+		}
+	}
 	if err != nil {
 		return failed(out, options.json, visibleError{err})
 	}
-	if err := out.Row(shown(view)); err != nil {
+	if err := out.Row(picture(view)); err != nil {
 		return err
 	}
 	if !options.json {
@@ -51,9 +59,18 @@ func runShow(ctx context.Context, env *common.Env, args []string) error {
 
 type failure struct{ error }
 
-func (f failure) Text() string { return f.Error() }
+func (f failure) Lines() []string { return []string{f.Error()} }
 func (f failure) JSON() any {
-	return map[string]string{"code": string(explorer.CodeOf(f.error)), "error": f.Error()}
+	code := explorer.CodeOf(f.error)
+	if _, wrong := errors.AsType[*common.AppError](f.error); wrong {
+		code = explorer.BadQuestion
+	}
+	return map[string]string{"code": string(code), "error": f.Error()}
+}
+
+func refused(env *common.Env, args []string, err error) error {
+	_, app := errors.AsType[*common.AppError](err)
+	return failed(common.NewOutput(env, common.JSON), app && slices.Contains(args, "--json"), err)
 }
 
 func failed(out *common.Output, json bool, err error) error {
@@ -65,15 +82,15 @@ func failed(out *common.Output, json bool, err error) error {
 
 func explain(ctx context.Context, env *common.Env, look *explorer.Explorer, q explorer.Question, view explorer.View) {
 	if !view.Complete {
-		env.Note("it is open on node %s, and its newest saves may be missing here", visible(view.Node))
+		env.Note("it is open on node %s, and its newest saves may be missing here", view.Node)
 	}
 	if view.State == explorer.None && q.Script == "" {
 		live, found, err := outcome.Get(look.Live(ctx, q.App))
 		switch {
 		case err != nil:
-			env.Note("whether there is a class %s could not be read: %s", q.Class, visible(err.Error()))
-		case found && !slices.Contains(live.Classes, q.Class):
-			env.Note("the live version of %s has no class %s; it has: %s", live.Script, q.Class, strings.Join(live.Classes, ", "))
+			env.Note("whether there is a class %s could not be read: %s", q.Class, err)
+		case found && live.ScriptOf[q.Class] == "":
+			env.Note("the application has no class %s; it has: %s. The objects of a script that left are found with --script", q.Class, strings.Join(live.Classes(), ", "))
 		}
 	}
 	if view.Rows == nil {
@@ -87,57 +104,51 @@ func explain(ctx context.Context, env *common.Env, look *explorer.Explorer, q ex
 	}
 }
 
-type shown explorer.View
+type picture explorer.View
 
-func (s shown) JSON() any { return explorer.View(s) }
+func (p picture) JSON() any { return explorer.View(p) }
 
-func (s shown) Text() string {
-	var b strings.Builder
-	title := s.Object.Class + " " + s.Object.ID
-	if s.Object.Name != "" {
-		title = visible(s.Object.Name) + "  (" + title + ")"
+func (p picture) Lines() []string {
+	title := p.Object.Class + " " + p.Object.ID
+	if p.Object.Name != "" {
+		title = p.Object.Name + "  (" + title + ")"
 	}
-	b.WriteString(title + "\n")
-	switch s.State {
+	switch p.State {
 	case explorer.None:
-		b.WriteString("there is no such object")
-		return b.String()
+		return []string{title, "there is no such object"}
 	case explorer.NotSavedYet:
-		b.WriteString("it has been opened, and nothing is saved here yet")
-		return b.String()
+		return []string{title, "it has been opened, and nothing is saved here yet"}
 	case explorer.Saved:
 	}
-	fmt.Fprintf(&b, "save %d, %s, %s\n", s.Save, moment(s.SavedAt), size(s.Bytes))
-	if !s.AlarmAt.IsZero() {
-		fmt.Fprintf(&b, "next alarm %s\n", moment(s.AlarmAt))
+	text := []string{title, fmt.Sprintf("save %d, %s, %s", p.Save, moment(p.SavedAt), size(p.Bytes))}
+	if !p.AlarmAt.IsZero() {
+		text = append(text, "next alarm "+moment(p.AlarmAt))
 	}
-	b.WriteString("\n")
-	if s.Rows != nil {
-		b.WriteString(rowsText(*s.Rows))
-		return b.String()
+	text = append(text, "")
+	if p.Rows != nil {
+		return append(text, rowsText(*p.Rows)...)
 	}
 	var tables [][]string
-	for _, t := range s.Tables {
+	for _, t := range p.Tables {
 		kind := string(t.Kind)
 		if t.Kind == explorer.EntriesTable {
 			kind = "key-value entries"
 		}
-		tables = append(tables, []string{visible(t.Name), kind})
+		tables = append(tables, []string{t.Name, kind})
 	}
-	b.WriteString(aligned([]string{"TABLE", "KIND"}, tables))
+	text = append(text, aligned([]string{"TABLE", "KIND"}, tables)...)
 	if len(tables) == 0 {
-		b.WriteString("\n(no tables)")
+		text = append(text, "(no tables)")
 	}
-	if s.TablesCut {
-		b.WriteString("\n(and more)")
+	if p.TablesCut {
+		text = append(text, "(and more)")
 	}
-	return b.String()
+	return text
 }
 
-func rowsText(rows explorer.Rows) string {
-	var b strings.Builder
+func rowsText(rows explorer.Rows) (text []string) {
 	if rows.SQL != "" {
-		b.WriteString(visible(rows.SQL) + "\n\n")
+		text = append(text, rows.SQL, "")
 	}
 	columns := make([]string, len(rows.Columns))
 	for i, c := range rows.Columns {
@@ -149,11 +160,11 @@ func rowsText(rows explorer.Rows) string {
 			values[i] = append(values[i], valueText(v))
 		}
 	}
-	b.WriteString(aligned(columns, values))
+	text = append(text, aligned(columns, values)...)
 	if len(values) == 0 {
-		b.WriteString("\n(no rows)")
+		text = append(text, "(no rows)")
 	}
-	return b.String()
+	return text
 }
 
 func valueText(v *explorer.Value) string {
@@ -170,26 +181,13 @@ func valueText(v *explorer.Value) string {
 	return short(v.Value)
 }
 
-func aligned(columns []string, rows [][]string) string {
+func aligned(columns []string, rows [][]string) []string {
 	header, rule, lines := common.Align(columns, rows)
-	return strings.Join(slices.Concat([]string{header, rule}, lines), "\n")
-}
-
-func visible(text string) string {
-	var b strings.Builder
-	for _, c := range text {
-		if unicode.IsPrint(c) {
-			b.WriteRune(c)
-		} else {
-			quoted := strconv.QuoteRune(c)
-			b.WriteString(quoted[1 : len(quoted)-1])
-		}
-	}
-	return b.String()
+	return slices.Concat([]string{header, rule}, lines)
 }
 
 func short(text string) string {
-	characters := []rune(visible(text))
+	characters := []rune(shown.Line(text))
 	if len(characters) <= widest {
 		return string(characters)
 	}
@@ -198,7 +196,7 @@ func short(text string) string {
 
 type visibleError struct{ error }
 
-func (e visibleError) Error() string { return visible(e.error.Error()) }
+func (e visibleError) Error() string { return shown.Line(e.error.Error()) }
 func (e visibleError) Unwrap() error { return e.error }
 
 func moment(t time.Time) string { return t.Format("2006-01-02 15:04:05 UTC") }

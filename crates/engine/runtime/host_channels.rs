@@ -16,33 +16,89 @@ pub struct GateReq {
     pub scope: String,
     pub ticket: crate::engine_api::GateTicket, // SHIELD
     pub request: Option<crate::engine_api::RequestId>, // SHIELD
-    pub reply: tokio::sync::oneshot::Sender<Result<(), cellobjects_engine_logic::RequestError>>, // SHIELD
+    pub reply: GateReply, // SHIELD
+} // SHIELD
+
+pub type FirstToHear = Box<dyn FnOnce(cellobjects_engine_logic::RequestError) + Send>; // SHIELD
+
+pub struct GateReply { // SHIELD
+    to: tokio::sync::oneshot::Sender<Result<(), cellobjects_engine_logic::RequestError>>, // SHIELD
+    first: Option<FirstToHear>, // SHIELD
+} // SHIELD
+
+impl GateReply { // SHIELD
+    pub fn send( // SHIELD
+        self, // SHIELD
+        verdict: Result<(), cellobjects_engine_logic::RequestError>, // SHIELD
+    ) -> Result<(), Result<(), cellobjects_engine_logic::RequestError>> { // SHIELD
+        if let (Err(why), Some(first)) = (verdict, self.first) { // SHIELD
+            first(why); // SHIELD
+        } // SHIELD
+        self.to.send(verdict) // SHIELD
+    } // SHIELD
+
+    pub async fn closed(&mut self) { // SHIELD
+        self.to.closed().await; // SHIELD
+    } // SHIELD
+
+    pub fn is_closed(&self) -> bool {
+        self.to.is_closed() // SHIELD
+    } // SHIELD
 }
 pub(crate) static GATE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<GateReq>> = OnceLock::new();
 
 pub enum FacetReq {
     Open {
-        root: String,
-        epoch: u64,
-        names: Vec<String>,
-        reply: tokio::sync::oneshot::Sender<Result<(std::path::PathBuf, bool)>>,
-    },
-    Delete {
-        root: String,
-        epoch: u64,
-        names: Vec<String>,
+        room: String, // SHIELD
+        epoch: u64, // SHIELD
+        parent: String, // SHIELD
+        number: String, // SHIELD
+        reply: tokio::sync::oneshot::Sender<Result<OpenedFacet>>, // SHIELD
+    }, // SHIELD
+    Delete { // SHIELD
+        room: String, // SHIELD
+        epoch: u64, // SHIELD
+        parent: String, // SHIELD
+        numbers: Vec<String>, // SHIELD
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
     Prove {
-        stream: String,
-        epoch: u64,
+        room: String, // SHIELD
+        epoch: u64, // SHIELD
+        place: String, // SHIELD
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    List {
+        room: String, // SHIELD
+        epoch: u64, // SHIELD
+        parent: String, // SHIELD
+        reply: tokio::sync::oneshot::Sender<Result<Vec<String>>>, // SHIELD
+    },
 }
+
+#[derive(Debug)]
+pub struct OpenedFacet { // SHIELD
+    pub place: String, // SHIELD
+    pub path: std::path::PathBuf,
+}
+pub const NO_FACETS: &str = "Durable Object facets are not available on this runtime"; // SHIELD
 pub(crate) static FACET_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<FacetReq>> =
     OnceLock::new();
 pub fn set_facet_tx(tx: tokio::sync::mpsc::UnboundedSender<FacetReq>) {
     let _ = FACET_TX.set(tx);
+}
+
+pub(crate) async fn ask_facets<T>( // SHIELD
+    request: impl FnOnce(tokio::sync::oneshot::Sender<Result<T>>) -> FacetReq, // SHIELD
+) -> Result<T> { // SHIELD
+    let sender = FACET_TX.get().ok_or_else(|| anyhow::anyhow!(NO_FACETS))?; // SHIELD
+    let (reply, answer) = tokio::sync::oneshot::channel(); // SHIELD
+    sender // SHIELD
+        .send(request(reply)) // SHIELD
+        .map_err(|_| anyhow::anyhow!("the facet channel closed"))?; // SHIELD
+    answer // SHIELD
+        .await
+        .map_err(|_| anyhow::anyhow!("the facet request was dropped"))? // SHIELD
 }
 pub fn set_gate_tx(tx: tokio::sync::mpsc::UnboundedSender<GateReq>) {
     let _ = GATE_TX.set(tx);
@@ -57,8 +113,61 @@ pub fn set_save_reporter(reporter: SaveReporter) { // SHIELD
 } // SHIELD
 
 pub fn report_save(cell: &str, epoch: u64, position: u64) { // SHIELD
-    if let Some(report) = SAVE_REPORTER.get() { // SHIELD
-        report(cell, epoch, position); // SHIELD
+    match SAVE_REPORTER.get() { // SHIELD
+        Some(report) => report(cell, epoch, position), // SHIELD
+        None if cfg!(test) => {} // SHIELD
+        None => panic!("no node is told of the saves of this process"), // SHIELD
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AskedSave(std::sync::Arc<Asked>); // SHIELD
+
+#[derive(Debug)]
+struct Asked { // SHIELD
+    cell: String,
+    epoch: u64,
+    position: u64,
+    opening: std::sync::Weak<std::sync::atomic::AtomicBool>, // SHIELD
+    told: std::sync::atomic::AtomicBool, // SHIELD
+}
+
+impl AskedSave { // SHIELD
+    pub fn new(cell: String, epoch: u64, position: u64, opening: std::sync::Weak<std::sync::atomic::AtomicBool>) -> Self { // SHIELD
+        Self(std::sync::Arc::new(Asked { cell, epoch, position, opening, told: Default::default() })) // SHIELD
+    } // SHIELD
+
+    pub fn cell(&self) -> &str { // SHIELD
+        &self.0.cell // SHIELD
+    } // SHIELD
+
+    pub fn epoch(&self) -> u64 { // SHIELD
+        self.0.epoch // SHIELD
+    } // SHIELD
+
+    pub fn position(&self) -> u64 { // SHIELD
+        self.0.position // SHIELD
+    } // SHIELD
+
+    pub fn told(&self) -> u64 { // SHIELD
+        self.0.told.store(true, std::sync::atomic::Ordering::Relaxed); // SHIELD
+        self.0.position // SHIELD
+    } // SHIELD
+} // SHIELD
+
+impl PartialEq for AskedSave { // SHIELD
+    fn eq(&self, other: &Self) -> bool { // SHIELD
+        std::sync::Arc::ptr_eq(&self.0, &other.0) // SHIELD
+    } // SHIELD
+} // SHIELD
+
+impl Eq for AskedSave {} // SHIELD
+
+impl Drop for Asked { // SHIELD
+    fn drop(&mut self) {
+        if !*self.told.get_mut() && self.opening.strong_count() > 0 { // SHIELD
+            report_save(&self.cell, self.epoch, self.position); // SHIELD
+        }
     }
 }
 
@@ -66,19 +175,34 @@ pub fn report_save(cell: &str, epoch: u64, position: u64) { // SHIELD
 pub enum Withdrawal { // SHIELD
     Aborted, // SHIELD
     CallerGone, // SHIELD
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServiceTarget { // SHIELD
+    Binding(String), // SHIELD
+    OwnExport { name: String, props: Vec<u8> }, // SHIELD
+} // SHIELD
+
+impl ServiceTarget { // SHIELD
+    pub fn label(&self) -> String { // SHIELD
+        match self { // SHIELD
+            ServiceTarget::Binding(name) => format!("binding {name}"), // SHIELD
+            ServiceTarget::OwnExport { name, .. } => format!("own export {name}"), // SHIELD
+        } // SHIELD
+    } // SHIELD
 } // SHIELD
 
 pub struct SvcCallReq {
     pub caller: Option<crate::engine_api::RequestId>, // SHIELD
     pub cancel: Option<tokio::sync::oneshot::Receiver<Withdrawal>>, // SHIELD
     pub generation: crate::generation::GenerationId,
-    pub script: String,
-    pub entrypoint: Option<crate::WorkerFetchEntrypoint>,
+    pub target: ServiceTarget, // SHIELD
     pub url: String,
     pub method: String,
     pub body: RequestBody,
     pub body_guard: RequestBodyGuard,
     pub headers: Vec<(String, String)>,
+    pub cf: String, // SHIELD
     pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
 }
 pub(crate) static SVC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<SvcCallReq>> =
@@ -87,7 +211,6 @@ pub(crate) static SVC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<SvcCa
 pub struct AssetCallReq {
     pub caller: Option<crate::engine_api::RequestId>, // SHIELD
     pub generation: crate::generation::GenerationId,
-    pub script: String,
     pub url: String,
     pub method: String,
     pub headers: Vec<(String, String)>,
@@ -99,9 +222,7 @@ pub(crate) static ASSET_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<Ass
 pub struct SvcRpcReq {
     pub caller: Option<crate::engine_api::RequestId>, // SHIELD
     pub generation: crate::generation::GenerationId,
-    pub script: String,
-    pub entrypoint: String,
-    pub props: Vec<u8>,
+    pub target: ServiceTarget, // SHIELD
     pub operation: crate::WorkerRpcOperation,
     pub reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 }
@@ -189,6 +310,7 @@ pub struct RpcCallReq {
     pub method: String,
     pub args: RpcData,
     pub reply: tokio::sync::oneshot::Sender<Result<RpcData>>,
+    pub order: crate::js::CallOrder, // SHIELD
 }
 pub(crate) static RPC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<RpcCallReq>> =
     OnceLock::new();
@@ -337,37 +459,89 @@ impl std::fmt::Display for GateRefusal {
             }
             GateRefusal::Dropped => f.write_str("output gate dropped"),
             GateRefusal::Unpersisted(error) => {
-                write!(f, "the facet's write did not reach its database ({error})")
-            }
-        }
-    }
-}
+                write!(f, "the write before it is not proven durable ({error})") // SHIELD
+            } // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
 
-pub(crate) async fn request_gate(
+impl GateRefusal { // SHIELD
+    pub(crate) fn words(self) -> String { // SHIELD
+        match self { // SHIELD
+            GateRefusal::Unproven(_) | GateRefusal::Unpersisted(_) => {
+                format!("refusing to send: {self}") // SHIELD
+            }
+            GateRefusal::NoChannel | GateRefusal::Dropped => self.to_string(), // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub struct Held(HeldAnswer); // SHIELD
+
+enum HeldAnswer { // SHIELD
+    Open, // SHIELD
+    Refused(GateRefusal), // SHIELD
+    Asked(tokio::sync::oneshot::Receiver<Result<(), cellobjects_engine_logic::RequestError>>), // SHIELD
+    Later(tokio::sync::oneshot::Receiver<Held>), // SHIELD
+} // SHIELD
+
+impl Held { // SHIELD
+    pub fn open() -> Self { // SHIELD
+        Self(HeldAnswer::Open) // SHIELD
+    }
+
+    pub fn is_open(&self) -> bool {
+        matches!(self.0, HeldAnswer::Open) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn refused(why: GateRefusal) -> Self { // SHIELD
+        Self(HeldAnswer::Refused(why)) // SHIELD
+    } // SHIELD
+
+    pub(crate) fn later() -> (tokio::sync::oneshot::Sender<Self>, Self) { // SHIELD
+        let (question, held) = tokio::sync::oneshot::channel(); // SHIELD
+        (question, Self(HeldAnswer::Later(held))) // SHIELD
+    } // SHIELD
+
+    pub async fn answer(self) -> std::result::Result<(), String> { // SHIELD
+        self.verdict().await.map_err(GateRefusal::words) // SHIELD
+    } // SHIELD
+
+    pub(crate) async fn verdict(self) -> std::result::Result<(), GateRefusal> { // SHIELD
+        let mut held = self.0; // SHIELD
+        while let HeldAnswer::Later(question) = held { // SHIELD
+            held = question.await.map_err(|_| GateRefusal::Dropped)?.0; // SHIELD
+        } // SHIELD
+        match held { // SHIELD
+            HeldAnswer::Open => Ok(()), // SHIELD
+            HeldAnswer::Refused(why) => Err(why), // SHIELD
+            HeldAnswer::Asked(answer) => match answer.await { // SHIELD
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(why)) => Err(GateRefusal::Unproven(why)), // SHIELD
+                Err(_) => Err(GateRefusal::Dropped),
+            },
+            HeldAnswer::Later(_) => unreachable!("the loop waits for the question"), // SHIELD
+        } // SHIELD
+    } // SHIELD
+} // SHIELD
+
+pub fn ask_gate( // SHIELD
     channel: Option<&tokio::sync::mpsc::UnboundedSender<GateReq>>,
     scope: String,
     request: Option<crate::engine_api::RequestId>, // SHIELD
     ticket: crate::engine_api::GateTicket, // SHIELD
-) -> std::result::Result<(), GateRefusal> {
-    let (tx, receive) = tokio::sync::oneshot::channel();
-    let sent = channel
-        .map(|gate| {
-            gate.send(GateReq {
-                scope,
-                ticket,
-                request,
-                reply: tx,
-            })
-            .is_ok()
-        })
-        .unwrap_or(false);
-    if !sent {
-        return Err(GateRefusal::NoChannel);
-    }
-    match receive.await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(GateRefusal::Unproven(error)),
-        Err(_) => Err(GateRefusal::Dropped),
+    first: Option<FirstToHear>, // SHIELD
+) -> Held { // SHIELD
+    let (to, answer) = tokio::sync::oneshot::channel(); // SHIELD
+    let question = GateReq { // SHIELD
+        scope, // SHIELD
+        ticket, // SHIELD
+        request, // SHIELD
+        reply: GateReply { to, first }, // SHIELD
+    }; // SHIELD
+    match channel.map(|gate| gate.send(question)) { // SHIELD
+        Some(Ok(())) => Held(HeldAnswer::Asked(answer)), // SHIELD
+        Some(Err(_)) | None => Held::refused(GateRefusal::NoChannel), // SHIELD
     }
 }
 
@@ -383,3 +557,114 @@ pub(crate) async fn send_after_gate<'a, T: 'a>(
         _ => Err(missing.to_string()),
     }
 }
+
+pub type TcpAnswer = tokio::sync::oneshot::Sender<std::result::Result<(), String>>; // SHIELD
+
+pub struct TcpConnectReq { // SHIELD
+    pub caller: Option<crate::engine_api::RequestId>, // SHIELD
+    pub gate: Held, // SHIELD
+    pub host: String,
+    pub port: u16, // SHIELD
+    pub secure: bool, // SHIELD
+    pub owner: TcpOwned, // SHIELD
+    pub side: TcpSide, // SHIELD
+} // SHIELD
+pub(crate) static TCP_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<TcpConnectReq>> = // SHIELD
+    OnceLock::new();
+pub fn set_tcp_tx(tx: tokio::sync::mpsc::UnboundedSender<TcpConnectReq>) { // SHIELD
+    let _ = TCP_TX.set(tx); // SHIELD
+} // SHIELD
+
+pub enum TcpEntry { // SHIELD
+    Write { // SHIELD
+        gate: Held, // SHIELD
+        bytes: bytes::Bytes,
+        done: TcpAnswer, // SHIELD
+    }, // SHIELD
+    End { gate: Held, done: TcpAnswer }, // SHIELD
+    Upgrade { // SHIELD
+        caller: Option<crate::engine_api::RequestId>, // SHIELD
+        gate: Held, // SHIELD
+        server_name: String, // SHIELD
+        flushed: TcpAnswer, // SHIELD
+        next: TcpSide, // SHIELD
+    }, // SHIELD
+} // SHIELD
+
+pub struct TcpOwner { // SHIELD
+    entries: tokio::sync::mpsc::UnboundedSender<TcpEntry>, // SHIELD
+    abort: tokio::sync::oneshot::Sender<TcpAbort>, // SHIELD
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpAbort { // SHIELD
+    Application,
+    OwnerCut,
+}
+
+pub struct TcpOwned { // SHIELD
+    pub entries: tokio::sync::mpsc::UnboundedReceiver<TcpEntry>, // SHIELD
+    pub abort: tokio::sync::oneshot::Receiver<TcpAbort>, // SHIELD
+} // SHIELD
+
+impl TcpOwner { // SHIELD
+    pub fn new() -> (Self, TcpOwned) { // SHIELD
+        let (entries, taken) = tokio::sync::mpsc::unbounded_channel(); // SHIELD
+        let (abort, aborted) = tokio::sync::oneshot::channel(); // SHIELD
+        let owned = TcpOwned { // SHIELD
+            entries: taken, // SHIELD
+            abort: aborted, // SHIELD
+        }; // SHIELD
+        (Self { entries, abort }, owned) // SHIELD
+    } // SHIELD
+
+    pub fn put(&self, entry: TcpEntry) { // SHIELD
+        let _ = self.entries.send(entry); // SHIELD
+    } // SHIELD
+
+    pub fn abort(self) { // SHIELD
+        let _ = self.abort.send(TcpAbort::Application); // SHIELD
+    } // SHIELD
+
+    pub fn cut(self) { // SHIELD
+        let _ = self.abort.send(TcpAbort::OwnerCut); // SHIELD
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TcpEnd { // SHIELD
+    Open, // SHIELD
+    Done, // SHIELD
+    Failed(String), // SHIELD
+} // SHIELD
+
+pub struct TcpSide { // SHIELD
+    pub opened: TcpAnswer, // SHIELD
+    pub reads: tokio::sync::mpsc::Sender<bytes::Bytes>, // SHIELD
+    pub ended: tokio::sync::watch::Sender<TcpEnd>, // SHIELD
+} // SHIELD
+
+pub struct TcpSocket { // SHIELD
+    pub opened: tokio::sync::oneshot::Receiver<std::result::Result<(), String>>, // SHIELD
+    pub reads: tokio::sync::mpsc::Receiver<bytes::Bytes>, // SHIELD
+    pub ended: tokio::sync::watch::Receiver<TcpEnd>, // SHIELD
+} // SHIELD
+
+impl TcpSide { // SHIELD
+    pub fn new() -> (Self, TcpSocket) { // SHIELD
+        let (opened, open) = tokio::sync::oneshot::channel(); // SHIELD
+        let (reads, read) = tokio::sync::mpsc::channel(1); // SHIELD
+        let (ended, end) = tokio::sync::watch::channel(TcpEnd::Open); // SHIELD
+        let side = Self { // SHIELD
+            opened, // SHIELD
+            reads, // SHIELD
+            ended, // SHIELD
+        }; // SHIELD
+        let socket = TcpSocket { // SHIELD
+            opened: open, // SHIELD
+            reads: read, // SHIELD
+            ended: end, // SHIELD
+        }; // SHIELD
+        (side, socket) // SHIELD
+    } // SHIELD
+} // SHIELD

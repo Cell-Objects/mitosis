@@ -22,8 +22,8 @@ a supervisor that restarts the process.
   bucket provides it only in the region of the write, so do not use
   one when fleet nodes are in more than one region. On such a bucket, a node
   outside the region of a cell's writes can list its LTX as empty and claim a
-  cell whose record was lost as new (the read-time and the claim-time checks,
-  ledger 35.51, both list); it never refuses a cell wrongly.
+  cell whose record was lost as new (the check at a read and the one at a
+  claim both list); it never refuses a cell wrongly.
 
 The qualified stores are Amazon S3, Cloudflare R2, Tigris, Google Cloud Storage,
 and Azure Blob Storage. The release tests run against R2; the S3 path uses the
@@ -40,7 +40,7 @@ silently, so run the storage test.
 Akamai (Linode) Object Storage compares the version tag of a conditional write
 without its quotes. Set `CELLOBJECTS_S3_UNQUOTED_IF_MATCH=1` on every node and
 for every command; without it the start check refuses the store, and for any
-other store it must stay unset. It is not qualified yet (D83).
+other store it must stay unset. It is not qualified yet.
 
 MinIO (the community edition) passes the storage test but is not qualified for
 production. RELEASE.2025-09-06T17-38-46Z answers the conditional create of an
@@ -79,11 +79,11 @@ cellobjects reserves `probe/`, `cells/`, `nodes/`, `node-cells/`, `fleet/`, `dep
 some of them. An application must not write under any of them.
 
 An operator must not delete, expire, or overwrite an object under these
-prefixes, except under `probe/` and `telemetry/`. cellobjects reads these objects to
+prefixes, except under `probe/`. cellobjects reads these objects to
 fence and restore cells, and cellobjects deletes the objects that it no longer needs.
 A bucket lifecycle rule therefore must not select an object under another
 reserved prefix. With a key prefix, each reserved prefix follows the key prefix,
-for example `PREFIX/telemetry/`.
+for example `PREFIX/wake/`.
 
 ## The supervisor
 
@@ -92,6 +92,12 @@ with a restart policy, or Kubernetes. A node that loses its lease fences itself
 and exits, and without a restart the fleet loses that capacity. The supervisor
 must restart without an attempt limit and wait at least one lease lifetime
 between attempts.
+
+Under systemd, set `LogRateLimitIntervalSec=0` for the service. Otherwise journald
+drops lines of the node and of every application while one application writes
+more than 10,000 in 30 seconds. The engine keeps them apart: when lines come
+faster than the node takes them, the application that has the most of them
+waiting loses its own, and a line in the log says how many.
 
 When memory runs out, Linux kills one process, and the node sees to it that
 this is almost always an engine and not the node
@@ -128,13 +134,13 @@ in the bucket for the life of the cell. A missing record next to LTX under
 `cells/<cell>/ltx/` means that the record was lost, for example to a lifecycle
 rule. cellobjects then refuses to acquire the cell, because a new record at epoch 1
 would start it with an empty database. Each request that must read the record,
-to acquire the cell or to find its owner, fails, and the node writes
-`cellobjects ownership record lost` to stderr. The node then refuses the cell for 10
+to acquire the cell or to find its owner, fails, and the node writes a line with
+`ownership record lost` to stderr. The node then refuses the cell for 10
 seconds without a bucket request, so it writes the line at most once in that
 interval. A node that still serves the cell keeps serving it and keeps writing
 LTX until it stops. That node cannot acknowledge a write that a bucket proof
 covers, because the record no longer names it, so the write fails and the node
-writes `cellobjects output gate` to stderr. With `CELLOBJECTS_DURABILITY=bucket`, every
+writes `the cell is no longer ours` to stderr. With `CELLOBJECTS_DURABILITY=bucket`, every
 write takes a bucket proof. cellobjects detects the loss only from LTX under
 `cells/<cell>/ltx/`. A new cell can keep its first writes in a node bundle under
 `log/` until the tiering path drains them, so a loss before that drain starts
@@ -153,7 +159,7 @@ that process reports healthy. Without the same `CELLOBJECTS_NODE`, a running nod
 with `CELLOBJECTS_DURABILITY=fleet`, the default, recovers it after the lease of the
 stopped process expires. In that case, wait until `nodes/<node>.json` of the
 stopped process is absent, has no `log` object, or shows `"state": "sealed"` in
-it. A stop that logs `node-log close: sealed epoch` has already sealed its log.
+it. A stop that logs `node-log close: sealed` has already sealed its log.
 
 Then write a released record, which names no node, at the newest epoch: the
 numerically highest `e<epoch>` prefix under `cells/<cell>/ltx/`. For a newest
@@ -196,7 +202,8 @@ nodes, its followers (together, the ensemble), and every follower must fsync it.
 A takeover seals the prior node-log session before it restores, so a stale owner
 cannot complete another fleet proof.
 
-An unfinished SQL write cursor can return rows before SQLite commits. Outside an
+An unfinished SQL write cursor can return rows before SQLite commits, if they are
+more than the 1 MiB that is read when the statement begins. Outside an
 explicit transaction, the application must consume those rows before output or
 `storage.sync()`; cellobjects rejects output while a write cursor is unfinished.
 
@@ -207,10 +214,14 @@ middle of it (the CPU limit, an alarm's 15 minutes, a stop or a deploy, its own
 `fetch` inside it, can have announced what is rolled back, as on Cloudflare
 (workerd does not hold outputs inside an explicit transaction). Only when the
 callback throws can the answer of another request whose work ran inside the
-transaction have done so too (D100). When the object is ended, that request gets
+transaction have done so too. When the object is ended, that request gets
 an error, like every request of the object that is still under way: its answer
 is held back while the transaction is open, so nobody is told "saved" for what
 the end rolls back.
+
+Of a request that has left and whose answer never came, nobody can say whether
+it was carried out. An object that must know saves a note before it sends, and
+looks for the note when it starts.
 
 ### The ensemble needs two nodes
 
@@ -269,15 +280,34 @@ Recovery has these limits:
   the one it wrote into its old lease before its own start recovered anything.
   A follower of a version before this one writes none, and is not found until
   its own start is over (see [Add nodes](README.md#add-nodes)).
-- A follower is its disk, not its name. Another disk under its name, another
-  node at its address, or an answer that is not signed is never its answer, and
-  never proves its writes gone: it counts as its silence, and after a grace of
-  silence the writes only it held are given up, with a loss record that names
-  its disk.
+- A follower is its disk, not its name. Another disk under its name, or another
+  node at its address, is never its answer, and never proves its writes gone:
+  it counts as its silence, and after a grace of silence the writes only it held
+  are given up, with a loss record that names its disk. An answer that the
+  follower did not sign counts as nothing, neither as its word nor as its
+  silence: a save is not confirmed by it, a recovery waits, and a warning in
+  the log names the address.
   In Kubernetes, a pod behind a headless service has no name until it is
   ready, and a starting node is not: set `publishNotReadyAddresses: true`.
 - A restarted follower cannot certify a range with a damaged batch or a gap
   until valid data covers it.
+- The dead node put the saves of many cells into the bucket together, in bundles. A
+  bundle that is damaged there does not keep the node's cells closed. It is read twice. Then a loss record
+  names it (`log/<node>/<run>.bundle-<name>.loss.json`), its bytes are kept beside the
+  record (`….damaged`), and the other cells open with every save. A save that was in it
+  comes from a follower that answers and still has it; one that is silent is waited for
+  only if no other follower can tell all that it holds. If none has the save, its cell opens at the save
+  before, and the saves after it are kept, not served. If the list at the bundle's end
+  is damaged, the record cannot say which cells were in it: a cell whose last saves
+  were there opens without them, and nothing but this record tells. That list has no
+  checksum: a wrong bit in the name or the epoch of a cell there goes unseen, and that
+  cell can stay closed. A list that leaves out a save is seen.
+- A bundle that the bucket does not give, or not whole, is no damage. Neither is one that
+  a newer version wrote, or that holds a save in a newer format.
+  The recovery waits for it, and the cells of the dead node stay closed. If the bucket
+  can never give it again, put any other bytes in its place: the recovery then declares
+  it damaged and goes on. Do not delete it: then no record names what was in it, and a
+  cell with later saves does not open.
 - An older node's entries-only tail (`CLT1`) proves neither completeness nor
   loss, so recovery or startup can stall during a mixed-version update.
 - A deleted final batch is undetectable if no later batch or persisted end
@@ -324,7 +354,14 @@ that was fenced and wakes late writes where nobody reads.
 
 A folder begins with `note.json`. It lists the packages that make up the cell, in
 whatever folder they are, and it goes up before the folder's first package. So a cell
-that is opened again or moves sends only what is new, and no whole copy.
+that is opened again or moves sends only what is new, and no whole copy. If the owner
+before did not give the cell back in order (its node or its engine died, or it lost the
+cell), or left no folder, the note goes up before the first answer. So a cell that is only read gets a small note now and then, and one
+that never saved gets a note that lists nothing. A cell that needs its note first does
+not open while the bucket takes no uploads. This can also happen to a facet in an orderly life: each facet
+is looked at by itself, so one that was closed for an epoch, or was only read in it and
+then opens on another node, needs its note first. A build before 2026-12-25 cannot open a
+cell whose newest note lists nothing.
 
 A restore reads the note of the newest folder that has one, and the packages that came
 after it. If a save is missing, the cell does not open, and the log names the save: the
@@ -356,7 +393,8 @@ stop, and one that takes it after finds the merged package. This relies on
 list-after-write consistency.
 
 A fenced node can append an unacknowledged tail to its folder. Nobody reads it: the
-successor's note names the packages that count.
+successor's note names the packages that count, and it is there before the successor
+answers anybody, also when the cell is only read.
 
 ### Self-fencing
 
@@ -387,77 +425,50 @@ cannot prove who wrote the record). The fenced state is terminal: only a restart
 returns the node, through the normal cold-activation path. The
 [testing page](testing.md) shows the kill tests for this path.
 
-`RUST_LOG=cellobjects=info,store=debug` logs a `node_lease_read` or `node_lease_write`
-event for each store request against the node's own lease record, with an
-`outcome` of `found`, `missing`, `applied`, `rejected`, or `error`. An `error`
-carries the store failure in an `error` field; a `found` carries the record's
-`generation`. The target costs nothing at other filters.
+## What an application may believe about its visitors
 
-## Alarm discovery and the wake format
+- `CF-Connecting-IP` and `X-Real-IP` always hold one address, the same, and never
+  what the visitor wrote. Behind a proxy it is the visitor's address only when the
+  node is told of the proxy, and the proxy writes him into `X-Forwarded-For`; see
+  [security](security.md#say-whether-a-proxy-stands-in-front). Two places are for
+  developers and operators, and believe what the caller writes: `cellobjects dev`,
+  and `/do/<ID>` on the internal listener.
 
-SQLite stores the alarm deadline, consumption, retry state, and installation
-identity. An alarm hint only makes cellobjects read SQLite; it never authorizes a
-handler to run.
+## What visitors can and cannot do to each other
 
-Each committed installation has an object under `wake/entries/`, identified by
-the ownership epoch and a persistent SQLite sequence. An alarm response waits
-for its publication PUT and the output proof; an update within the same minute
-also needs a new PUT.
+- As long as the node has room, no visitor is cut for being slow. When it is
+  full, those who have rested for ten seconds give way.
+- What visitors can make the node hold has a limit: connections, unfinished
+  bodies and messages, places for uploads, unread messages. See
+  [limitations](limitations.md).
+- What one object cannot take is that object's: its visitors get a 429, and the
+  node serves everybody else.
 
-Cleanup publishes a retirement record under `wake/retired/` with conditional
-writes. The record needs a durability proof, a current owner, and, if an alarm
-remains armed, a confirmed replacement publication. Cleanup deletes only older
-identities or a proven consumed one, so an old DELETE cannot remove a later
-installation and the bucket needs no conditional DELETE. Deletes of obsolete
-publications do not block an alarm response.
+## How an alarm is found again
 
-Each cleanup pass lists at most 128 objects and processes at most eight cells
-concurrently, continuing the listing on the next pass and restarting after the
-last page. A failed DELETE or a late PUT can need another full scan. The
-interval defaults to 60 seconds; `CELLOBJECTS_WAKER_TICK_MS` sets it and the due-scan
-interval. A large inventory can take many intervals, and each extra node can
-repeat the same reads and deletes.
+The truth about an alarm is one row in the object's own database. An object that
+sleeps, or whose node died, has nobody who watches that row. So a node also writes a
+note, an empty object in the bucket: `wake/<node run>/<time>/<object>/<number>`.
 
-`wake/format.json` selects format 2; `wake/waker.json` holds the advisory lease
-for the waker role. A new node initializes an empty fleet or upgrades a stopped
-v0.4.1 fleet automatically. An unsupported format, or the old
-`wake-format.json`, `wake-v2/`, or `wake-retired-v2/` names, prevents startup.
-Application objects outside the reserved namespaces do not.
+- A note only makes a node look. It never runs a handler: the row in the database
+  decides.
+- A note may be too early and is never too late. An answer of an object leaves only
+  when its writes are saved and a note at or before its alarm is written.
+- Every second a node looks at its notes that are due. It opens an object that nobody
+  owns. It gives the note of an object that another living node owns to that node, and
+  deletes its own only after that node has written one.
+- When a node has stopped or died, another node copies its notes first and deletes them
+  after.
+- The nodes of a fleet agree on the time by a vote. Before the first vote no alarm
+  rings.
 
-### Start a fleet with this format
+A handler can run twice, for example when its node dies in the middle of it. Write it
+so that a second run does no harm.
 
-An empty fleet initializes this format automatically. An upgrade from v0.4.1
-keeps the bucket and node data directories but needs a stopped fleet, because
-v0.4.1 cannot read the new discovery entries.
+A handler that fails runs again after 2 s, 4 s, 8 s and so on. It gets six of these
+retries, as on Cloudflare; when the last one fails too, the alarm is given up. Some
+failures do not count, and the longest wait between two runs is 128 s. See
+[Limitations](limitations.md#alarms).
 
-1. Stop application traffic and deployment writers. Stop every old node and its
-   supervisor, then wait for every node lease to expire.
-2. Back up the bucket and node data. Keep the node names, peer addresses, and
-   data directories. A follower disk can hold acknowledged writes that the
-   bucket does not yet hold.
-3. Prevent the old binaries from restarting or writing to the bucket: revoke
-   their credentials or access. The format marker cannot stop them.
-4. Start the new binary on every node with the same configuration, data, and
-   addresses. Wait for the fleet to become healthy, then resume traffic.
-
-The nodes can start together. A live node lease blocks the migration, and the
-operator must keep old writers from returning.
-
-The migration preserves databases, node logs, ownership records, deployments,
-and application objects. It creates a discovery seed for each stored cell, in
-pages of at most 128 entries. A seed makes recovery derive the installation
-identity from SQLite without changing the deadline or retry state, and it is
-removed only after durable recovery, so an interrupted migration cannot discard
-an alarm. Recovery can load cells with future alarms while it processes seeds.
-
-If a node stops mid-migration, another starting node resumes it. No node serves
-until the full inventory succeeds, so alarms can run late. Later starts do not
-migrate again.
-
-To roll back, restore the full stopped-fleet backup; never start an old binary
-against the upgraded fleet. The restore loses writes made after the backup, so
-preserve those separately.
-
-Restarts and ownership transfers preserve alarm history. Each restored writer
-takes a new epoch and keeps the stored sequence and consumed state, so an old
-mutation cannot target a later installation.
+This version reads only the notes that it wrote itself. It cannot take over a bucket
+that celld or `rust-final` wrote: see [Moving from celld](moving-from-celld.md).

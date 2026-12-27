@@ -8,9 +8,12 @@ use cellobjects_engine_wire::conn::EngineSide;
 use cellobjects_engine_wire::conn::Error;
 use cellobjects_engine_wire::conn::Line;
 use cellobjects_engine_wire::conn::Owner;
+use cellobjects_engine_wire::conn::SendStream;
+use cellobjects_engine_wire::conn::Upload as Named;
 use cellobjects_engine_wire::v1;
 use cellobjects_engine_wire::v1::from_engine::Msg as FromMsg;
 
+use crate::bodies::Upload;
 use crate::cells::Lane;
 
 type Answer = Result<v1::ToEngine, Error>;
@@ -24,6 +27,7 @@ pub struct Call {
     lane: Option<Arc<Lane>>,
     op: u64,
     cancelled: bool,
+    upload: Option<tokio::task::AbortHandle>,
     answer: Option<Pin<Box<dyn Future<Output = Answer> + Send>>>,
 }
 
@@ -40,7 +44,7 @@ impl Calls {
         message: v1::FromEngine,
         gone: impl Future<Output = ()>,
     ) -> Option<Call> {
-        self.try_start(conn, lane, message, gone).await.ok()
+        self.try_start(conn, lane, message, None, gone).await.ok()
     }
 
     pub async fn try_start(
@@ -48,16 +52,32 @@ impl Calls {
         conn: &Conn<EngineSide>,
         lane: Option<Arc<Lane>>,
         message: v1::FromEngine,
+        upload: Option<Upload>,
         gone: impl Future<Output = ()>,
     ) -> Result<Call, NotSent> {
-        let named = super::streams_of_request(&message);
-        let started = self.send(conn, lane, message, gone).await;
-        if started.is_err() {
-            for handle in named {
-                conn.give_back(handle, "the request was not sent");
-            }
-        }
-        started
+        let Some(upload) = upload else {
+            let sent = self.send(conn, lane, message, None, gone).await;
+            return sent.map(|(call, _)| call);
+        };
+        let length = upload.length();
+        let sent = self.try_start_with(conn, lane, message, length, gone).await;
+        let (mut call, out) = sent?;
+        call.upload = Some(tokio::spawn(upload.write(out)).abort_handle());
+        Ok(call)
+    }
+
+    pub async fn try_start_with(
+        &self,
+        conn: &Conn<EngineSide>,
+        lane: Option<Arc<Lane>>,
+        message: v1::FromEngine,
+        length: Option<u64>,
+        gone: impl Future<Output = ()>,
+    ) -> Result<(Call, SendStream), NotSent> {
+        let name = crate::bodies::name_stream;
+        let named = Some(Named { length, name });
+        let (call, stream) = self.send(conn, lane, message, named, gone).await?;
+        Ok((call, stream.expect("a request that names a stream has it")))
     }
 
     async fn send(
@@ -65,8 +85,9 @@ impl Calls {
         conn: &Conn<EngineSide>,
         lane: Option<Arc<Lane>>,
         message: v1::FromEngine,
+        named: Option<Named<v1::FromEngine>>,
         gone: impl Future<Output = ()>,
-    ) -> Result<Call, NotSent> {
+    ) -> Result<(Call, Option<SendStream>), NotSent> {
         use cellobjects_engine_wire::conn::Envelope as _;
         let owner = message.owner();
         let traced = crate::trace::egress_request(&message);
@@ -80,9 +101,9 @@ impl Calls {
             biased;
             _ = leaving => return Err(NotSent::Gone),
             _ = gone => return Err(NotSent::Gone),
-            started = conn.start_in(Line::Handlers, message) => started,
+            started = conn.start_with(Line::Handlers, message, named) => started,
         };
-        let (op, answer) = match started {
+        let (op, answer, stream) = match started {
             Ok(started) => started,
             Err(error @ (Error::TooLarge | Error::Misuse(_))) => {
                 return Err(NotSent::Refused(error))
@@ -90,14 +111,16 @@ impl Calls {
             Err(_) => return Err(NotSent::Gone),
         };
         crate::trace::egress_sent(traced, &owner, op);
-        Ok(Call {
+        let call = Call {
             conn: conn.clone(),
             owner,
             lane,
             op,
             cancelled: false,
+            upload: None,
             answer: Some(Box::pin(answer)),
-        })
+        };
+        Ok((call, stream))
     }
 }
 
@@ -119,6 +142,12 @@ impl Call {
         crate::trace::egress_answer(&self.owner, self.op, &answered);
         self.answer = None;
         answered
+    }
+
+    pub fn stop_upload(&mut self) {
+        if let Some(upload) = self.upload.take() {
+            upload.abort();
+        }
     }
 
     pub fn withdrawn(&self) -> bool {

@@ -31,6 +31,7 @@ type Call struct {
 	Body            peertunnel.Body
 	Forwarded       bool
 	CapacityHandoff bool
+	Visitor         string
 	Origin          any
 }
 

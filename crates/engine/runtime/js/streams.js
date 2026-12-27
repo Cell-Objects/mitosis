@@ -1,3 +1,8 @@
+// Lines that end in "SHIELD" are new or changed by Reactive Technologies LLC,
+// Copyright 2026. What is new in them is under the PolyForm Shield License 1.0.0
+// only: see LICENSE at the top of the repository. The other lines stay under the
+// licenses that NOTICE and THIRD-PARTY-NOTICES.txt name.
+
 (function() {
 function _readResult(value, done) {
   const r = { value, done };
@@ -67,7 +72,7 @@ class ReadableStreamDefaultController {
       this.#stream._resolveRead();
   }
   error(e) {
-    if (this.#errored) return;
+    if (this.#errored || this.#stream._closed) return;
     this.#errored = true;
     this.#stream._error = e;
     this.#stream._errored = true;
@@ -489,9 +494,16 @@ class ReadableStream {
       if (!preventAbort) destination.abort(err);
       return Promise.reject(err);
     }
+    let writer, reader; // SHIELD
+    try { // SHIELD
+      writer = destination.getWriter(); // SHIELD
+      reader = this.getReader(); // SHIELD
+    } catch (error) {
+      writer?.releaseLock(); // SHIELD
+      return Promise.reject(error);
+    }
     this._disturbed = true;
-    const reader = this.getReader();
-    const writer = destination.getWriter();
+    const source = this;
     let shuttingDown = false;
     let currentWrite = Promise.resolve();
     return new Promise((resolve, reject) => {
@@ -505,6 +517,11 @@ class ReadableStream {
           shutdownWith(err, !preventAbort,
             !preventCancel);
         };
+        if (source._asksWho || destination._asksWho) { // SHIELD
+          const shutdown = abortListener; // SHIELD
+          new Promise((yes) => { abortListener = yes; }) // SHIELD
+            .then(shutdown); // SHIELD
+        } // SHIELD
         signal.addEventListener(
           'abort', abortListener);
       }
@@ -538,10 +555,22 @@ class ReadableStream {
         if (shuttingDown) return;
         shutdownWith(re, !preventAbort, false);
       });
-      writer.closed.catch(we => {
+      const hasEnded = () => destination._closing() || // SHIELD
+        destination._state === 'closed'; // SHIELD
+      function endWithDestination() { // SHIELD
+        shutdownWith(new TypeError( // SHIELD
+          "The destination of pipeTo() closed before " + // SHIELD
+          "its source"), false, !preventCancel); // SHIELD
+      } // SHIELD
+      function destinationEnded() { // SHIELD
+        if (source._errored || source._closed) return; // SHIELD
+        endWithDestination(); // SHIELD
+      } // SHIELD
+      writer.closed.then(destinationEnded, we => { // SHIELD
         if (shuttingDown) return;
         shutdownWith(we, false, !preventCancel);
       });
+      if (hasEnded()) destinationEnded(); // SHIELD
       function waitForReady() {
         if (shuttingDown) return;
         writer.ready.then(pumpRead, () => {});
@@ -561,7 +590,12 @@ class ReadableStream {
             return;
           }
           const writeP = writer.write(value)
-            .catch(() => {});
+            .catch(we => { // SHIELD
+              if (hasEnded()) endWithDestination(); // SHIELD
+              else if (destination._state === 'writable') // SHIELD
+                shutdownWith(we, !preventAbort, // SHIELD
+                  !preventCancel);
+            });
           currentWrite = writeP;
           writeP.then(() => {
             if (shuttingDown) return;

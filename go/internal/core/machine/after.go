@@ -57,9 +57,9 @@ func question(order core.Effect) option.Opt[core.OpId] {
 	case core.EffectVerifyOwnership:
 	case core.EffectReadSelfNodeLease, core.EffectCasNodeLease, core.EffectReadLocalCells:
 	case core.EffectEvictionAdmission, core.EffectEvictionFinished, core.EffectScheduleTimer,
-		core.EffectReconcileWakeEntry, core.EffectCancelCellActivity, core.EffectAbandonEvictionStop,
-		core.EffectAbortAlarm, core.EffectComplete, core.EffectRelease, core.EffectCompleteWorker,
-		core.EffectCloseWebSocket, core.EffectHalt:
+		core.EffectReconcileWakeEntry, core.EffectCancelCellActivity, core.EffectStopComes,
+		core.EffectAbandonEvictionStop, core.EffectAbortAlarm, core.EffectComplete, core.EffectRelease,
+		core.EffectCompleteWorker, core.EffectCloseWebSocket, core.EffectHalt:
 	}
 	return option.None[core.OpId]()
 }

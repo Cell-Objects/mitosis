@@ -3,10 +3,10 @@ package node
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/core"
+	facetplace "github.com/Cell-Objects/mitosis-go/go/internal/facets/place"
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/ownership"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	policyoutcome "github.com/Cell-Objects/mitosis-go/go/internal/policy/outcome"
@@ -63,8 +63,7 @@ func (r *replicated) asksOwner(ctx context.Context, cell string, epoch uint64) (
 	if owns == nil {
 		return false, errors.New("the owner records cannot be read yet")
 	}
-	root, _, _ := strings.Cut(cell, "/facets/")
-	return owns(ctx, root, epoch)
+	return owns(ctx, facetplace.Room(cell), epoch)
 }
 
 func ownsIn(owners *ownership.Store, node string) func(ctx context.Context, cell string, epoch uint64) (bool, error) {

@@ -32,6 +32,8 @@ func proxyFrom(lookup config.Source) ProxyEnv {
 	}
 }
 
+func (e ProxyEnv) Usable() bool { return e.lookup() != nil }
+
 func (e ProxyEnv) lookup() func(*url.URL) (*url.URL, error) {
 	if e.CGI {
 		return nil

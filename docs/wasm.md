@@ -28,8 +28,6 @@ activations reuse it.
 The [WebAssembly example](../examples/wasm) compiles a Rust Durable Object and
 imports its WebAssembly module.
 
-<!-- cellobjects-example: wasm -->
-
 ## Prebuilt Workers
 
 With `no_bundle: true`, cellobjects preserves the entry JavaScript byte for byte. It
@@ -71,6 +69,22 @@ and a wasm file, and the shim is a normal entry point for `cellobjects deploy`.
 cellobjects resolves entrypoint and Durable Object classes through the shim's Proxy
 wrapper. A workers-rs API that needs a runtime feature missing from
 [Cloudflare compatibility](cloudflare-compat.md) does not work.
+
+## WebAssembly from bytes
+
+Many libraries carry their WebAssembly inside the JavaScript, as bytes.
+`WebAssembly.compile(bytes)` and `WebAssembly.instantiate(bytes)` work, in a
+handler, at the top of a module, in `isolateStart` and in a Durable Object.
+Cloudflare refuses them; an application that has to run there imports the
+`.wasm` file instead.
+
+They answer with a promise, as everywhere, but the work is done at once, as
+`new WebAssembly.Module(bytes)` does it. The other requests of that isolate wait
+meanwhile, and the time counts for the application's CPU limit. An imported
+`.wasm` file is compiled once per process, so it is the better way for a large
+module.
+
+A loaded Worker cannot compile bytes.
 
 ## Dynamic Workers
 

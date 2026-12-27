@@ -1,13 +1,10 @@
 package cellcall
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -15,22 +12,20 @@ import (
 	"time"
 
 	"github.com/Cell-Objects/mitosis-go/go/internal/fleet/peerauth"
-	"github.com/Cell-Objects/mitosis-go/go/internal/line"
 	"github.com/Cell-Objects/mitosis-go/go/internal/logline"
 	"github.com/Cell-Objects/mitosis-go/go/internal/peertunnel"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/httpstatus"
-	policyline "github.com/Cell-Objects/mitosis-go/go/internal/policy/line"
 	"github.com/Cell-Objects/mitosis-go/go/internal/policy/parts"
 )
 
 const (
-	abortPrefix  = "/peer/abort/"
-	abortTimeout = 2 * time.Second
+	abortPrefix    = "/peer/abort/"
+	abortTimeout   = 2 * time.Second
+	maxAbortAnswer = 4 << 10
 )
 
 type Aborter struct {
-	o    AborterOptions
-	http *http.Client
+	o AborterOptions
 
 	mu     sync.Mutex
 	closed bool
@@ -38,24 +33,13 @@ type Aborter struct {
 }
 
 type AborterOptions struct {
-	Signer    peertunnel.Signer      `required:"signs the message for the node it is meant for"`
-	Authorize func(http.Header) bool `required:"adds the operator token, when the fleet has one"`
-	Log       *slog.Logger
-	Lines     policyline.Peer
+	Ask peerauth.Asker
+	Log *slog.Logger
 }
 
 func NewAborter(o AborterOptions) *Aborter {
-	parts.Must(o)
-	if o.Lines == (policyline.Peer{}) {
-		o.Lines = policyline.Defaults().Peer
-	}
-	transport := line.Transport(o.Lines.Idle)
-	transport.Proxy, transport.MaxIdleConnsPerHost = nil, 4
-	transport.DialContext = line.Dialer(o.Lines.Reach, o.Lines.Probes(), nil).DialContext
-	return &Aborter{o: o, http: &http.Client{
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	parts.Must(o.Ask)
+	return &Aborter{o: o}
 }
 
 func (a *Aborter) Close() {
@@ -63,7 +47,6 @@ func (a *Aborter) Close() {
 	a.closed = true
 	a.mu.Unlock()
 	a.sent.Wait()
-	a.http.CloseIdleConnections()
 }
 
 type armedAbort struct {
@@ -165,33 +148,9 @@ func (a *Aborter) send(peer peertunnel.Peer, scope string, id peertunnel.Request
 }
 
 func (a *Aborter) post(ctx context.Context, peer peertunnel.Peer, target string) error {
-	header, err := a.o.Signer.SignedHeaders(http.MethodPost, target, nil, peer.Node)
-	if err != nil {
-		return err
+	served, err := a.o.Ask.Ask(ctx, peerauth.Target{Node: peer.Node, Addr: peer.Addr}, target, nil, maxAbortAnswer)
+	if err == nil && (served.Status < 200 || served.Status > 299) {
+		err = fmt.Errorf("peer abort failed with %s", httpstatus.Display(served.Status))
 	}
-	a.o.Authorize(header)
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+peer.Addr, bytes.NewReader(nil))
-	if err != nil {
-		return err
-	}
-	path, query, _ := strings.Cut(target, "?")
-	decoded, err := url.PathUnescape(path)
-	if err != nil {
-		return err
-	}
-	request.URL.Path, request.URL.RawPath, request.URL.RawQuery = decoded, path, query
-	request.Header = header
-	response, err := a.http.Do(request)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = response.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
-	if err := peerauth.ValidateResponse(response.Header); err != nil {
-		return err
-	}
-	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return fmt.Errorf("peer abort failed with %s", httpstatus.Display(response.StatusCode))
-	}
-	return nil
+	return err
 }
