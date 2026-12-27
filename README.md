@@ -10,6 +10,7 @@
   <a href="https://cellobjects.com/">Website</a> ·
   <a href="#whats-new">What's new</a> ·
   <a href="#fixed-in-this-version">Fixed in this version</a> ·
+  <a href="#before-you-update">Before you update</a> ·
   <a href="#how-complete-it-is">How complete it is</a> ·
   <a href="#install">Quickstart</a> ·
   <a href="docs/guarantees.md">Guarantees</a> ·
@@ -54,6 +55,13 @@ new: we wrote the node and the command line again, in Go.
 | **43 forks searched** | 2,455 commits read, to learn which problems others ran into. |
 | **2,100 small commits** | One step at a time, so that each step can be tested by itself. |
 
+- **Workflows, Dynamic Workers, facets and `connect()`.** Four services that the first
+  Go version did not have. They are released now, while [the full tests are still
+  running](#how-complete-it-is).
+- **Several apps on one machine.** On a shared node (`--dedicated-apps`) each app has an
+  engine of its own, or shares one with [apps that it
+  trusts](docs/limitations.md#apps-that-share-an-engine). The commands take `--app`. Such a
+  node does not run Workflows, Dynamic Workers, cron triggers or apps of several Workers yet.
 - **Fast when many people come at once.** With a new lifecycle method,
   [`isolateStart`](docs/cloudflare-compat.md#handlers), your app prepares itself before
   a new copy of it takes the first request. In our test, 64 requests arrived together at
@@ -91,18 +99,19 @@ new: we wrote the node and the command line again, in Go.
   through what people reported and repaired there, checked it against Mitosis, and
   fixed what applied to us. Credits are in [NOTICE](NOTICE).
 
-- **Workflows, Dynamic Workers, facets and `connect()`.** Four services that the first
-  Go version did not have. They are released now, while [the full tests are still
-  running](#how-complete-it-is).
 - **One app disturbs the others less.** What visitors hold together has limits, so a
   crowd at one door leaves a machine the memory that it needs to save.
-- **An app reaches public addresses only**, until you
-  [name an exception](docs/security.md#where-an-application-may-connect-to). If yours calls
-  a database on the same machine or the private network, name it before you update.
+- **An app reaches public addresses only**, until you [name an
+  exception](#before-you-update).
 
 ## Fixed in this version
 
-These repairs came after the first Go version of 25 December.
+About 380 bugs were fixed after the first Go version of 25 December. These are the
+ones that you could have noticed.
+
+Several reviews also looked at this version, some of them the way an attacker would.
+What they found and we repaired is not listed here, so that nobody can use it against
+a server that still runs an older version. Please [update](#before-you-update) soon.
 
 **Workflows.** These faults were found before its release, so no released
 version had them.
@@ -130,6 +139,13 @@ version had them.
   all was well.
 - Deleting everything could delete nothing, without a word, while the cell was
   in the middle of reading.
+- After a full disk, a cell could stay broken until it was started again.
+- One value that was too large took the other saves of the same moment along,
+  and the answer still said that all was well.
+- One damaged file of a machine that had died kept all its cells shut, until
+  somebody removed the file.
+- After a cell was reset, its old connections could go on answering "saved" for
+  things that were not.
 
 **Order.**
 
@@ -138,6 +154,22 @@ version had them.
 - A chat room that passes its messages on to another cell could mix up their
   order.
 
+**Waiting for ever.**
+
+- A request that waited for something that another request had started could
+  wait for ever.
+- A cell that was stopped in the middle of its own reset never answered again.
+- Work that an app gave to `waitUntil()` was lost when the app had called itself.
+- `pipeTo()` into a stream that was already closed never ended.
+
+**Memory.**
+
+- An app with a slow memory leak made the cells beside it fail to read their data.
+- An app that keeps nearly all its memory from its first lines on never answered.
+  Now it does not start, and the message says why.
+- An alarm that needs too much memory was tried again and again, and disturbed the
+  cells beside it each time.
+
 **Deploys and renames.**
 
 - A deploy could stop a queue for five minutes, and jobs with a single try
@@ -145,11 +177,22 @@ version had them.
 - After a deploy, visitors to a busy room waited up to a minute, until
   everybody already in it had finished.
 - After an app was renamed, its scheduled jobs could run twice each time.
+- Two deploys at the same moment could leave queues and service bindings on the
+  new version, and everything else on the old one.
+- A cell that always had visitors kept its old code for as long as new versions
+  came less than a minute apart.
+- A background task that never ended kept the old version in memory after each
+  deploy. It has 10 minutes now.
+- A job sent to a queue at the moment of a deploy could report a failure although
+  it was stored, so a second try did it twice.
 
 **Alarms and uploads.**
 
 - After a machine died, some alarms rang a minute late. In our test with two
   machines it was 1 min 1 s before the repair, and 13 s after.
+- On a full disk, a finished alarm ran again many times a second, with every mail
+  or payment that it sends.
+- With a slow bucket, the uploads of one app could hold up everybody else.
 - An upload that broke off half-way looked complete to the other machine,
   which could keep half a file.
 - A visitor whose upload was refused early saw a broken connection instead of
@@ -159,9 +202,30 @@ version had them.
 
 - A Worker whose main handler uses `this`.
 - An app made of a great many small files.
+- An app made of several Workers that call each other, with
+  [service bindings](docs/services/service-bindings.md).
+- An answer keeps its headers, its cookies too, when one header holds half an emoji.
 - `WebAssembly.compile()` and `WebAssembly.instantiate()` with bytes.
 - Work that a method gave to `waitUntil()` goes on when the method throws.
 - `.assetsignore`, in the format of `.gitignore`.
+
+## Before you update
+
+- **Name what your app calls on the private network.** An app reaches public addresses
+  only, until `CELLOBJECTS_EGRESS_ALLOW` [names an
+  exception](docs/security.md#where-an-application-may-connect-to), such as
+  `localhost:5432`. A server that reaches the internet only through `HTTP_PROXY` needs
+  `CELLOBJECTS_EGRESS=open`.
+- **If a proxy stands in front**, let it write the visitor into `X-Forwarded-For`, and set
+  `CELLOBJECTS_TRUST_FORWARDED_HEADERS=1`. The
+  [lines for Caddy and nginx](docs/security.md#say-whether-a-proxy-stands-in-front) are ready
+  to copy. Without them every visitor seems to come from the proxy.
+- **Look at the first lines of your app.** One that waits there for a timer or the network
+  does not start any more. Before, it was served half done.
+- **Hidden files of a site stay private.** A file or folder whose name begins with a dot is
+  not published at the next deploy, `.well-known` excepted. `.assetsignore` can allow it.
+- **Replace the node and the engine together**, on all machines of the fleet in one go, and
+  after them the program `cellobjects` on your own computers.
 
 ## How complete it is
 
