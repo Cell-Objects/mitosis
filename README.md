@@ -2,7 +2,7 @@
   <a href="https://cellobjects.com/"><img src="docs/images/logo.png" width="300" alt="A cell divides into two, each with a database of its own"></a>
 </p>
 
-<h1 align="center">Mitosis</h1>
+<h1 align="center">MitosisJS</h1>
 
 <p align="center"><b>Self-hosted, distributed Durable Objects &amp; Workers, with a human team for dev &amp; review behind it.</b></p>
 
@@ -20,15 +20,15 @@
 
 ---
 
-Mitosis is a community-maintained continuation of
+MitosisJS is a community-maintained continuation of
 [celld](https://github.com/denoland/celld), the self-hosted, distributed
 Durable Objects runtime that Deno Land Inc. released under the Apache
-License 2.0. Deno removed the celld source on 2026-12-10. Mitosis is
+License 2.0. Deno removed the celld source on 2026-12-10. MitosisJS is
 maintained by [CellObjects](https://github.com/Cell-Objects) and is not
 affiliated with Deno Land Inc. or Cloudflare, Inc. Durable Objects is a
 trademark of Cloudflare, Inc.
 
-Mitosis is human reviewed and runs in production. A person reads and tests
+MitosisJS is human reviewed and runs in production. A person reads and tests
 every change before it lands.
 
 This version is a beta. Its node is new and written in Go; the engine that
@@ -39,7 +39,7 @@ homeservers on a two-node fleet since November 2026. See
 
 **Free to use, to change and to build on, also for a business.** The one thing you
 may not do is offer a product that competes with it, paid or free: a hosting
-platform, or a Mitosis under another name. See [License](#license).
+platform, or a MitosisJS under another name. See [License](#license).
 
 The program is called `cellobjects`, and its settings are `CELLOBJECTS_*`.
 
@@ -96,7 +96,7 @@ new: we wrote the node and the command line again, in Go.
 - **WebSockets, written new.** A visitor can connect to any machine and still reach
   their cell, and a cell can sleep while its connections stay open.
 - **Problems found elsewhere, solved here too.** celld lives on in many forks. We went
-  through what people reported and repaired there, checked it against Mitosis, and
+  through what people reported and repaired there, checked it against MitosisJS, and
   fixed what applied to us. Credits are in [NOTICE](NOTICE).
 
 - **One app disturbs the others less.** What visitors hold together has limits, so a
@@ -316,10 +316,10 @@ code in production since. These points are about celld and
 - **Tested against Cloudflare's runtime.** The same Workers and Durable
   Objects programs ran on workerd and on celld, and the outputs had to
   match. Deterministic simulation and fault injection on live fleets
-  covered the rest. celld's own test suite was never published, so Mitosis
+  covered the rest. celld's own test suite was never published, so MitosisJS
   is building a [shared one](https://cellobjects.com/test-suite/).
 - **14 releases.** celld shipped v0.0.1 to v0.6.3 between August and
-  October 2026, and Mitosis keeps every one of them in its history.
+  October 2026, and MitosisJS keeps every one of them in its history.
 - **In production since November 2026.** celld v0.6.3 with our patches runs
   a two-node fleet behind two Matrix homeservers, one of them the
   [community chat](https://cellobjects.com/community/) on cellobjects.com.
@@ -327,7 +327,7 @@ code in production since. These points are about celld and
   read slowly was cut off after 30 to 47 seconds; it now resumes from the
   next byte. A cached route to a cell's owner expired every 20 to 30
   seconds, and renewing it cut slow cross-node D1 reads by about 80%.
-  These fixes come to Mitosis one commit each, through the review in
+  These fixes come to MitosisJS one commit each, through the review in
   [Contributions](#contributions).
 
 ## What can be built
@@ -377,7 +377,7 @@ code in production since. These points are about celld and
 
 ## Install
 
-Mitosis does not publish binaries yet. Build the three programs from source
+MitosisJS does not publish binaries yet. Build the three programs from source
 and put them side by side in one directory on your `PATH`:
 
 - `cellobjects`: the command line (`deploy`, `dev`, `d1`, `kv`, `r2`,
@@ -698,7 +698,7 @@ is not necessary.
 
 ## Contributions
 
-Mitosis is human driven. Pull requests are open, and a person reads every one
+MitosisJS is human driven. Pull requests are open, and a person reads every one
 before it lands. Coding agents make it too easy to send a large, low-context
 change that costs a reviewer more time than it saves, so:
 
@@ -715,32 +715,32 @@ with [Report a vulnerability](https://github.com/Cell-Objects/mitosis/security/a
 public issue; see [SECURITY.md](SECURITY.md).
 
 You license your contribution to us and to everybody under the Apache License
-2.0, and we publish it as a part of Mitosis, under the licenses of Mitosis.
+2.0, and we publish it as a part of MitosisJS, under the licenses of MitosisJS.
 There is no contributor license agreement. Sign off each commit
 (`git commit -s`) to certify the
 [Developer Certificate of Origin](https://developercertificate.org).
 
-Changes made to celld before Mitosis were contributed under Deno Land Inc.'s
-own terms; this section covers Mitosis only.
+Changes made to celld before MitosisJS were contributed under Deno Land Inc.'s
+own terms; this section covers MitosisJS only.
 
 ## License
 
-Mitosis is under the [PolyForm Shield License 1.0.0](LICENSE). You may:
+MitosisJS is under the [PolyForm Shield License 1.0.0](LICENSE). You may:
 
 - build applications with it and run them on your own machines, on a VPS or in our
   cloud, for paying customers too;
 - change it, pass it on, and build products of your own with it, and sell them.
 
-You may not offer a product that competes with Mitosis or with a product that we
+You may not offer a product that competes with MitosisJS or with a product that we
 offer with it, whether for money or free of charge. That means a hosting platform
-for other people's code, or Mitosis under another name.
+for other people's code, or MitosisJS under another name.
 
 This is a summary; the terms are in [LICENSE](LICENSE). For another license, ask
 Reactive Technologies LLC, for now in the
 [community chat](https://cellobjects.com/community/) or on
 [Discord](https://discord.gg/wDDqhPJJp).
 
-If you change Mitosis, we would be glad to get the change as a pull request. You do
+If you change MitosisJS, we would be glad to get the change as a pull request. You do
 not have to send it.
 
 The code that comes from celld stays under the Apache License 2.0. It is in
